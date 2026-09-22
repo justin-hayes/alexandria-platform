@@ -1,0 +1,17 @@
+{
+  "bootstrap": [
+    "argocd-health",
+    "argocd-project-platform",
+    "argocd-project-mouseion"
+  ],
+  "reconciled": [
+    "platform-catalog",
+    "certificates",
+    "secrets",
+    "tailnet",
+    "edge",
+    "access",
+    "workload-boundaries",
+    "mouseion-binding"
+  ]
+}

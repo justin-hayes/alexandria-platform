@@ -1,0 +1,16 @@
+{
+  "roots": [
+    "clusters/homelab/bootstrap",
+    "clusters/homelab"
+  ],
+  "lifecycle_units": [
+    "certificates",
+    "secrets",
+    "tailnet",
+    "edge",
+    "access"
+  ],
+  "workload_bindings": [
+    "workloads/mouseion"
+  ]
+}
