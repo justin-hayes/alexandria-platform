@@ -171,6 +171,23 @@ def check_ownership() -> list[str]:
     ]
     if not bootstrap or not reconciled:
         failures.append(report(policy_path, "both ownership domains must be non-empty"))
+    claims = policy.get("resource_claims", {})
+    bootstrap_claims = set(claims.get("bootstrap", []))
+    reconciled_claims = set(claims.get("reconciled", []))
+    for resource in sorted(bootstrap_claims & reconciled_claims):
+        failures.append(report(policy_path, f"resource claims overlap for {resource}"))
+    actual_resources = set()
+    for path in yaml_files():
+        for document in load_documents(path):
+            if not isinstance(document, dict) or document.get("kind") == "Kustomization":
+                continue
+            metadata = document.get("metadata", {})
+            actual_resources.add(
+                f"{document.get('apiVersion')}/{document.get('kind')}/"
+                f"{metadata.get('namespace')}/{metadata.get('name')}"
+            )
+    for resource in sorted((bootstrap_claims | reconciled_claims) - actual_resources):
+        failures.append(report(policy_path, f"claimed resource is not declared: {resource}"))
     return failures
 
 
@@ -221,6 +238,12 @@ def check_argo_graph() -> list[str]:
             failures.append(report(path, f"{metadata['name']} has an unexpected source"))
         if source.get("targetRevision") != "main" or source.get("path") != expected_application["path"]:
             failures.append(report(path, f"{metadata['name']} must use protected main and an explicit path"))
+        if spec.get("project") != expected_application["project"]:
+            failures.append(report(path, f"{metadata['name']} has an unexpected AppProject"))
+        if spec.get("project") == "default":
+            failures.append(report(path, f"{metadata['name']} may not use the default AppProject"))
+        if spec.get("destination", {}).get("namespace") != expected_application["namespace"]:
+            failures.append(report(path, f"{metadata['name']} has an unexpected destination namespace"))
         automated = spec.get("syncPolicy", {}).get("automated", {})
         if automated.get("allowEmpty") is not False or not automated.get("prune") or not automated.get("selfHeal"):
             failures.append(report(path, f"{metadata['name']} must enable safe automated sync"))
@@ -235,6 +258,25 @@ def check_argo_graph() -> list[str]:
             failures.append(report(path, f"{metadata['name']} has an invalid sync wave"))
     if waves != sorted(waves) or len(set(waves)) != len(waves):
         failures.append("catalog: lifecycle Application sync waves must be unique and ordered")
+    projects = {
+        document["metadata"]["name"]: document
+        for path in yaml_files()
+        for document in load_documents(path)
+        if isinstance(document, dict) and document.get("kind") == "AppProject"
+    }
+    for _, application in applications:
+        spec = application["spec"]
+        project = projects.get(spec.get("project"), {})
+        destinations = project.get("spec", {}).get("destinations", [])
+        destination = spec.get("destination", {})
+        if not any(
+            item.get("server") == destination.get("server")
+            and item.get("namespace") == destination.get("namespace")
+            for item in destinations
+        ):
+            failures.append(
+                f"catalog: {application['metadata']['name']} targets a namespace outside its AppProject"
+            )
     return failures
 
 

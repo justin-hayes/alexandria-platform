@@ -30,5 +30,27 @@ jobs:
       - name: Render Mouseion binding catalog
         run: kubectl kustomize workloads/mouseion > /tmp/mouseion-binding.yaml
 
+      - name: Render every lifecycle component
+        run: |
+          kubectl kustomize components/certificates > /tmp/certificates.yaml
+          kubectl kustomize components/secrets > /tmp/secrets.yaml
+          kubectl kustomize components/tailnet > /tmp/tailnet.yaml
+          kubectl kustomize components/edge > /tmp/edge.yaml
+          kubectl kustomize components/access > /tmp/access.yaml
+
+      - name: Install pinned schema validator
+        run: |
+          go install github.com/yannh/kubeconform/cmd/kubeconform@v0.6.7
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Validate rendered Kubernetes and Argo schemas
+        run: |
+          kubeconform -strict -summary -kubernetes-version 1.36.0 \
+            -schema-location default \
+            -schema-location 'validation/schemas/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
+            /tmp/bootstrap.yaml /tmp/platform.yaml /tmp/mouseion-binding.yaml \
+            /tmp/certificates.yaml /tmp/secrets.yaml /tmp/tailnet.yaml \
+            /tmp/edge.yaml /tmp/access.yaml
+
       - name: Run credential-free repository checks
         run: python scripts/validate_repository.py all
