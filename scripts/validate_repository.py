@@ -105,6 +105,40 @@ def check_yaml_documents() -> list[str]:
     return failures
 
 
+def nested_value(document: dict, dotted_path: str) -> object:
+    value: object = document
+    for part in dotted_path.split("."):
+        if not isinstance(value, dict) or part not in value:
+            return None
+        value = value[part]
+    return value
+
+
+def check_schema_policy() -> list[str]:
+    policy_path = ROOT / "validation/schema-policy.json"
+    failures: list[str] = []
+    try:
+        policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return [report(policy_path, f"invalid schema policy: {error}")]
+    schemas = policy.get("schemas", {})
+    for path in yaml_files():
+        if path.name == "kustomization.yaml":
+            continue
+        for document in load_documents(path):
+            if not isinstance(document, dict):
+                continue
+            schema_key = f"{document.get('apiVersion')}/{document.get('kind')}"
+            required = schemas.get(schema_key)
+            if required is None:
+                failures.append(report(path, f"no pinned schema policy for {schema_key}"))
+                continue
+            for field in required:
+                if nested_value(document, field) is None:
+                    failures.append(report(path, f"schema requires {field}"))
+    return failures
+
+
 def check_catalog_paths() -> list[str]:
     failures: list[str] = []
     catalog_path = ROOT / "validation/catalog.json"
@@ -120,6 +154,23 @@ def check_catalog_paths() -> list[str]:
         path = ROOT / "components" / unit
         if not path.is_dir() or not (path / "kustomization.yaml").is_file():
             failures.append(report(catalog_path, f"lifecycle unit is incomplete: {unit}"))
+    return failures
+
+
+def check_ownership() -> list[str]:
+    policy_path = ROOT / "validation/ownership.json"
+    try:
+        policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return [report(policy_path, f"invalid ownership policy: {error}")]
+    bootstrap = set(policy.get("bootstrap", []))
+    reconciled = set(policy.get("reconciled", []))
+    failures = [
+        report(policy_path, f"ownership overlaps for {resource}")
+        for resource in sorted(bootstrap & reconciled)
+    ]
+    if not bootstrap or not reconciled:
+        failures.append(report(policy_path, "both ownership domains must be non-empty"))
     return failures
 
 
@@ -148,27 +199,38 @@ def check_kustomizations() -> list[str]:
 
 def check_argo_graph() -> list[str]:
     failures: list[str] = []
+    catalog = json.loads((ROOT / "validation/catalog.json").read_text(encoding="utf-8"))
+    expected = {item["name"]: item for item in catalog["applications"]}
     applications = []
     for path in yaml_files():
         for document in load_documents(path):
             if isinstance(document, dict) and document.get("kind") == "Application":
                 applications.append((path, document))
-    if len(applications) != 6:
-        failures.append("catalog: expected exactly six explicit platform Applications")
+    actual_names = {application[1]["metadata"]["name"] for application in applications}
+    if actual_names != set(expected):
+        failures.append("catalog: explicit Applications do not match validation/catalog.json")
     waves = []
     for path, application in applications:
         metadata = application["metadata"]
         spec = application["spec"]
+        expected_application = expected.get(metadata["name"])
+        if expected_application is None:
+            continue
         source = spec.get("source", {})
         if source.get("repoURL") != "https://github.com/justin-hayes/alexandria-platform.git":
             failures.append(report(path, f"{metadata['name']} has an unexpected source"))
-        if source.get("targetRevision") != "main" or not source.get("path"):
+        if source.get("targetRevision") != "main" or source.get("path") != expected_application["path"]:
             failures.append(report(path, f"{metadata['name']} must use protected main and an explicit path"))
         automated = spec.get("syncPolicy", {}).get("automated", {})
         if automated.get("allowEmpty") is not False or not automated.get("prune") or not automated.get("selfHeal"):
             failures.append(report(path, f"{metadata['name']} must enable safe automated sync"))
+        if metadata.get("annotations", {}).get("argocd.argoproj.io/sync-options") != "Prune=confirm":
+            failures.append(report(path, f"{metadata['name']} must require prune confirmation"))
         try:
-            waves.append(int(metadata.get("annotations", {}).get("argocd.argoproj.io/sync-wave", "-1")))
+            wave = int(metadata.get("annotations", {}).get("argocd.argoproj.io/sync-wave", "-1"))
+            waves.append(wave)
+            if wave != expected_application["wave"]:
+                failures.append(report(path, f"{metadata['name']} has an unexpected sync wave"))
         except ValueError:
             failures.append(report(path, f"{metadata['name']} has an invalid sync wave"))
     if waves != sorted(waves) or len(set(waves)) != len(waves):
@@ -185,13 +247,22 @@ def main() -> int:
     elif args.check == "immutable":
         failures = check_immutable_references()
     elif args.check == "catalog":
-        failures = check_yaml_documents() + check_catalog_paths() + check_kustomizations() + check_argo_graph()
+        failures = (
+            check_yaml_documents()
+            + check_schema_policy()
+            + check_catalog_paths()
+            + check_ownership()
+            + check_kustomizations()
+            + check_argo_graph()
+        )
     else:
         failures = (
             check_secrets()
             + check_immutable_references()
             + check_yaml_documents()
+            + check_schema_policy()
             + check_catalog_paths()
+            + check_ownership()
             + check_kustomizations()
             + check_argo_graph()
         )

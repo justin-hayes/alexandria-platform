@@ -5,6 +5,7 @@ metadata:
   namespace: argocd
   annotations:
     argocd.argoproj.io/sync-wave: "10"
+    argocd.argoproj.io/sync-options: Prune=confirm
 spec:
   project: platform
   source:
@@ -19,6 +20,8 @@ spec:
       allowEmpty: false
       prune: true
       selfHeal: true
+    syncOptions:
+      - Prune=confirm
 
 ---
 apiVersion: argoproj.io/v1alpha1
@@ -28,6 +31,7 @@ metadata:
   namespace: argocd
   annotations:
     argocd.argoproj.io/sync-wave: "20"
+    argocd.argoproj.io/sync-options: Prune=confirm
 spec:
   project: platform
   source:
@@ -42,6 +46,8 @@ spec:
       allowEmpty: false
       prune: true
       selfHeal: true
+    syncOptions:
+      - Prune=confirm
 
 ---
 apiVersion: argoproj.io/v1alpha1
@@ -51,6 +57,7 @@ metadata:
   namespace: argocd
   annotations:
     argocd.argoproj.io/sync-wave: "30"
+    argocd.argoproj.io/sync-options: Prune=confirm
 spec:
   project: platform
   source:
@@ -65,6 +72,8 @@ spec:
       allowEmpty: false
       prune: true
       selfHeal: true
+    syncOptions:
+      - Prune=confirm
 
 ---
 apiVersion: argoproj.io/v1alpha1
@@ -74,6 +83,7 @@ metadata:
   namespace: argocd
   annotations:
     argocd.argoproj.io/sync-wave: "40"
+    argocd.argoproj.io/sync-options: Prune=confirm
 spec:
   project: platform
   source:
@@ -88,6 +98,8 @@ spec:
       allowEmpty: false
       prune: true
       selfHeal: true
+    syncOptions:
+      - Prune=confirm
 
 ---
 apiVersion: argoproj.io/v1alpha1
@@ -97,6 +109,7 @@ metadata:
   namespace: argocd
   annotations:
     argocd.argoproj.io/sync-wave: "50"
+    argocd.argoproj.io/sync-options: Prune=confirm
 spec:
   project: platform
   source:
@@ -111,6 +124,8 @@ spec:
       allowEmpty: false
       prune: true
       selfHeal: true
+    syncOptions:
+      - Prune=confirm
 
 ---
 apiVersion: argoproj.io/v1alpha1
@@ -120,6 +135,7 @@ metadata:
   namespace: argocd
   annotations:
     argocd.argoproj.io/sync-wave: "60"
+    argocd.argoproj.io/sync-options: Prune=confirm
 spec:
   project: platform
   source:
@@ -134,3 +150,5 @@ spec:
       allowEmpty: false
       prune: true
       selfHeal: true
+    syncOptions:
+      - Prune=confirm

@@ -12,5 +12,13 @@
   ],
   "workload_bindings": [
     "workloads/mouseion"
+  ],
+  "applications": [
+    {"name": "platform-certificates", "path": "components/certificates", "wave": 10},
+    {"name": "platform-secrets", "path": "components/secrets", "wave": 20},
+    {"name": "platform-tailnet", "path": "components/tailnet", "wave": 30},
+    {"name": "platform-edge", "path": "components/edge", "wave": 40},
+    {"name": "platform-access", "path": "components/access", "wave": 50},
+    {"name": "platform-workload-boundaries", "path": "workloads/mouseion", "wave": 60}
   ]
 }
