@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/justin-hayes/alexandria-platform/blob/main/validation/schemas/application-argoproj-v1alpha1.json",
+  "type": "object",
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "properties": {
+    "apiVersion": {"const": "argoproj.io/v1alpha1"},
+    "kind": {"const": "Application"},
+    "metadata": {
+      "type": "object",
+      "required": ["name", "namespace"],
+      "additionalProperties": true
+    },
+    "spec": {
+      "type": "object",
+      "required": ["project", "source", "destination", "syncPolicy"],
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}

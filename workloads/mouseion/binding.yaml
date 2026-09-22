@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mouseion-workload-binding
+  namespace: mouseion
+  labels:
+    alexandria.io/workload: mouseion
+    alexandria.io/lifecycle: declared
+data:
+  application: not-admitted
+  deployment: deferred
+  chart-source: oci://ghcr.io/justin-hayes/mouseion/chart
+  chart-version: 0.0.0-deferred

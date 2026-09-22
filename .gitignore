@@ -1,0 +1,7 @@
+# Local render output
+rendered/
+
+# Editor and Python artifacts
+.venv/
+__pycache__/
+*.py[cod]

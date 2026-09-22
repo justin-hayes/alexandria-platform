@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-cm
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=confirm
+data:
+  resource.customizations.health.argoproj.io_Application.lua: |
+    hs = {}
+    if obj.status ~= nil and obj.status.health ~= nil then
+      hs.status = obj.status.health.status
+      hs.message = obj.status.health.message
+    else
+      hs.status = "Progressing"
+      hs.message = "Application has not reported health yet"
+    end
+    return hs

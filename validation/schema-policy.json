@@ -1,0 +1,26 @@
+{
+  "schemas": {
+    "v1/ConfigMap": ["metadata.name", "metadata.namespace"],
+    "argoproj.io/v1alpha1/AppProject": [
+      "metadata.name",
+      "metadata.namespace",
+      "spec.sourceRepos",
+      "spec.destinations",
+      "spec.clusterResourceWhitelist",
+      "spec.namespaceResourceWhitelist"
+    ],
+    "argoproj.io/v1alpha1/Application": [
+      "metadata.name",
+      "metadata.namespace",
+      "spec.project",
+      "spec.source.repoURL",
+      "spec.source.targetRevision",
+      "spec.source.path",
+      "spec.destination.server",
+      "spec.destination.namespace",
+      "spec.syncPolicy.automated.allowEmpty",
+      "spec.syncPolicy.automated.prune",
+      "spec.syncPolicy.automated.selfHeal"
+    ]
+  }
+}

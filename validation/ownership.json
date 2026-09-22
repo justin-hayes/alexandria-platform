@@ -1,0 +1,34 @@
+{
+  "bootstrap": [
+    "argocd-health",
+    "argocd-project-platform",
+    "argocd-project-mouseion"
+  ],
+  "reconciled": [
+    "platform-catalog",
+    "certificates",
+    "secrets",
+    "tailnet",
+    "edge",
+    "access",
+    "workload-boundaries",
+    "mouseion-binding"
+  ],
+  "resource_claims": {
+    "bootstrap": [
+      "v1/ConfigMap/argocd/argocd-cm",
+      "argoproj.io/v1alpha1/AppProject/argocd/platform",
+      "argoproj.io/v1alpha1/AppProject/argocd/mouseion"
+    ],
+    "reconciled": [
+      "argoproj.io/v1alpha1/Application/argocd/platform-certificates",
+      "argoproj.io/v1alpha1/Application/argocd/platform-secrets",
+      "argoproj.io/v1alpha1/Application/argocd/platform-tailnet",
+      "argoproj.io/v1alpha1/Application/argocd/platform-edge",
+      "argoproj.io/v1alpha1/Application/argocd/platform-access",
+      "argoproj.io/v1alpha1/Application/argocd/platform-workload-boundaries",
+      "v1/ConfigMap/platform-system/platform-catalog",
+      "v1/ConfigMap/mouseion/mouseion-workload-binding"
+    ]
+  }
+}
