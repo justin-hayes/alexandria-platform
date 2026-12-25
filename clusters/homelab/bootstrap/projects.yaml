@@ -11,6 +11,7 @@ spec:
     - ghcr.io/external-secrets/charts
     - https://charts.jetstack.io
     - https://github.com/justin-hayes/alexandria-platform.git
+    - https://pkgs.tailscale.com/helmcharts
   destinations:
     - namespace: argocd
       server: https://kubernetes.default.svc

@@ -5,7 +5,8 @@
   ],
   "reconciled": [
     "cert-manager",
-    "external-secrets"
+    "external-secrets",
+    "tailscale"
   ],
   "resource_claims": {
     "bootstrap": [
@@ -15,7 +16,9 @@
     "reconciled": [
       "argoproj.io/v1alpha1/Application/argocd/cert-manager",
       "argoproj.io/v1alpha1/Application/argocd/external-secrets",
-      "v1/Namespace//cert-manager"
+      "argoproj.io/v1alpha1/Application/argocd/tailscale-operator",
+      "v1/Namespace//cert-manager",
+      "v1/Namespace//tailscale"
     ]
   }
 }

@@ -1,0 +1,8 @@
+apiVersion: tailscale.com/v1alpha1
+kind: Connector
+metadata:
+  name: sample-connector
+spec:
+  subnetRouter:
+    advertiseRoutes:
+      - 192.168.0.240/32
