@@ -1,6 +1,5 @@
 {
   "bootstrap": [
-    "argocd-health",
     "argocd-project-platform",
     "argocd-project-mouseion"
   ],
@@ -16,7 +15,6 @@
   ],
   "resource_claims": {
     "bootstrap": [
-      "v1/ConfigMap/argocd/argocd-cm",
       "argoproj.io/v1alpha1/AppProject/argocd/platform",
       "argoproj.io/v1alpha1/AppProject/argocd/mouseion"
     ],
