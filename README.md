@@ -51,3 +51,8 @@ kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.36.0 
 Pull-request checks fetch only public Helm charts from public chart
 repositories without credentials. They never contact a cluster, LAN service,
 secret manager, private registry, or private package source.
+
+Kubeconform uses `-ignore-missing-schemas` so unknown custom resource kinds are
+skipped; `validation/schema-policy.json` requires their exact dotted fields.
+The non-standalone Kubernetes schema location supplies the standard
+`CustomResourceDefinition` schema, which the standalone-strict bundle omits.
