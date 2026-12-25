@@ -6,20 +6,19 @@ owned by `alexandria-infra`; this repository starts at the handoff boundary.
 
 ## Layout
 
-- `clusters/homelab/bootstrap/` contains only Argo CD health configuration and
-  the explicit `platform` and `mouseion` AppProjects.
-- `clusters/homelab/` is the complete, explicit catalog for the homelab.
-- `components/` contains one catalog per independently versioned or recoverable
-  lifecycle unit.
-- `workloads/mouseion/` contains the future Workload binding without deploying
-  Mouseion.
+- `clusters/homelab/bootstrap/` contains only the explicit `platform` and
+  `mouseion` AppProjects.
+- `clusters/homelab/` is the complete, explicit catalog for the homelab. It
+  starts with only the projects; each Application and its component catalog are
+  added by the ticket that builds them (ADR 0008 §6).
 - `validation/` records ownership and catalog policy used by pull requests.
 - `scripts/validate_repository.py` performs credential-free policy checks.
 
 The catalog deliberately has no ApplicationSet, directory generator, recursive
 hierarchy, speculative environment overlay, or mutable package reference.
-Sync waves express lifecycle order. High-blast-radius resources opt into
-explicit Argo prune confirmation at the resource boundary.
+Applications join the catalog only when built, and sync waves express their
+lifecycle order. High-blast-radius resources opt into explicit Argo prune
+confirmation at the resource boundary.
 
 ## Local validation
 

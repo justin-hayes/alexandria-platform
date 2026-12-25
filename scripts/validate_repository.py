@@ -169,8 +169,8 @@ def check_ownership() -> list[str]:
         report(policy_path, f"ownership overlaps for {resource}")
         for resource in sorted(bootstrap & reconciled)
     ]
-    if not bootstrap or not reconciled:
-        failures.append(report(policy_path, "both ownership domains must be non-empty"))
+    if not bootstrap:
+        failures.append(report(policy_path, "bootstrap ownership domain must be non-empty"))
     claims = policy.get("resource_claims", {})
     bootstrap_claims = set(claims.get("bootstrap", []))
     reconciled_claims = set(claims.get("reconciled", []))
