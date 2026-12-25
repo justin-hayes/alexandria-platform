@@ -3,12 +3,17 @@
     "argocd-project-platform",
     "argocd-project-mouseion"
   ],
-  "reconciled": [],
+  "reconciled": [
+    "cert-manager"
+  ],
   "resource_claims": {
     "bootstrap": [
       "argoproj.io/v1alpha1/AppProject/argocd/platform",
       "argoproj.io/v1alpha1/AppProject/argocd/mouseion"
     ],
-    "reconciled": []
+    "reconciled": [
+      "argoproj.io/v1alpha1/Application/argocd/cert-manager",
+      "v1/Namespace//cert-manager"
+    ]
   }
 }

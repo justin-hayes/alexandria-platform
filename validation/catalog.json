@@ -3,7 +3,22 @@
     "clusters/homelab/bootstrap",
     "clusters/homelab"
   ],
-  "lifecycle_units": [],
+  "lifecycle_units": [
+    "certificates"
+  ],
   "workload_bindings": [],
-  "applications": []
+  "applications": [
+    {
+      "name": "cert-manager",
+      "path": "components/certificates",
+      "project": "platform",
+      "namespace": "cert-manager",
+      "wave": 0,
+      "chart": {
+        "repoURL": "https://charts.jetstack.io",
+        "chart": "cert-manager",
+        "version": "v1.22.0"
+      }
+    }
+  ]
 }

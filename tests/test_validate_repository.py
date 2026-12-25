@@ -1,0 +1,253 @@
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+
+ROOT = Path(__file__).parents[1]
+SCRIPT = ROOT / "scripts/validate_repository.py"
+FIXTURES = ROOT / "tests/fixtures/policies"
+PLATFORM_REPO_URL = "https://github.com/justin-hayes/alexandria-platform.git"
+
+
+def load_validator():
+    spec = importlib.util.spec_from_file_location("validate_repository_under_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class PlatformRepositoryValidationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.validator = load_validator()
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.tmp = Path(self.temp_dir.name)
+
+    def make_root(
+        self,
+        application: dict,
+        *,
+        catalog_application: dict | None = None,
+        projects: dict | None = None,
+        include_schema_policy: bool = True,
+    ) -> Path:
+        metadata = application["metadata"]
+        spec = application["spec"]
+        name = metadata["name"]
+        destination = spec.get("destination", {})
+        if catalog_application is None:
+            annotations = metadata.get("annotations", {})
+            wave = int(annotations.get("argocd.argoproj.io/sync-wave", 0))
+            sources = spec.get("sources")
+            if isinstance(sources, list):
+                local = next(
+                    source for source in sources if "path" in source and "chart" not in source
+                )
+                chart = next(source for source in sources if "chart" in source)
+                catalog_application = {
+                    "name": name,
+                    "path": local["path"],
+                    "project": spec["project"],
+                    "namespace": destination["namespace"],
+                    "wave": wave,
+                    "chart": {
+                        "repoURL": chart["repoURL"],
+                        "chart": chart["chart"],
+                        "version": "v1.22.0",
+                    },
+                }
+            else:
+                source = spec["source"]
+                catalog_application = {
+                    "name": name,
+                    "path": source["path"],
+                    "project": spec["project"],
+                    "namespace": destination["namespace"],
+                    "wave": wave,
+                }
+        (self.tmp / "validation").mkdir(parents=True, exist_ok=True)
+        catalog = {
+            "roots": ["clusters/homelab/bootstrap", "clusters/homelab"],
+            "lifecycle_units": ["certificates"],
+            "workload_bindings": [],
+            "applications": [catalog_application],
+        }
+        (self.tmp / "validation/catalog.json").write_text(
+            json.dumps(catalog), encoding="utf-8"
+        )
+        if include_schema_policy:
+            (self.tmp / "validation/schema-policy.json").write_text(
+                (ROOT / "validation/schema-policy.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+        bootstrap = self.tmp / "clusters/homelab/bootstrap"
+        bootstrap.mkdir(parents=True, exist_ok=True)
+        projects_document = (
+            projects
+            if projects is not None
+            else list(
+                yaml.safe_load_all(
+                    (ROOT / "clusters/homelab/bootstrap/projects.yaml").read_text(
+                        encoding="utf-8"
+                    )
+                )
+            )
+        )
+        if isinstance(projects_document, list):
+            (bootstrap / "projects.yaml").write_text(
+                yaml.safe_dump_all(projects_document, sort_keys=False), encoding="utf-8"
+            )
+        else:
+            (bootstrap / "projects.yaml").write_text(
+                yaml.safe_dump(projects_document, sort_keys=False), encoding="utf-8"
+            )
+        component = self.tmp / "components/certificates"
+        component.mkdir(parents=True, exist_ok=True)
+        (component / "kustomization.yaml").write_text(
+            "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: []\n",
+            encoding="utf-8",
+        )
+        applications = self.tmp / "clusters/homelab/applications"
+        applications.mkdir(parents=True, exist_ok=True)
+        (applications / "application.yaml").write_text(
+            yaml.safe_dump(application, sort_keys=False), encoding="utf-8"
+        )
+        return self.tmp
+
+    def load_fixture(self, name: str) -> dict:
+        return yaml.safe_load((FIXTURES / name).read_text(encoding="utf-8"))
+
+    def test_repository_policy_passes(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "all"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_multi_source_chart_and_local_application_is_accepted(self) -> None:
+        application = self.load_fixture("application-multi-source.yaml")
+        root = self.make_root(application)
+        self.assertEqual(self.validator.check_yaml_documents(root), [])
+        self.assertEqual(self.validator.check_schema_policy(root), [])
+        self.assertEqual(self.validator.check_argo_graph(root), [])
+
+    def test_single_local_source_application_is_accepted(self) -> None:
+        application = self.load_fixture("application-single-source.yaml")
+        root = self.make_root(application)
+        self.assertEqual(self.validator.check_yaml_documents(root), [])
+        self.assertEqual(self.validator.check_schema_policy(root), [])
+        self.assertEqual(self.validator.check_argo_graph(root), [])
+
+    def test_chart_version_range_fixture_is_rejected(self) -> None:
+        application = self.load_fixture("application-range-version.yaml")
+        root = self.make_root(application)
+        failures = self.validator.check_argo_graph(root)
+        self.assertTrue(failures)
+        joined = "\n".join(failures)
+        self.assertIn("chart version must be exact", joined)
+
+    def test_missing_or_invalid_fields_are_rejected(self) -> None:
+        missing = self.load_fixture("application-missing-fields.yaml")
+        root = self.make_root(
+            missing,
+            catalog_application={
+                "name": "cert-manager",
+                "path": "components/certificates",
+                "project": "platform",
+                "namespace": "cert-manager",
+                "wave": 0,
+                "chart": {
+                    "repoURL": "https://charts.jetstack.io",
+                    "chart": "cert-manager",
+                    "version": "v1.22.0",
+                },
+            },
+        )
+        self.assertTrue(self.validator.check_schema_policy(root))
+        self.assertTrue(self.validator.check_argo_graph(root))
+
+        base = self.load_fixture("application-multi-source.yaml")
+
+        without_annotations = copy.deepcopy(base)
+        without_annotations["metadata"].pop("annotations")
+        root = self.make_root(without_annotations)
+        joined = "\n".join(self.validator.check_argo_graph(root))
+        self.assertIn("prune confirmation", joined)
+
+        without_sync = copy.deepcopy(base)
+        without_sync["spec"]["syncPolicy"]["automated"].pop("allowEmpty")
+        root = self.make_root(without_sync)
+        joined = "\n".join(self.validator.check_argo_graph(root))
+        self.assertIn("safe automated sync", joined)
+
+        wrong_path = copy.deepcopy(base)
+        wrong_path["spec"]["sources"][1]["path"] = "components/other"
+        root = self.make_root(wrong_path)
+        joined = "\n".join(self.validator.check_argo_graph(root))
+        self.assertIn("path is incomplete", joined)
+
+        three_sources = copy.deepcopy(base)
+        three_sources["spec"]["sources"].append(
+            {
+                "repoURL": PLATFORM_REPO_URL,
+                "targetRevision": "main",
+                "path": "components/certificates",
+            }
+        )
+        root = self.make_root(three_sources)
+        joined = "\n".join(self.validator.check_argo_graph(root))
+        self.assertIn("exactly two sources", joined)
+
+        catalog_mismatch = copy.deepcopy(base)
+        root = self.make_root(
+            catalog_mismatch,
+            catalog_application={
+                "name": "cert-manager",
+                "path": "components/certificates",
+                "project": "platform",
+                "namespace": "cert-manager",
+                "wave": 0,
+                "chart": {
+                    "repoURL": "https://charts.jetstack.io",
+                    "chart": "cert-manager",
+                    "version": "v1.21.0",
+                },
+            },
+        )
+        joined = "\n".join(self.validator.check_argo_graph(root))
+        self.assertIn("does not match the catalog", joined)
+
+    def test_secret_scan_skips_tests_fixtures(self) -> None:
+        fixture = self.tmp / "tests/fixtures/policies/leak.txt"
+        fixture.parent.mkdir(parents=True)
+        fixture.write_text(
+            "token: " + "abcdefghijklmnopqrstuvwxyz123456\n", encoding="utf-8"
+        )
+        self.assertEqual(self.validator.check_secrets(self.tmp), [])
+        outside = self.tmp / "clusters/leak.txt"
+        outside.parent.mkdir(parents=True)
+        outside.write_text(
+            "token: " + "abcdefghijklmnopqrstuvwxyz123456\n", encoding="utf-8"
+        )
+        failures = self.validator.check_secrets(self.tmp)
+        self.assertTrue(any("secret-like material" in item for item in failures))
+
+
+if __name__ == "__main__":
+    unittest.main()

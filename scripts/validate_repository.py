@@ -14,6 +14,10 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PLATFORM_REPO_URL = "https://github.com/justin-hayes/alexandria-platform.git"
+EXACT_CHART_VERSION = re.compile(
+    r"^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
+)
 SECRET_PATTERNS = (
     re.compile(r"(?:gh[pousr]|github_pat|AKIA)[A-Za-z0-9_-]{12,}"),
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
@@ -32,16 +36,20 @@ MUTABLE_REFERENCE = re.compile(
 PINNED_ACTION = re.compile(r"uses:\s*[^\s@]+@([0-9a-f]{40})\b")
 
 
-def report(path: Path, message: str) -> str:
-    return f"{path.relative_to(ROOT)}: {message}"
+def report(path: Path, message: str, root: Path = ROOT) -> str:
+    try:
+        display = path.relative_to(root)
+    except ValueError:
+        display = path
+    return f"{display}: {message}"
 
 
-def files() -> Iterable[Path]:
-    yield from sorted(path for path in ROOT.rglob("*") if path.is_file())
+def files(root: Path = ROOT) -> Iterable[Path]:
+    yield from sorted(path for path in root.rglob("*") if path.is_file())
 
 
-def yaml_files() -> Iterable[Path]:
-    for path in files():
+def yaml_files(root: Path = ROOT) -> Iterable[Path]:
+    for path in files(root):
         if (
             path.suffix in {".yaml", ".yml"}
             and "tests" not in path.parts
@@ -58,50 +66,63 @@ def load_documents(path: Path) -> list[dict]:
     return [document for document in documents if document is not None]
 
 
-def check_secrets() -> list[str]:
+def check_secrets(root: Path = ROOT) -> list[str]:
     failures: list[str] = []
-    for path in files():
+    for path in files(root):
         if path.name == "validate_repository.py" or path.suffix == ".pyc":
+            continue
+        relative = path.relative_to(root) if path.is_relative_to(root) else path
+        if relative.parts[:2] == ("tests", "fixtures"):
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")
         if any(pattern.search(text) for pattern in SECRET_PATTERNS):
-            failures.append(report(path, "secret-like material is committed"))
+            failures.append(report(path, "secret-like material is committed", root))
     return failures
 
 
-def check_immutable_references() -> list[str]:
+def check_immutable_references(root: Path = ROOT) -> list[str]:
     failures: list[str] = []
-    workflow_paths = [path for path in files() if ".github/workflows" in path.as_posix()]
+    workflow_paths = [
+        path for path in files(root) if ".github/workflows" in path.as_posix()
+    ]
     for path in workflow_paths:
         for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if "uses:" in line and not PINNED_ACTION.search(line):
-                failures.append(report(path, f"line {line_number} uses an unpinned action"))
-    for path in yaml_files():
+                failures.append(
+                    report(path, f"line {line_number} uses an unpinned action", root)
+                )
+    for path in yaml_files(root):
         for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if MUTABLE_REFERENCE.search(line):
-                failures.append(report(path, f"line {line_number} uses a mutable reference"))
+                failures.append(
+                    report(path, f"line {line_number} uses a mutable reference", root)
+                )
     return failures
 
 
-def check_yaml_documents() -> list[str]:
+def check_yaml_documents(root: Path = ROOT) -> list[str]:
     failures: list[str] = []
-    for path in yaml_files():
+    for path in yaml_files(root):
         try:
             documents = load_documents(path)
         except ValueError as error:
-            failures.append(report(path, f"invalid YAML: {error}"))
+            failures.append(report(path, f"invalid YAML: {error}", root))
             continue
         if path.name == "kustomization.yaml":
             continue
         for document in documents:
             if not isinstance(document, dict):
-                failures.append(report(path, "document must be a mapping"))
+                failures.append(report(path, "document must be a mapping", root))
                 continue
             if not document.get("apiVersion") or not document.get("kind"):
-                failures.append(report(path, "resource must declare apiVersion and kind"))
+                failures.append(
+                    report(path, "resource must declare apiVersion and kind", root)
+                )
             metadata = document.get("metadata")
             if not isinstance(metadata, dict) or not metadata.get("name"):
-                failures.append(report(path, "resource must declare metadata.name"))
+                failures.append(
+                    report(path, "resource must declare metadata.name", root)
+                )
     return failures
 
 
@@ -114,15 +135,15 @@ def nested_value(document: dict, dotted_path: str) -> object:
     return value
 
 
-def check_schema_policy() -> list[str]:
-    policy_path = ROOT / "validation/schema-policy.json"
+def check_schema_policy(root: Path = ROOT) -> list[str]:
+    policy_path = root / "validation/schema-policy.json"
     failures: list[str] = []
     try:
         policy = json.loads(policy_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
-        return [report(policy_path, f"invalid schema policy: {error}")]
+        return [report(policy_path, f"invalid schema policy: {error}", root)]
     schemas = policy.get("schemas", {})
-    for path in yaml_files():
+    for path in yaml_files(root):
         if path.name == "kustomization.yaml":
             continue
         for document in load_documents(path):
@@ -131,152 +152,521 @@ def check_schema_policy() -> list[str]:
             schema_key = f"{document.get('apiVersion')}/{document.get('kind')}"
             required = schemas.get(schema_key)
             if required is None:
-                failures.append(report(path, f"no pinned schema policy for {schema_key}"))
+                failures.append(
+                    report(path, f"no pinned schema policy for {schema_key}", root)
+                )
                 continue
             for field in required:
                 if nested_value(document, field) is None:
-                    failures.append(report(path, f"schema requires {field}"))
+                    failures.append(report(path, f"schema requires {field}", root))
     return failures
 
 
-def check_catalog_paths() -> list[str]:
+def check_catalog_paths(root: Path = ROOT) -> list[str]:
     failures: list[str] = []
-    catalog_path = ROOT / "validation/catalog.json"
+    catalog_path = root / "validation/catalog.json"
     try:
         catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
-        return [report(catalog_path, f"invalid catalog policy: {error}")]
+        return [report(catalog_path, f"invalid catalog policy: {error}", root)]
     for relative in catalog["roots"] + catalog["workload_bindings"]:
-        path = ROOT / relative
+        path = root / relative
         if not path.is_dir() or not (path / "kustomization.yaml").is_file():
-            failures.append(report(catalog_path, f"catalog path is incomplete: {relative}"))
+            failures.append(
+                report(catalog_path, f"catalog path is incomplete: {relative}", root)
+            )
     for unit in catalog["lifecycle_units"]:
-        path = ROOT / "components" / unit
+        path = root / "components" / unit
         if not path.is_dir() or not (path / "kustomization.yaml").is_file():
-            failures.append(report(catalog_path, f"lifecycle unit is incomplete: {unit}"))
+            failures.append(
+                report(catalog_path, f"lifecycle unit is incomplete: {unit}", root)
+            )
+    for application in catalog.get("applications", []):
+        relative = application.get("path") if isinstance(application, dict) else None
+        if not isinstance(relative, str) or not relative.startswith("components/"):
+            failures.append(
+                report(
+                    catalog_path,
+                    f"catalog application path must be under components/: {relative!r}",
+                    root,
+                )
+            )
+            continue
+        path = root / relative
+        if not path.is_dir() or not (path / "kustomization.yaml").is_file():
+            failures.append(
+                report(catalog_path, f"catalog application path is incomplete: {relative}", root)
+            )
     return failures
 
 
-def check_ownership() -> list[str]:
-    policy_path = ROOT / "validation/ownership.json"
+def check_ownership(root: Path = ROOT) -> list[str]:
+    policy_path = root / "validation/ownership.json"
     try:
         policy = json.loads(policy_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
-        return [report(policy_path, f"invalid ownership policy: {error}")]
+        return [report(policy_path, f"invalid ownership policy: {error}", root)]
     bootstrap = set(policy.get("bootstrap", []))
     reconciled = set(policy.get("reconciled", []))
     failures = [
-        report(policy_path, f"ownership overlaps for {resource}")
+        report(policy_path, f"ownership overlaps for {resource}", root)
         for resource in sorted(bootstrap & reconciled)
     ]
     if not bootstrap:
-        failures.append(report(policy_path, "bootstrap ownership domain must be non-empty"))
+        failures.append(
+            report(
+                policy_path,
+                "bootstrap ownership domain must be non-empty",
+                root,
+            )
+        )
     claims = policy.get("resource_claims", {})
     bootstrap_claims = set(claims.get("bootstrap", []))
     reconciled_claims = set(claims.get("reconciled", []))
     for resource in sorted(bootstrap_claims & reconciled_claims):
-        failures.append(report(policy_path, f"resource claims overlap for {resource}"))
+        failures.append(
+            report(policy_path, f"resource claims overlap for {resource}", root)
+        )
     actual_resources = set()
-    for path in yaml_files():
+    for path in yaml_files(root):
         for document in load_documents(path):
             if not isinstance(document, dict) or document.get("kind") == "Kustomization":
                 continue
             metadata = document.get("metadata", {})
+            metadata = metadata if isinstance(metadata, dict) else {}
             actual_resources.add(
                 f"{document.get('apiVersion')}/{document.get('kind')}/"
-                f"{metadata.get('namespace')}/{metadata.get('name')}"
+                f"{metadata.get('namespace') or ''}/{metadata.get('name')}"
             )
     for resource in sorted((bootstrap_claims | reconciled_claims) - actual_resources):
-        failures.append(report(policy_path, f"claimed resource is not declared: {resource}"))
+        failures.append(
+            report(policy_path, f"claimed resource is not declared: {resource}", root)
+        )
     return failures
 
 
-def check_kustomizations() -> list[str]:
+def check_kustomizations(root: Path = ROOT) -> list[str]:
     failures: list[str] = []
-    for path in ROOT.rglob("kustomization.yaml"):
+    for path in root.rglob("kustomization.yaml"):
         try:
             document = yaml.safe_load(path.read_text(encoding="utf-8"))
         except yaml.YAMLError as error:
-            failures.append(report(path, f"invalid Kustomization: {error}"))
+            failures.append(report(path, f"invalid Kustomization: {error}", root))
             continue
         if not isinstance(document, dict) or document.get("kind") != "Kustomization":
-            failures.append(report(path, "must be a Kustomization"))
+            failures.append(report(path, "must be a Kustomization", root))
             continue
         if document.get("generators") or document.get("configMapGenerator") or document.get("secretGenerator"):
-            failures.append(report(path, "generators are forbidden"))
+            failures.append(report(path, "generators are forbidden", root))
         for resource in document.get("resources", []):
             if not isinstance(resource, str) or resource.startswith("http"):
-                failures.append(report(path, "resources must be explicit local paths"))
+                failures.append(
+                    report(path, "resources must be explicit local paths", root)
+                )
                 continue
             target = path.parent / resource
             if not target.exists():
-                failures.append(report(path, f"resource does not exist: {resource}"))
+                failures.append(
+                    report(path, f"resource does not exist: {resource}", root)
+                )
     return failures
 
 
-def check_argo_graph() -> list[str]:
+def _check_local_source(
+    source: object,
+    *,
+    application_name: str,
+    expected_path: object,
+    root: Path,
+    failures: list[str],
+    path: Path,
+) -> None:
+    if not isinstance(source, dict):
+        failures.append(
+            report(path, f"{application_name} local Git source is malformed", root)
+        )
+        return
+    if source.get("repoURL") != PLATFORM_REPO_URL:
+        failures.append(
+            report(path, f"{application_name} has an unexpected source", root)
+        )
+    if source.get("targetRevision") != "main":
+        failures.append(
+            report(
+                path,
+                f"{application_name} must use protected main and an explicit path",
+                root,
+            )
+        )
+    if source.get("chart"):
+        failures.append(
+            report(
+                path,
+                f"{application_name} local Git source must not declare a chart",
+                root,
+            )
+        )
+    local_path = source.get("path")
+    if local_path != expected_path:
+        failures.append(
+            report(
+                path,
+                f"{application_name} must use an explicit path",
+                root,
+            )
+        )
+    if not isinstance(local_path, str) or not local_path.startswith("components/"):
+        failures.append(
+            report(
+                path,
+                f"{application_name} local Git source path must be under components/",
+                root,
+            )
+        )
+        return
+    target = root / local_path
+    if not target.is_dir() or not (target / "kustomization.yaml").is_file():
+        failures.append(
+            report(
+                path,
+                f"{application_name} local Git source path is incomplete: {local_path}",
+                root,
+            )
+        )
+
+
+def _check_chart_source(
+    source: object,
+    *,
+    application_name: str,
+    expected_chart: object,
+    root: Path,
+    failures: list[str],
+    path: Path,
+) -> None:
+    if not isinstance(source, dict):
+        failures.append(
+            report(path, f"{application_name} chart source is malformed", root)
+        )
+        return
+    repo_url = source.get("repoURL")
+    chart = source.get("chart")
+    revision = source.get("targetRevision")
+    if source.get("path") is not None:
+        failures.append(
+            report(
+                path,
+                f"{application_name} chart source must not declare a path",
+                root,
+            )
+        )
+    if not isinstance(repo_url, str) or not repo_url:
+        failures.append(
+            report(path, f"{application_name} chart source requires repoURL", root)
+        )
+    if not isinstance(chart, str) or not chart:
+        failures.append(
+            report(path, f"{application_name} chart source requires chart", root)
+        )
+    if not isinstance(revision, str) or not EXACT_CHART_VERSION.match(revision):
+        failures.append(
+            report(
+                path,
+                f"{application_name} chart version must be exact, got {revision!r}",
+                root,
+            )
+        )
+    if not isinstance(expected_chart, dict):
+        failures.append(
+            report(
+                path,
+                f"{application_name} catalog entry has no chart metadata",
+                root,
+            )
+        )
+        return
+    expected_version = expected_chart.get("version")
+    if not isinstance(expected_version, str) or not EXACT_CHART_VERSION.match(
+        expected_version
+    ):
+        failures.append(
+            report(
+                path,
+                f"catalog chart version for {application_name} must be exact, got {expected_version!r}",
+                root,
+            )
+        )
+    if expected_chart.get("repoURL") != repo_url:
+        failures.append(
+            report(
+                path,
+                f"{application_name} chart repoURL does not match the catalog",
+                root,
+            )
+        )
+    if expected_chart.get("chart") != chart:
+        failures.append(
+            report(
+                path,
+                f"{application_name} chart name does not match the catalog",
+                root,
+            )
+        )
+    if expected_chart.get("version") != revision:
+        failures.append(
+            report(
+                path,
+                f"{application_name} chart version does not match the catalog",
+                root,
+            )
+        )
+
+
+def check_argo_graph(root: Path = ROOT) -> list[str]:
     failures: list[str] = []
-    catalog = json.loads((ROOT / "validation/catalog.json").read_text(encoding="utf-8"))
+    catalog_path = root / "validation/catalog.json"
+    try:
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return [report(catalog_path, f"invalid catalog policy: {error}", root)]
     expected = {item["name"]: item for item in catalog["applications"]}
     applications = []
-    for path in yaml_files():
+    for path in yaml_files(root):
         for document in load_documents(path):
             if isinstance(document, dict) and document.get("kind") == "Application":
                 applications.append((path, document))
-    actual_names = {application[1]["metadata"]["name"] for application in applications}
+    actual_names = {
+        (
+            document.get("metadata", {}).get("name")
+            if isinstance(document.get("metadata"), dict)
+            else None
+        )
+        for _, document in applications
+    }
     if actual_names != set(expected):
-        failures.append("catalog: explicit Applications do not match validation/catalog.json")
+        failures.append(
+            report(
+                catalog_path,
+                "catalog: explicit Applications do not match validation/catalog.json",
+                root,
+            )
+        )
     waves = []
     for path, application in applications:
-        metadata = application["metadata"]
-        spec = application["spec"]
-        expected_application = expected.get(metadata["name"])
+        metadata = application.get("metadata")
+        if not isinstance(metadata, dict):
+            metadata = {}
+        spec = application.get("spec")
+        if not isinstance(spec, dict):
+            spec = {}
+        name = metadata.get("name")
+        expected_application = expected.get(name)
         if expected_application is None:
             continue
-        source = spec.get("source", {})
-        if source.get("repoURL") != "https://github.com/justin-hayes/alexandria-platform.git":
-            failures.append(report(path, f"{metadata['name']} has an unexpected source"))
-        if source.get("targetRevision") != "main" or source.get("path") != expected_application["path"]:
-            failures.append(report(path, f"{metadata['name']} must use protected main and an explicit path"))
-        if spec.get("project") != expected_application["project"]:
-            failures.append(report(path, f"{metadata['name']} has an unexpected AppProject"))
+        if spec.get("project") != expected_application.get("project"):
+            failures.append(
+                report(path, f"{name} has an unexpected AppProject", root)
+            )
         if spec.get("project") == "default":
-            failures.append(report(path, f"{metadata['name']} may not use the default AppProject"))
-        if spec.get("destination", {}).get("namespace") != expected_application["namespace"]:
-            failures.append(report(path, f"{metadata['name']} has an unexpected destination namespace"))
-        automated = spec.get("syncPolicy", {}).get("automated", {})
-        if automated.get("allowEmpty") is not False or not automated.get("prune") or not automated.get("selfHeal"):
-            failures.append(report(path, f"{metadata['name']} must enable safe automated sync"))
-        if metadata.get("annotations", {}).get("argocd.argoproj.io/sync-options") != "Prune=confirm":
-            failures.append(report(path, f"{metadata['name']} must require prune confirmation"))
+            failures.append(
+                report(path, f"{name} may not use the default AppProject", root)
+            )
+        destination = spec.get("destination")
+        if not isinstance(destination, dict):
+            destination = {}
+        if destination.get("namespace") != expected_application.get("namespace"):
+            failures.append(
+                report(
+                    path,
+                    f"{name} has an unexpected destination namespace",
+                    root,
+                )
+            )
+        expected_chart = expected_application.get("chart")
+        has_source = "source" in spec
+        has_sources = "sources" in spec
+        if expected_chart is None:
+            if not has_source or has_sources:
+                failures.append(
+                    report(
+                        path,
+                        f"{name} must use a single local Git source",
+                        root,
+                    )
+                )
+            else:
+                source = spec.get("source")
+                _check_local_source(
+                    source,
+                    application_name=name,
+                    expected_path=expected_application.get("path"),
+                    root=root,
+                    failures=failures,
+                    path=path,
+                )
+        else:
+            if has_source or not has_sources:
+                failures.append(
+                    report(
+                        path,
+                        f"{name} must use spec.sources with one chart and one local source",
+                        root,
+                    )
+                )
+            else:
+                sources = spec.get("sources")
+                if not isinstance(sources, list) or len(sources) != 2:
+                    failures.append(
+                        report(
+                            path,
+                            f"{name} must declare exactly two sources",
+                            root,
+                        )
+                    )
+                else:
+                    chart_sources = [
+                        item
+                        for item in sources
+                        if isinstance(item, dict) and "chart" in item
+                    ]
+                    local_sources = [
+                        item
+                        for item in sources
+                        if isinstance(item, dict) and "chart" not in item
+                    ]
+                    valid_entries = all(isinstance(item, dict) for item in sources)
+                    if (
+                        not valid_entries
+                        or len(chart_sources) != 1
+                        or len(local_sources) != 1
+                    ):
+                        failures.append(
+                            report(
+                                path,
+                                f"{name} must declare exactly one chart source and one local Git source",
+                                root,
+                            )
+                        )
+                    else:
+                        chart_source = chart_sources[0]
+                        local_source = local_sources[0]
+                        _check_chart_source(
+                            chart_source,
+                            application_name=name,
+                            expected_chart=expected_chart,
+                            root=root,
+                            failures=failures,
+                            path=path,
+                        )
+                        _check_local_source(
+                            local_source,
+                            application_name=name,
+                            expected_path=expected_application.get("path"),
+                            root=root,
+                            failures=failures,
+                            path=path,
+                        )
+        sync_policy = spec.get("syncPolicy")
+        if not isinstance(sync_policy, dict):
+            sync_policy = {}
+        automated = sync_policy.get("automated")
+        if not isinstance(automated, dict):
+            automated = {}
+        if (
+            automated.get("allowEmpty") is not False
+            or not automated.get("prune")
+            or not automated.get("selfHeal")
+        ):
+            failures.append(
+                report(path, f"{name} must enable safe automated sync", root)
+            )
+        annotations = metadata.get("annotations")
+        if not isinstance(annotations, dict):
+            annotations = {}
+        if annotations.get("argocd.argoproj.io/sync-options") != "Prune=confirm":
+            failures.append(
+                report(path, f"{name} must require prune confirmation", root)
+            )
         try:
-            wave = int(metadata.get("annotations", {}).get("argocd.argoproj.io/sync-wave", "-1"))
+            wave = int(annotations.get("argocd.argoproj.io/sync-wave", "-1"))
             waves.append(wave)
-            if wave != expected_application["wave"]:
-                failures.append(report(path, f"{metadata['name']} has an unexpected sync wave"))
-        except ValueError:
-            failures.append(report(path, f"{metadata['name']} has an invalid sync wave"))
+            if wave != expected_application.get("wave"):
+                failures.append(
+                    report(path, f"{name} has an unexpected sync wave", root)
+                )
+        except (TypeError, ValueError):
+            failures.append(report(path, f"{name} has an invalid sync wave", root))
     if waves != sorted(waves) or len(set(waves)) != len(waves):
-        failures.append("catalog: lifecycle Application sync waves must be unique and ordered")
+        failures.append(
+            report(
+                catalog_path,
+                "catalog: lifecycle Application sync waves must be unique and ordered",
+                root,
+            )
+        )
     projects = {
         document["metadata"]["name"]: document
-        for path in yaml_files()
+        for path in yaml_files(root)
         for document in load_documents(path)
-        if isinstance(document, dict) and document.get("kind") == "AppProject"
+        if isinstance(document, dict)
+        and document.get("kind") == "AppProject"
+        and isinstance(document.get("metadata"), dict)
     }
-    for _, application in applications:
-        spec = application["spec"]
-        project = projects.get(spec.get("project"), {})
-        destinations = project.get("spec", {}).get("destinations", [])
-        destination = spec.get("destination", {})
+    for path, application in applications:
+        metadata = application.get("metadata")
+        if not isinstance(metadata, dict):
+            metadata = {}
+        spec = application.get("spec")
+        if not isinstance(spec, dict):
+            spec = {}
+        name = metadata.get("name")
+        expected_application = expected.get(name)
+        if expected_application is None:
+            continue
+        project = projects.get(spec.get("project"))
+        project_spec = project.get("spec", {}) if isinstance(project, dict) else {}
+        if not isinstance(project_spec, dict):
+            project_spec = {}
+        destination = spec.get("destination")
+        if not isinstance(destination, dict):
+            destination = {}
+        destinations = project_spec.get("destinations", [])
+        if not isinstance(destinations, list):
+            destinations = []
         if not any(
-            item.get("server") == destination.get("server")
+            isinstance(item, dict)
+            and item.get("server") == destination.get("server")
             and item.get("namespace") == destination.get("namespace")
             for item in destinations
         ):
             failures.append(
-                f"catalog: {application['metadata']['name']} targets a namespace outside its AppProject"
+                report(
+                    path,
+                    f"catalog: {name} targets a namespace outside its AppProject",
+                    root,
+                )
             )
+        source_repos = project_spec.get("sourceRepos", [])
+        if not isinstance(source_repos, list):
+            source_repos = []
+        source_urls: list[object] = []
+        if "sources" in spec and isinstance(spec.get("sources"), list):
+            source_urls.extend(
+                item.get("repoURL")
+                for item in spec["sources"]
+                if isinstance(item, dict)
+            )
+        elif isinstance(spec.get("source"), dict):
+            source_urls.append(spec["source"].get("repoURL"))
+        for repo_url in source_urls:
+            if repo_url not in source_repos:
+                failures.append(
+                    report(
+                        path,
+                        f"catalog: {name} uses a source outside its AppProject: {repo_url}",
+                        root,
+                    )
+                )
     return failures
 
 
