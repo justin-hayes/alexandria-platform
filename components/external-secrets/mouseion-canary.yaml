@@ -1,0 +1,19 @@
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: mouseion-canary
+  namespace: external-secrets
+spec:
+  refreshInterval: 1h0m0s
+  refreshPolicy: Periodic
+  secretStoreRef:
+    name: bitwarden-mouseion
+    kind: ClusterSecretStore
+  target:
+    name: mouseion-canary
+    creationPolicy: Owner
+    deletionPolicy: Retain
+  data:
+    - secretKey: value
+      remoteRef:
+        key: mouseion.canary.value

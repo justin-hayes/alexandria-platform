@@ -24,8 +24,10 @@ The `external-secrets` package installs External Secrets chart `3.0.0` from
 `ghcr.io/external-secrets/charts` with the Bitwarden SDK server enabled and
 push reconcilers off. Its local `components/external-secrets` source declares
 `ClusterSecretStore bitwarden-platform`, limited to the explicit namespaces
-`external-secrets`, `platform-gateway`, `tailscale`, and `argocd`, and the
-`platform-canary` `ExternalSecret`. Repository checks require every
+`external-secrets`, `platform-gateway`, `tailscale`, and `argocd`;
+`ClusterSecretStore bitwarden-mouseion`, limited to the explicit namespaces
+`external-secrets` and `mouseion`; and the `platform-canary` and
+`mouseion-canary` `ExternalSecret`s. Repository checks require every
 `ExternalSecret` to use explicit `spec.data`, project- or component-scoped
 `<scope>.<secret>.<key>` remote keys, `refreshInterval: 1h0m0s` with
 `refreshPolicy: Periodic`, and target creation/deletion policies `Owner` and
