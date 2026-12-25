@@ -18,6 +18,33 @@
       "spec.issuerRef.kind",
       "spec.issuerRef.group"
     ],
+    "external-secrets.io/v1/ClusterSecretStore": [
+      "metadata.name",
+      "spec.conditions",
+      "spec.provider.bitwardensecretsmanager.apiURL",
+      "spec.provider.bitwardensecretsmanager.identityURL",
+      "spec.provider.bitwardensecretsmanager.organizationID",
+      "spec.provider.bitwardensecretsmanager.projectID",
+      "spec.provider.bitwardensecretsmanager.bitwardenServerSDKURL",
+      "spec.provider.bitwardensecretsmanager.auth.secretRef.credentials.name",
+      "spec.provider.bitwardensecretsmanager.auth.secretRef.credentials.key",
+      "spec.provider.bitwardensecretsmanager.auth.secretRef.credentials.namespace",
+      "spec.provider.bitwardensecretsmanager.caProvider.type",
+      "spec.provider.bitwardensecretsmanager.caProvider.name",
+      "spec.provider.bitwardensecretsmanager.caProvider.key",
+      "spec.provider.bitwardensecretsmanager.caProvider.namespace"
+    ],
+    "external-secrets.io/v1/ExternalSecret": [
+      "metadata.name",
+      "metadata.namespace",
+      "spec.secretStoreRef.name",
+      "spec.secretStoreRef.kind",
+      "spec.refreshInterval",
+      "spec.refreshPolicy",
+      "spec.target.creationPolicy",
+      "spec.target.deletionPolicy",
+      "spec.data"
+    ],
     "argoproj.io/v1alpha1/AppProject": [
       "metadata.name",
       "metadata.namespace",

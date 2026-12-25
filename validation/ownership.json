@@ -4,7 +4,8 @@
     "argocd-project-mouseion"
   ],
   "reconciled": [
-    "cert-manager"
+    "cert-manager",
+    "external-secrets"
   ],
   "resource_claims": {
     "bootstrap": [
@@ -13,6 +14,7 @@
     ],
     "reconciled": [
       "argoproj.io/v1alpha1/Application/argocd/cert-manager",
+      "argoproj.io/v1alpha1/Application/argocd/external-secrets",
       "v1/Namespace//cert-manager"
     ]
   }

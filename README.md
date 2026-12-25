@@ -20,6 +20,18 @@ owned by `alexandria-infra`; this repository starts at the handoff boundary.
 - `scripts/render_sources.py` renders catalog Helm chart sources with `helm
   template` and local component Kustomize sources for schema validation.
 
+The `external-secrets` package installs External Secrets chart `3.0.0` from
+`ghcr.io/external-secrets/charts` with the Bitwarden SDK server enabled and
+push reconcilers off. Its local `components/external-secrets` source declares
+`ClusterSecretStore bitwarden-platform`, limited to the explicit namespaces
+`external-secrets`, `platform-gateway`, `tailscale`, and `argocd`, and the
+`platform-canary` `ExternalSecret`. Repository checks require every
+`ExternalSecret` to use explicit `spec.data`, project- or component-scoped
+`<scope>.<secret>.<key>` remote keys, `refreshInterval: 1h0m0s` with
+`refreshPolicy: Periodic`, and target creation/deletion policies `Owner` and
+`Retain`; they forbid `dataFrom.find`, `PushSecret`, inline CA bundles, and
+namespace regex or selector allowlists.
+
 The catalog deliberately has no ApplicationSet, directory generator, recursive
 hierarchy, speculative environment overlay, or mutable package reference.
 Applications join the catalog only when built, and sync waves express their
