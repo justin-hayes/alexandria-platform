@@ -426,6 +426,183 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             set(platform_namespaces) & set(mouseion_namespaces), {"external-secrets"}
         )
 
+    def certificate_policy_failures(self, fixture_name: str) -> list[str]:
+        target = self.tmp / "components/platform-gateway" / fixture_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            (FIXTURES / fixture_name).read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        return self.validator.check_certificate_policy(self.tmp)
+
+    def test_cluster_issuer_is_rejected(self) -> None:
+        joined = "\n".join(self.certificate_policy_failures("cluster-issuer.yaml"))
+        self.assertIn("ClusterIssuer is forbidden", joined)
+
+    def test_http01_solver_is_rejected(self) -> None:
+        joined = "\n".join(self.certificate_policy_failures("issuer-http01.yaml"))
+        self.assertIn("HTTP-01 solver is forbidden", joined)
+
+    def test_committed_token_is_rejected(self) -> None:
+        target = self.tmp / "components/platform-gateway/leak.yaml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            (FIXTURES / "committed-token.yaml").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        failures = self.validator.check_secrets(self.tmp)
+        self.assertTrue(any("secret-like material" in item for item in failures))
+
+    def test_platform_gateway_package_declares_staging_certificate(self) -> None:
+        component = ROOT / "components/platform-gateway"
+        namespace = yaml.safe_load(
+            (component / "namespace.yaml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(namespace["metadata"]["name"], "platform-gateway")
+
+        issuer = yaml.safe_load(
+            (component / "issuer-staging.yaml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(issuer["kind"], "Issuer")
+        self.assertEqual(issuer["metadata"]["name"], "letsencrypt-staging")
+        self.assertEqual(issuer["metadata"]["namespace"], "platform-gateway")
+        self.assertEqual(
+            issuer["spec"]["acme"]["server"],
+            "https://acme-staging-v02.api.letsencrypt.org/directory",
+        )
+        self.assertEqual(
+            issuer["spec"]["acme"]["privateKeySecretRef"]["name"],
+            "letsencrypt-staging-account-key",
+        )
+        solvers = issuer["spec"]["acme"]["solvers"]
+        self.assertEqual(len(solvers), 1)
+        self.assertNotIn("http01", solvers[0])
+        webhook = solvers[0]["dns01"]["webhook"]
+        self.assertEqual(webhook["groupName"], "de.su541.acme")
+        self.assertEqual(webhook["solverName"], "desec")
+        self.assertEqual(
+            webhook["config"]["apiKeySecretRef"],
+            {"name": "desec-io-token", "key": "token"},
+        )
+
+        certificate = yaml.safe_load(
+            (component / "certificate-wildcard.yaml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(certificate["kind"], "Certificate")
+        self.assertEqual(certificate["metadata"]["name"], "wildcard-apps")
+        self.assertEqual(certificate["metadata"]["namespace"], "platform-gateway")
+        self.assertEqual(certificate["spec"]["secretName"], "wildcard-apps-tls")
+        self.assertEqual(certificate["spec"]["dnsNames"], ["*.apps.justinhayes.me"])
+        self.assertEqual(
+            certificate["spec"]["issuerRef"],
+            {
+                "name": "letsencrypt-staging",
+                "kind": "Issuer",
+                "group": "cert-manager.io",
+            },
+        )
+        self.assertEqual(certificate["spec"]["privateKey"]["rotationPolicy"], "Always")
+
+        external_secret = yaml.safe_load(
+            (component / "desec-token-external-secret.yaml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(external_secret["kind"], "ExternalSecret")
+        self.assertEqual(
+            external_secret["metadata"]["namespace"], "platform-gateway"
+        )
+        self.assertEqual(
+            external_secret["spec"]["secretStoreRef"],
+            {"name": "bitwarden-platform", "kind": "ClusterSecretStore"},
+        )
+        self.assertEqual(external_secret["spec"]["target"]["name"], "desec-io-token")
+        self.assertEqual(
+            external_secret["spec"]["data"],
+            [
+                {
+                    "secretKey": "token",
+                    "remoteRef": {"key": "platform-gateway.desec.token"},
+                }
+            ],
+        )
+        self.assertNotIn("dataFrom", external_secret["spec"])
+
+        rbac = list(
+            yaml.safe_load_all((component / "rbac.yaml").read_text(encoding="utf-8"))
+        )
+        role = next(document for document in rbac if document["kind"] == "Role")
+        binding = next(
+            document for document in rbac if document["kind"] == "RoleBinding"
+        )
+        self.assertEqual(role["metadata"]["namespace"], "platform-gateway")
+        self.assertEqual(
+            role["rules"],
+            [
+                {
+                    "apiGroups": [""],
+                    "resources": ["secrets"],
+                    "resourceNames": ["desec-io-token"],
+                    "verbs": ["get"],
+                }
+            ],
+        )
+        self.assertEqual(binding["metadata"]["namespace"], "platform-gateway")
+        self.assertEqual(
+            binding["subjects"],
+            [
+                {
+                    "kind": "ServiceAccount",
+                    "name": "desec-webhook-cert-manager-desec-webhook",
+                    "namespace": "cert-manager",
+                }
+            ],
+        )
+
+    def test_webhook_application_pins_chart_and_image_digest(self) -> None:
+        application = yaml.safe_load(
+            (
+                ROOT
+                / "clusters/homelab/applications/webhook.yaml"
+            ).read_text(encoding="utf-8")
+        )
+        chart_source = next(
+            source for source in application["spec"]["sources"] if "chart" in source
+        )
+        self.assertEqual(chart_source["repoURL"], "ghcr.io/su541/helm")
+        self.assertEqual(chart_source["chart"], "cert-manager-desec-webhook")
+        self.assertEqual(chart_source["targetRevision"], "2.0.2")
+        self.assertEqual(chart_source["helm"]["releaseName"], "desec-webhook")
+        values = yaml.safe_load(chart_source["helm"]["values"])
+        self.assertRegex(
+            values["image"]["tag"],
+            r"^2\.0\.2@sha256:[0-9a-f]{64}$",
+        )
+        self.assertEqual(
+            values["certManager"],
+            {"namespace": "cert-manager", "serviceAccountName": "cert-manager"},
+        )
+        self.assertEqual(values["groupName"], "de.su541.acme")
+        self.assertEqual(values["secretName"], ["desec-io-token"])
+
+    def test_rendered_platform_gateway_has_no_forbidden_resources_or_material(self) -> None:
+        result = subprocess.run(
+            ["kubectl", "kustomize", "components/platform-gateway"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        documents = [
+            document
+            for document in yaml.safe_load_all(result.stdout)
+            if document is not None
+        ]
+        self.assertNotIn("ClusterIssuer", {doc["kind"] for doc in documents})
+        for document in documents:
+            if document["kind"] in {"Issuer", "ClusterIssuer"}:
+                for solver in document["spec"]["acme"]["solvers"]:
+                    self.assertNotIn("http01", solver)
+        self.assertNotIn("PRIVATE KEY", result.stdout)
+
     def test_secret_scan_skips_tests_fixtures(self) -> None:
         fixture = self.tmp / "tests/fixtures/policies/leak.txt"
         fixture.parent.mkdir(parents=True)

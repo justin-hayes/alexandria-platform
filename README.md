@@ -34,6 +34,31 @@ push reconcilers off. Its local `components/external-secrets` source declares
 `Retain`; they forbid `dataFrom.find`, `PushSecret`, inline CA bundles, and
 namespace regex or selector allowlists.
 
+The `platform-gateway` package installs `cert-manager-desec-webhook` chart
+`2.0.2` from `ghcr.io/su541/helm` (OCI artifact
+`oci://ghcr.io/su541/helm/cert-manager-desec-webhook`) into `cert-manager`,
+with image `ghcr.io/su541/cert-manager-desec-webhook:2.0.2@sha256:5a196a9553b0eaa3cc597afe65188dcc180072638d70862e8d61e30ae7add591`
+pinned by digest. Its local `components/platform-gateway` source declares the
+`platform-gateway` Namespace; `ExternalSecret desec-token` reading
+`platform-gateway.desec.token` into Secret `desec-io-token` key `token`;
+namespaced Issuer `letsencrypt-staging` using the Let's Encrypt staging ACME
+server and DNS-01 through webhook group `de.su541.acme`, solver `desec`;
+Certificate `wildcard-apps` covering `*.apps.justinhayes.me` into Secret
+`wildcard-apps-tls` with private-key rotation on renewal; and Role/RoleBinding
+`desec-webhook:secret-reader` giving the webhook ServiceAccount
+`desec-webhook-cert-manager-desec-webhook` get access only to Secret
+`desec-io-token` in `platform-gateway`. The production ACME server switch lands
+in a second pull request; the Gateway later consumes `wildcard-apps-tls`.
+Repository checks forbid `ClusterIssuer` and HTTP-01 solvers. Cert-manager keeps
+its default authoritative-nameserver check with no recursive-only option.
+
+Pinned `cert-manager-desec-webhook` 2.0.2 source review: the solver reads only
+the token Secret referenced by `apiKeySecretRef` in the Issuer's namespace (the
+chart also reads the apiserver requestheader ConfigMap for delegated
+authentication) and contacts the Kubernetes API server and the deSEC API at
+`https://desec.io/api/v1/` to look up the responsible domain and manage TXT
+records. It contacts no other hosts and sends no data elsewhere.
+
 The catalog deliberately has no ApplicationSet, directory generator, recursive
 hierarchy, speculative environment overlay, or mutable package reference.
 Applications join the catalog only when built, and sync waves express their

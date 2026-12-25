@@ -9,6 +9,7 @@ spec:
   description: Alexandria platform lifecycle units
   sourceRepos:
     - ghcr.io/external-secrets/charts
+    - ghcr.io/su541/helm
     - https://charts.jetstack.io
     - https://github.com/justin-hayes/alexandria-platform.git
   destinations:
@@ -17,6 +18,8 @@ spec:
     - namespace: cert-manager
       server: https://kubernetes.default.svc
     - namespace: external-secrets
+      server: https://kubernetes.default.svc
+    - namespace: kube-system
       server: https://kubernetes.default.svc
     - namespace: platform-gateway
       server: https://kubernetes.default.svc
@@ -29,6 +32,8 @@ spec:
   clusterResourceWhitelist:
     - group: ""
       kind: Namespace
+    - group: apiregistration.k8s.io
+      kind: APIService
     - group: admissionregistration.k8s.io
       kind: MutatingWebhookConfiguration
     - group: admissionregistration.k8s.io

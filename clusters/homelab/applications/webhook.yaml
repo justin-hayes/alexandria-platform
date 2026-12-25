@@ -1,0 +1,37 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cert-manager-desec-webhook
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=confirm
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  project: platform
+  sources:
+    - repoURL: ghcr.io/su541/helm
+      chart: cert-manager-desec-webhook
+      targetRevision: 2.0.2
+      helm:
+        releaseName: desec-webhook
+        values: |
+          certManager:
+            namespace: cert-manager
+            serviceAccountName: cert-manager
+          groupName: de.su541.acme
+          image:
+            repository: ghcr.io/su541/cert-manager-desec-webhook
+            tag: "2.0.2@sha256:5a196a9553b0eaa3cc597afe65188dcc180072638d70862e8d61e30ae7add591"
+          secretName:
+            - desec-io-token
+    - repoURL: https://github.com/justin-hayes/alexandria-platform.git
+      targetRevision: main
+      path: components/platform-gateway
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: cert-manager
+  syncPolicy:
+    automated:
+      allowEmpty: false
+      prune: true
+      selfHeal: true

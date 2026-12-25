@@ -5,7 +5,8 @@
   ],
   "lifecycle_units": [
     "certificates",
-    "external-secrets"
+    "external-secrets",
+    "platform-gateway"
   ],
   "workload_bindings": [],
   "applications": [
@@ -31,6 +32,18 @@
         "repoURL": "ghcr.io/external-secrets/charts",
         "chart": "external-secrets",
         "version": "3.0.0"
+      }
+    },
+    {
+      "name": "cert-manager-desec-webhook",
+      "path": "components/platform-gateway",
+      "project": "platform",
+      "namespace": "cert-manager",
+      "wave": 2,
+      "chart": {
+        "repoURL": "ghcr.io/su541/helm",
+        "chart": "cert-manager-desec-webhook",
+        "version": "2.0.2"
       }
     }
   ]
