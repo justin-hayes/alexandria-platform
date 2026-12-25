@@ -1,0 +1,22 @@
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: operator-oauth
+  namespace: tailscale
+spec:
+  refreshInterval: 1h0m0s
+  refreshPolicy: Periodic
+  secretStoreRef:
+    name: bitwarden-platform
+    kind: ClusterSecretStore
+  target:
+    name: operator-oauth
+    creationPolicy: Owner
+    deletionPolicy: Retain
+  data:
+    - secretKey: client_id
+      remoteRef:
+        key: tailscale.operator-oauth.client_id
+    - secretKey: client_secret
+      remoteRef:
+        key: tailscale.operator-oauth.client_secret
