@@ -328,6 +328,104 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             canary["spec"]["data"][0]["remoteRef"]["key"], "platform.canary.value"
         )
 
+    def test_external_secrets_package_declares_mouseion_store_and_canary(self) -> None:
+        store = yaml.safe_load(
+            (ROOT / "components/external-secrets/store-mouseion.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(store["metadata"]["name"], "bitwarden-mouseion")
+        self.assertEqual(
+            store["spec"]["conditions"],
+            [
+                {
+                    "namespaces": [
+                        "external-secrets",
+                        "mouseion",
+                    ]
+                }
+            ],
+        )
+        provider = store["spec"]["provider"]["bitwardensecretsmanager"]
+        self.assertEqual(provider["apiURL"], "https://vault.bitwarden.eu/api")
+        self.assertEqual(provider["identityURL"], "https://vault.bitwarden.eu/identity")
+        self.assertEqual(
+            provider["organizationID"], "ec7302c3-8c90-4f85-9167-b4e800fc3206"
+        )
+        self.assertEqual(provider["projectID"], "e15e2d44-2708-4305-abb4-b4f2013616d0")
+        self.assertEqual(
+            provider["bitwardenServerSDKURL"],
+            "https://bitwarden-sdk-server.external-secrets.svc.cluster.local:9998",
+        )
+        credentials = provider["auth"]["secretRef"]["credentials"]
+        self.assertEqual(
+            credentials,
+            {
+                "name": "bitwarden-mouseion-token",
+                "key": "token",
+                "namespace": "external-secrets",
+            },
+        )
+        self.assertEqual(
+            provider["caProvider"],
+            {
+                "type": "Secret",
+                "name": "bitwarden-tls-certs",
+                "key": "ca.crt",
+                "namespace": "external-secrets",
+            },
+        )
+        canary = yaml.safe_load(
+            (ROOT / "components/external-secrets/mouseion-canary.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(canary["metadata"]["name"], "mouseion-canary")
+        self.assertEqual(canary["metadata"]["namespace"], "external-secrets")
+        self.assertEqual(canary["spec"]["refreshInterval"], "1h0m0s")
+        self.assertEqual(canary["spec"]["refreshPolicy"], "Periodic")
+        self.assertEqual(
+            canary["spec"]["secretStoreRef"],
+            {"name": "bitwarden-mouseion", "kind": "ClusterSecretStore"},
+        )
+        self.assertEqual(
+            canary["spec"]["target"],
+            {
+                "name": "mouseion-canary",
+                "creationPolicy": "Owner",
+                "deletionPolicy": "Retain",
+            },
+        )
+        self.assertEqual(
+            canary["spec"]["data"],
+            [
+                {
+                    "secretKey": "value",
+                    "remoteRef": {"key": "mouseion.canary.value"},
+                }
+            ],
+        )
+        self.assertNotIn("dataFrom", canary["spec"])
+
+    def test_secret_stores_limit_namespaces_to_their_project_scope(self) -> None:
+        platform = yaml.safe_load(
+            (ROOT / "components/external-secrets/store.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        mouseion = yaml.safe_load(
+            (ROOT / "components/external-secrets/store-mouseion.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        platform_namespaces = platform["spec"]["conditions"][0]["namespaces"]
+        mouseion_namespaces = mouseion["spec"]["conditions"][0]["namespaces"]
+        self.assertEqual(platform_namespaces, ["external-secrets", "platform-gateway", "tailscale", "argocd"])
+        self.assertEqual(mouseion_namespaces, ["external-secrets", "mouseion"])
+        self.assertEqual(
+            set(platform_namespaces) & set(mouseion_namespaces), {"external-secrets"}
+        )
+
     def test_secret_scan_skips_tests_fixtures(self) -> None:
         fixture = self.tmp / "tests/fixtures/policies/leak.txt"
         fixture.parent.mkdir(parents=True)
