@@ -47,7 +47,10 @@ Certificate `wildcard-apps` covering `*.apps.justinhayes.me` into Secret
 `wildcard-apps-tls` with private-key rotation on renewal; and Role/RoleBinding
 `desec-webhook:secret-reader` giving the webhook ServiceAccount
 `desec-webhook-cert-manager-desec-webhook` get access only to Secret
-`desec-io-token` in `platform-gateway`. The production ACME server switch lands
+`desec-io-token` in `platform-gateway`. The `platform` AppProject also permits
+the `kube-system` destination and the `APIService` kind solely because the chart
+renders its authentication-reader RoleBinding in `kube-system` and its
+`APIService` is cluster-scoped. The production ACME server switch lands
 in a second pull request; the Gateway later consumes `wildcard-apps-tls`.
 Repository checks forbid `ClusterIssuer` and HTTP-01 solvers. Cert-manager keeps
 its default authoritative-nameserver check with no recursive-only option.

@@ -571,9 +571,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertEqual(chart_source["targetRevision"], "2.0.2")
         self.assertEqual(chart_source["helm"]["releaseName"], "desec-webhook")
         values = yaml.safe_load(chart_source["helm"]["values"])
-        self.assertRegex(
+        self.assertEqual(
             values["image"]["tag"],
-            r"^2\.0\.2@sha256:[0-9a-f]{64}$",
+            "2.0.2@sha256:5a196a9553b0eaa3cc597afe65188dcc180072638d70862e8d61e30ae7add591",
         )
         self.assertEqual(
             values["certManager"],
