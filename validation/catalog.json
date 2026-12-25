@@ -3,22 +3,7 @@
     "clusters/homelab/bootstrap",
     "clusters/homelab"
   ],
-  "lifecycle_units": [
-    "certificates",
-    "secrets",
-    "tailnet",
-    "edge",
-    "access"
-  ],
-  "workload_bindings": [
-    "workloads/mouseion"
-  ],
-  "applications": [
-    {"name": "platform-certificates", "path": "components/certificates", "wave": 10, "project": "platform", "namespace": "cert-manager"},
-    {"name": "platform-secrets", "path": "components/secrets", "wave": 20, "project": "platform", "namespace": "external-secrets"},
-    {"name": "platform-tailnet", "path": "components/tailnet", "wave": 30, "project": "platform", "namespace": "tailscale"},
-    {"name": "platform-edge", "path": "components/edge", "wave": 40, "project": "platform", "namespace": "platform-gateway"},
-    {"name": "platform-access", "path": "components/access", "wave": 50, "project": "platform", "namespace": "platform-system"},
-    {"name": "platform-workload-boundaries", "path": "workloads/mouseion", "wave": 60, "project": "platform", "namespace": "mouseion"}
-  ]
+  "lifecycle_units": [],
+  "workload_bindings": [],
+  "applications": []
 }
