@@ -1,6 +1,23 @@
 {
   "schemas": {
     "v1/ConfigMap": ["metadata.name", "metadata.namespace"],
+    "v1/Namespace": ["metadata.name"],
+    "cert-manager.io/v1/Issuer": [
+      "metadata.name",
+      "metadata.namespace",
+      "spec"
+    ],
+    "cert-manager.io/v1/Certificate": [
+      "metadata.name",
+      "metadata.namespace",
+      "spec.secretName",
+      "spec.privateKey.algorithm",
+      "spec.privateKey.encoding",
+      "spec.privateKey.size",
+      "spec.issuerRef.name",
+      "spec.issuerRef.kind",
+      "spec.issuerRef.group"
+    ],
     "argoproj.io/v1alpha1/AppProject": [
       "metadata.name",
       "metadata.namespace",
@@ -13,9 +30,6 @@
       "metadata.name",
       "metadata.namespace",
       "spec.project",
-      "spec.source.repoURL",
-      "spec.source.targetRevision",
-      "spec.source.path",
       "spec.destination.server",
       "spec.destination.namespace",
       "spec.syncPolicy.automated.allowEmpty",

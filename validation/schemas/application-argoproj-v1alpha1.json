@@ -13,7 +13,27 @@
     },
     "spec": {
       "type": "object",
-      "required": ["project", "source", "destination", "syncPolicy"],
+      "required": ["project", "destination", "syncPolicy"],
+      "anyOf": [
+        {"required": ["source"]},
+        {"required": ["sources"]}
+      ],
+      "properties": {
+        "source": {
+          "type": "object",
+          "required": ["repoURL", "targetRevision", "path"],
+          "additionalProperties": true
+        },
+        "sources": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "required": ["repoURL", "targetRevision"],
+            "additionalProperties": true
+          }
+        }
+      },
       "additionalProperties": true
     }
   },

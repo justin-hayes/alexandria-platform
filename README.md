@@ -11,8 +11,14 @@ owned by `alexandria-infra`; this repository starts at the handoff boundary.
 - `clusters/homelab/` is the complete, explicit catalog for the homelab. It
   starts with only the projects; each Application and its component catalog are
   added by the ticket that builds them (ADR 0008 §6).
-- `validation/` records ownership and catalog policy used by pull requests.
+- `components/` holds the local Kubernetes resources for each package. A package
+  Application uses either two sources (an upstream Helm chart pinned to an exact
+  version plus its local `components/` folder) or a single local Git source.
+- `validation/` records ownership, catalog, and schema policy used by pull
+  requests.
 - `scripts/validate_repository.py` performs credential-free policy checks.
+- `scripts/render_sources.py` renders catalog Helm chart sources with `helm
+  template` and local component Kustomize sources for schema validation.
 
 The catalog deliberately has no ApplicationSet, directory generator, recursive
 hierarchy, speculative environment overlay, or mutable package reference.
@@ -22,16 +28,26 @@ confirmation at the resource boundary.
 
 ## Local validation
 
-The pull-request gate requires Python 3.13, PyYAML 6.0.2, Go 1.26.6 for the
-pinned Kubeconform validator, and a `kubectl` client with Kustomize support:
+The pull-request gate requires Python 3.13, PyYAML 6.0.2, Helm 3.18.4, Go
+1.26.6 for the pinned Kubeconform validator, and a `kubectl` client with
+Kustomize support:
 
 ```bash
 python3 -m pip install pyyaml==6.0.2
+helm version --short
 go install github.com/yannh/kubeconform/cmd/kubeconform@v0.6.7
 python3 scripts/validate_repository.py all
-kubectl kustomize clusters/homelab/bootstrap
-kubectl kustomize clusters/homelab
+python3 -m unittest discover -s tests -v --durations 0
+kubectl kustomize clusters/homelab/bootstrap > bootstrap.yaml
+kubectl kustomize clusters/homelab > platform.yaml
+python3 scripts/render_sources.py --output rendered
+kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.36.0 \
+  -schema-location default \
+  -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/master/{{.NormalizedKubernetesVersion}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
+  -schema-location 'validation/schemas/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
+  bootstrap.yaml platform.yaml rendered/helm/*.yaml rendered/kustomize/*.yaml
 ```
 
-The checks never contact a cluster, LAN service, registry, secret manager, or
-private package source.
+Pull-request checks fetch only public Helm charts from public chart
+repositories without credentials. They never contact a cluster, LAN service,
+secret manager, private registry, or private package source.
