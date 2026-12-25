@@ -62,6 +62,19 @@ authentication) and contacts the Kubernetes API server and the deSEC API at
 `https://desec.io/api/v1/` to look up the responsible domain and manage TXT
 records. It contacts no other hosts and sends no data elsewhere.
 
+The `tailscale` package installs the Tailscale Operator chart `1.106.6` from
+`https://pkgs.tailscale.com/helmcharts` into the `tailscale` namespace. The
+Operator authenticates with the `tag:k8s-operator` tag; its proxies default to
+`tag:alexandria-platform`; the API server proxy and Tailscale Ingress class are
+disabled. Its local `components/tailscale` source creates the `tailscale`
+Namespace and the `operator-oauth` `ExternalSecret`, which materializes the
+chart's `operator-oauth` Secret keys `client_id` and `client_secret` from
+Bitwarden keys `tailscale.operator-oauth.client_id` and
+`tailscale.operator-oauth.client_secret`. Rendered output checks forbid
+`Connector` resources, Tailscale `Ingress` resources, and OAuth credential
+Secrets or values; the Connector arrives with #13 and private DNS with #4.
+The chart's operator and proxy images use its exact `v1.106.6` appVersion.
+
 The catalog deliberately has no ApplicationSet, directory generator, recursive
 hierarchy, speculative environment overlay, or mutable package reference.
 Applications join the catalog only when built, and sync waves express their

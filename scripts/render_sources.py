@@ -13,6 +13,11 @@ from pathlib import Path
 
 import yaml
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from validate_repository import check_rendered_documents
+
 
 ROOT = Path(__file__).resolve().parents[1]
 EXACT_CHART_VERSION = re.compile(
@@ -34,6 +39,18 @@ def yaml_files(root: Path) -> list[Path]:
 def load_documents(path: Path) -> list[dict]:
     documents = list(yaml.safe_load_all(path.read_text(encoding="utf-8")))
     return [document for document in documents if document is not None]
+
+
+def validate_rendered(path: Path) -> int:
+    try:
+        documents = load_documents(path)
+    except (OSError, yaml.YAMLError) as error:
+        print(f"ERROR: rendered output {path} is invalid YAML: {error}", file=sys.stderr)
+        return 2
+    failures = check_rendered_documents(documents, str(path))
+    for failure in failures:
+        print(f"ERROR: {failure}", file=sys.stderr)
+    return 2 if failures else 0
 
 
 def applications(root: Path) -> dict[str, dict]:
@@ -83,6 +100,8 @@ def main() -> int:
             return 2
         local_target = kustomize_output / f"{name}.yaml"
         local_target.write_text(local_result.stdout, encoding="utf-8")
+        if validate_rendered(local_target) != 0:
+            return 2
         rendered.append(local_target)
         print(local_target)
         if "chart" not in entry:
@@ -197,6 +216,8 @@ def main() -> int:
             return 2
         target = helm_output / f"{name}-{chart}.yaml"
         target.write_text(result.stdout, encoding="utf-8")
+        if validate_rendered(target) != 0:
+            return 2
         rendered.append(target)
         print(target)
     if not rendered:

@@ -6,7 +6,8 @@
   "reconciled": [
     "cert-manager",
     "external-secrets",
-    "platform-gateway"
+    "platform-gateway",
+    "tailscale"
   ],
   "resource_claims": {
     "bootstrap": [
@@ -15,10 +16,12 @@
     ],
     "reconciled": [
       "argoproj.io/v1alpha1/Application/argocd/cert-manager",
-      "argoproj.io/v1alpha1/Application/argocd/external-secrets",
       "argoproj.io/v1alpha1/Application/argocd/cert-manager-desec-webhook",
+      "argoproj.io/v1alpha1/Application/argocd/external-secrets",
+      "argoproj.io/v1alpha1/Application/argocd/tailscale-operator",
       "v1/Namespace//cert-manager",
-      "v1/Namespace//platform-gateway"
+      "v1/Namespace//platform-gateway",
+      "v1/Namespace//tailscale"
     ]
   }
 }

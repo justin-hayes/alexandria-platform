@@ -4,4 +4,5 @@ resources:
   - bootstrap/projects.yaml
   - applications/cert-manager.yaml
   - applications/external-secrets.yaml
+  - applications/tailscale-operator.yaml
   - applications/webhook.yaml

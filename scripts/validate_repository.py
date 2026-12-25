@@ -373,6 +373,70 @@ def check_certificate_policy(root: Path = ROOT) -> list[str]:
     return failures
 
 
+def tailscale_document_failures(document: dict) -> list[str]:
+    failures: list[str] = []
+    kind = document.get("kind")
+    if kind == "Connector":
+        failures.append(
+            "Tailscale Connector is forbidden in this package; delivered by issue #13"
+        )
+    metadata = document.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    if kind == "Ingress":
+        spec = document.get("spec")
+        spec = spec if isinstance(spec, dict) else {}
+        annotations = metadata.get("annotations")
+        annotations = annotations if isinstance(annotations, dict) else {}
+        labels = metadata.get("labels")
+        labels = labels if isinstance(labels, dict) else {}
+        tailscale_annotations = [
+            key
+            for key in list(annotations) + list(labels)
+            if isinstance(key, str) and key.startswith("tailscale.com/")
+        ]
+        if spec.get("ingressClassName") == "tailscale" or tailscale_annotations:
+            failures.append("Tailscale Ingress is forbidden")
+    if kind == "Secret":
+        keys: set[str] = set()
+        for field in ("data", "stringData"):
+            value = document.get(field)
+            if isinstance(value, dict):
+                keys.update(str(key) for key in value)
+        if metadata.get("name") == "operator-oauth" or keys & {
+            "client_id",
+            "client_secret",
+        }:
+            failures.append(
+                "Tailscale OAuth Secret or values must not be rendered"
+            )
+    return failures
+
+
+def check_rendered_documents(
+    documents: Iterable[object], source: str = "rendered"
+) -> list[str]:
+    failures: list[str] = []
+    for document in documents:
+        if not isinstance(document, dict):
+            continue
+        for message in tailscale_document_failures(document):
+            failures.append(f"{source}: {message}")
+    return failures
+
+
+def check_tailscale_policy(root: Path = ROOT) -> list[str]:
+    failures: list[str] = []
+    for path in yaml_files(root):
+        if path.name == "kustomization.yaml":
+            continue
+        for document in load_documents(path):
+            if not isinstance(document, dict):
+                continue
+            for message in tailscale_document_failures(document):
+                failures.append(report(path, message, root))
+    return failures
+
+
 def check_catalog_paths(root: Path = ROOT) -> list[str]:
     failures: list[str] = []
     catalog_path = root / "validation/catalog.json"
@@ -895,6 +959,7 @@ def main() -> int:
             + check_schema_policy()
             + check_secret_policy()
             + check_certificate_policy()
+            + check_tailscale_policy()
             + check_catalog_paths()
             + check_ownership()
             + check_kustomizations()
@@ -908,6 +973,7 @@ def main() -> int:
             + check_schema_policy()
             + check_secret_policy()
             + check_certificate_policy()
+            + check_tailscale_policy()
             + check_catalog_paths()
             + check_ownership()
             + check_kustomizations()

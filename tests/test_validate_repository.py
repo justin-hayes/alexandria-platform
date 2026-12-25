@@ -603,6 +603,126 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     self.assertNotIn("http01", solver)
         self.assertNotIn("PRIVATE KEY", result.stdout)
 
+    def test_tailscale_package_declares_expected_chart_and_values(self) -> None:
+        application = yaml.safe_load(
+            (
+                ROOT / "clusters/homelab/applications/tailscale-operator.yaml"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(application["metadata"]["name"], "tailscale-operator")
+        self.assertEqual(application["metadata"]["namespace"], "argocd")
+        self.assertEqual(
+            application["metadata"]["annotations"][
+                "argocd.argoproj.io/sync-wave"
+            ],
+            "2",
+        )
+        self.assertEqual(application["spec"]["project"], "platform")
+        self.assertEqual(
+            application["spec"]["destination"]["namespace"], "tailscale"
+        )
+        sources = application["spec"]["sources"]
+        chart = next(source for source in sources if "chart" in source)
+        local = next(source for source in sources if "chart" not in source)
+        self.assertEqual(chart["repoURL"], "https://pkgs.tailscale.com/helmcharts")
+        self.assertEqual(chart["chart"], "tailscale-operator")
+        self.assertEqual(chart["targetRevision"], "1.106.6")
+        self.assertEqual(local["path"], "components/tailscale")
+        self.assertEqual(local["repoURL"], PLATFORM_REPO_URL)
+        self.assertEqual(local["targetRevision"], "main")
+        values = yaml.safe_load(chart["helm"]["values"])
+        self.assertEqual(
+            values["operatorConfig"]["defaultTags"], ["tag:k8s-operator"]
+        )
+        self.assertEqual(
+            values["proxyConfig"]["defaultTags"], "tag:alexandria-platform"
+        )
+        self.assertEqual(values["apiServerProxyConfig"]["mode"], "false")
+        self.assertEqual(
+            values["apiServerProxyConfig"]["allowImpersonation"], "false"
+        )
+        self.assertIs(values["ingressClass"]["enabled"], False)
+        self.assertNotIn("oauth", values)
+
+    def test_tailscale_external_secret_uses_explicit_remote_keys(self) -> None:
+        secret = yaml.safe_load(
+            (ROOT / "components/tailscale/operator-oauth.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        namespace = yaml.safe_load(
+            (ROOT / "components/tailscale/namespace.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(namespace["metadata"]["name"], "tailscale")
+        self.assertEqual(secret["metadata"]["name"], "operator-oauth")
+        self.assertEqual(secret["metadata"]["namespace"], "tailscale")
+        spec = secret["spec"]
+        self.assertEqual(spec["refreshInterval"], "1h0m0s")
+        self.assertEqual(spec["refreshPolicy"], "Periodic")
+        self.assertEqual(
+            spec["secretStoreRef"],
+            {"name": "bitwarden-platform", "kind": "ClusterSecretStore"},
+        )
+        self.assertEqual(
+            spec["target"],
+            {
+                "name": "operator-oauth",
+                "creationPolicy": "Owner",
+                "deletionPolicy": "Retain",
+            },
+        )
+        self.assertNotIn("dataFrom", spec)
+        self.assertEqual(
+            spec["data"],
+            [
+                {
+                    "secretKey": "client_id",
+                    "remoteRef": {
+                        "key": "tailscale.operator-oauth.client_id"
+                    },
+                },
+                {
+                    "secretKey": "client_secret",
+                    "remoteRef": {
+                        "key": "tailscale.operator-oauth.client_secret"
+                    },
+                },
+            ],
+        )
+
+    def test_tailscale_rendered_policy_passes_for_repository(self) -> None:
+        self.assertEqual(self.validator.check_tailscale_policy(ROOT), [])
+
+    def test_tailscale_forbidden_rendered_resources_are_rejected(self) -> None:
+        cases = (
+            ("tailscale-connector.yaml", "Tailscale Connector is forbidden"),
+            ("tailscale-ingress.yaml", "Tailscale Ingress is forbidden"),
+            (
+                "tailscale-oauth-secret.yaml",
+                "Tailscale OAuth Secret or values must not be rendered",
+            ),
+        )
+        for fixture, expected in cases:
+            with self.subTest(fixture=fixture):
+                document = self.load_fixture(fixture)
+                joined = "\n".join(
+                    self.validator.check_rendered_documents([document], fixture)
+                )
+                self.assertIn(expected, joined)
+
+    def test_tailscale_crd_is_not_a_connector_resource(self) -> None:
+        crd = {
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {"name": "connectors.tailscale.com"},
+            "spec": {"names": {"kind": "Connector"}},
+        }
+        self.assertEqual(
+            self.validator.check_rendered_documents([crd], "rendered"), []
+        )
+
     def test_secret_scan_skips_tests_fixtures(self) -> None:
         fixture = self.tmp / "tests/fixtures/policies/leak.txt"
         fixture.parent.mkdir(parents=True)
