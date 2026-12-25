@@ -8,6 +8,7 @@ metadata:
 spec:
   description: Alexandria platform lifecycle units
   sourceRepos:
+    - ghcr.io/external-secrets/charts
     - https://charts.jetstack.io
     - https://github.com/justin-hayes/alexandria-platform.git
   destinations:
@@ -34,6 +35,8 @@ spec:
       kind: ValidatingWebhookConfiguration
     - group: apiextensions.k8s.io
       kind: CustomResourceDefinition
+    - group: external-secrets.io
+      kind: ClusterSecretStore
     - group: rbac.authorization.k8s.io
       kind: ClusterRole
     - group: rbac.authorization.k8s.io
@@ -43,6 +46,8 @@ spec:
       kind: ConfigMap
     - group: ""
       kind: Namespace
+    - group: ""
+      kind: Secret
     - group: ""
       kind: ServiceAccount
     - group: ""
@@ -61,6 +66,8 @@ spec:
       kind: Issuer
     - group: cert-manager.io
       kind: Certificate
+    - group: external-secrets.io
+      kind: ExternalSecret
     - group: gateway.networking.k8s.io
       kind: Gateway
     - group: gateway.networking.k8s.io

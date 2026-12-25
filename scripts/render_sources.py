@@ -168,19 +168,21 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 2
-        command = [
-            "helm",
-            "template",
-            str(release),
-            str(chart),
-            "--repo",
-            repo_url,
-            "--version",
-            revision,
-            "--namespace",
-            namespace,
-            "--include-crds",
-        ]
+        command = ["helm", "template", str(release)]
+        if repo_url.startswith("oci://") or "://" not in repo_url:
+            oci_repo = repo_url if repo_url.startswith("oci://") else f"oci://{repo_url}"
+            command.append(f"{oci_repo.rstrip('/')}/{chart}")
+        else:
+            command.extend([str(chart), "--repo", repo_url])
+        command.extend(
+            [
+                "--version",
+                revision,
+                "--namespace",
+                namespace,
+                "--include-crds",
+            ]
+        )
         with tempfile.TemporaryDirectory(dir=output) as temp:
             if values_text is not None:
                 values_file = Path(temp) / "values.yaml"

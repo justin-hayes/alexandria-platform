@@ -34,6 +34,8 @@ MUTABLE_REFERENCE = re.compile(
     re.IGNORECASE,
 )
 PINNED_ACTION = re.compile(r"uses:\s*[^\s@]+@([0-9a-f]{40})\b")
+DNS_LABEL = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
+REMOTE_KEY_PART = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def report(path: Path, message: str, root: Path = ROOT) -> str:
@@ -159,6 +161,177 @@ def check_schema_policy(root: Path = ROOT) -> list[str]:
             for field in required:
                 if nested_value(document, field) is None:
                     failures.append(report(path, f"schema requires {field}", root))
+    return failures
+
+
+def _non_empty_string(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _valid_remote_key(key: str) -> bool:
+    parts = key.split(".")
+    if len(parts) < 3 or any(not part for part in parts):
+        return False
+    if not DNS_LABEL.match(parts[0]):
+        return False
+    return all(REMOTE_KEY_PART.match(part) for part in parts[1:])
+
+
+def _check_cluster_secret_store(
+    document: dict, path: Path, root: Path
+) -> list[str]:
+    failures: list[str] = []
+    spec = document.get("spec")
+    spec = spec if isinstance(spec, dict) else {}
+    conditions = spec.get("conditions")
+    if not isinstance(conditions, list) or not conditions:
+        failures.append(
+            report(path, "ClusterSecretStore requires explicit namespace allowlist conditions", root)
+        )
+    else:
+        for condition in conditions:
+            if not isinstance(condition, dict):
+                failures.append(
+                    report(path, "ClusterSecretStore condition must be a mapping", root)
+                )
+                continue
+            if "namespaceRegexes" in condition:
+                failures.append(
+                    report(path, "ClusterSecretStore namespace regex allowlist is forbidden", root)
+                )
+                continue
+            if "namespaceSelector" in condition:
+                failures.append(
+                    report(path, "ClusterSecretStore namespace selector allowlist is forbidden", root)
+                )
+                continue
+            if any(key != "namespaces" for key in condition):
+                failures.append(
+                    report(
+                        path,
+                        "ClusterSecretStore condition must list namespaces by name only",
+                        root,
+                    )
+                )
+                continue
+            namespaces = condition.get("namespaces")
+            if not isinstance(namespaces, list) or not namespaces:
+                failures.append(
+                    report(
+                        path,
+                        "ClusterSecretStore condition requires explicit namespace names",
+                        root,
+                    )
+                )
+                continue
+            for namespace in namespaces:
+                if not isinstance(namespace, str) or not DNS_LABEL.match(namespace):
+                    failures.append(
+                        report(
+                            path,
+                            f"ClusterSecretStore namespace allowlist entry must be an explicit name, got {namespace!r}",
+                            root,
+                        )
+                    )
+    provider = spec.get("provider")
+    provider = provider if isinstance(provider, dict) else {}
+    bitwarden = provider.get("bitwardensecretsmanager")
+    if isinstance(bitwarden, dict) and "caBundle" in bitwarden:
+        failures.append(
+            report(
+                path,
+                "ClusterSecretStore inline caBundle is forbidden; reference caProvider",
+                root,
+            )
+        )
+    return failures
+
+
+def _check_external_secret(document: dict, path: Path, root: Path) -> list[str]:
+    failures: list[str] = []
+    spec = document.get("spec")
+    spec = spec if isinstance(spec, dict) else {}
+    data_from = spec.get("dataFrom")
+    if isinstance(data_from, list) and any(
+        isinstance(item, dict) and "find" in item for item in data_from
+    ):
+        failures.append(report(path, "ExternalSecret dataFrom.find is forbidden", root))
+    data = spec.get("data")
+    if not isinstance(data, list) or not data:
+        failures.append(
+            report(path, "ExternalSecret requires explicit spec.data", root)
+        )
+    else:
+        for item in data:
+            if not isinstance(item, dict):
+                failures.append(
+                    report(path, "ExternalSecret spec.data entry must be a mapping", root)
+                )
+                continue
+            if not _non_empty_string(item.get("secretKey")):
+                failures.append(
+                    report(path, "ExternalSecret spec.data secretKey must be set", root)
+                )
+            remote_ref = item.get("remoteRef")
+            key = remote_ref.get("key") if isinstance(remote_ref, dict) else None
+            if not _non_empty_string(key):
+                failures.append(
+                    report(path, "ExternalSecret spec.data remoteRef.key must be set", root)
+                )
+            elif not _valid_remote_key(key):
+                failures.append(
+                    report(
+                        path,
+                        f"ExternalSecret remote key must be <scope>.<secret>.<key>, got {key!r}",
+                        root,
+                    )
+                )
+    if spec.get("refreshInterval") != "1h0m0s":
+        failures.append(
+            report(path, "ExternalSecret refreshInterval must be 1h0m0s", root)
+        )
+    if spec.get("refreshPolicy") != "Periodic":
+        failures.append(
+            report(path, "ExternalSecret refreshPolicy must be Periodic", root)
+        )
+    target = spec.get("target")
+    target = target if isinstance(target, dict) else {}
+    if target.get("creationPolicy") != "Owner":
+        failures.append(
+            report(path, "ExternalSecret must set target creationPolicy: Owner", root)
+        )
+    if target.get("deletionPolicy") != "Retain":
+        failures.append(
+            report(path, "ExternalSecret must set target deletionPolicy: Retain", root)
+        )
+    store_ref = spec.get("secretStoreRef")
+    store_ref = store_ref if isinstance(store_ref, dict) else {}
+    if store_ref.get("kind") != "ClusterSecretStore":
+        failures.append(
+            report(path, "ExternalSecret must reference a ClusterSecretStore", root)
+        )
+    if not _non_empty_string(store_ref.get("name")):
+        failures.append(
+            report(path, "ExternalSecret secretStoreRef.name must be set", root)
+        )
+    return failures
+
+
+def check_secret_policy(root: Path = ROOT) -> list[str]:
+    failures: list[str] = []
+    for path in yaml_files(root):
+        if path.name == "kustomization.yaml":
+            continue
+        for document in load_documents(path):
+            if not isinstance(document, dict):
+                continue
+            kind = document.get("kind")
+            if kind == "PushSecret":
+                failures.append(report(path, "PushSecret is forbidden", root))
+            elif kind == "ClusterSecretStore":
+                failures.extend(_check_cluster_secret_store(document, path, root))
+            elif kind == "ExternalSecret":
+                failures.extend(_check_external_secret(document, path, root))
     return failures
 
 
@@ -682,6 +855,7 @@ def main() -> int:
         failures = (
             check_yaml_documents()
             + check_schema_policy()
+            + check_secret_policy()
             + check_catalog_paths()
             + check_ownership()
             + check_kustomizations()
@@ -693,6 +867,7 @@ def main() -> int:
             + check_immutable_references()
             + check_yaml_documents()
             + check_schema_policy()
+            + check_secret_policy()
             + check_catalog_paths()
             + check_ownership()
             + check_kustomizations()

@@ -233,6 +233,101 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         joined = "\n".join(self.validator.check_argo_graph(root))
         self.assertIn("does not match the catalog", joined)
 
+    def secret_policy_failures(self, fixture_name: str) -> list[str]:
+        target = self.tmp / "components/external-secrets" / fixture_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            (FIXTURES / fixture_name).read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        return self.validator.check_secret_policy(self.tmp)
+
+    def test_secret_policy_passes_for_repository(self) -> None:
+        self.assertEqual(self.validator.check_secret_policy(ROOT), [])
+
+    def test_component_scoped_external_secret_is_accepted(self) -> None:
+        self.assertEqual(
+            self.secret_policy_failures("external-secret-component-scope.yaml"), []
+        )
+
+    def test_data_from_find_is_rejected(self) -> None:
+        joined = "\n".join(
+            self.secret_policy_failures("external-secret-data-from-find.yaml")
+        )
+        self.assertIn("dataFrom.find is forbidden", joined)
+
+    def test_push_secret_is_rejected(self) -> None:
+        joined = "\n".join(self.secret_policy_failures("push-secret.yaml"))
+        self.assertIn("PushSecret is forbidden", joined)
+
+    def test_cluster_secret_store_namespace_regex_is_rejected(self) -> None:
+        joined = "\n".join(
+            self.secret_policy_failures("cluster-secret-store-namespace-regex.yaml")
+        )
+        self.assertIn("namespace regex allowlist is forbidden", joined)
+
+    def test_cluster_secret_store_namespace_selector_is_rejected(self) -> None:
+        joined = "\n".join(
+            self.secret_policy_failures("cluster-secret-store-namespace-selector.yaml")
+        )
+        self.assertIn("namespace selector allowlist is forbidden", joined)
+
+    def test_cluster_secret_store_inline_ca_is_rejected(self) -> None:
+        joined = "\n".join(
+            self.secret_policy_failures("cluster-secret-store-inline-ca.yaml")
+        )
+        self.assertIn("inline caBundle is forbidden", joined)
+
+    def test_external_secret_missing_settings_are_rejected(self) -> None:
+        joined = "\n".join(
+            self.secret_policy_failures("external-secret-missing-settings.yaml")
+        )
+        self.assertIn("refreshPolicy must be Periodic", joined)
+        self.assertIn("creationPolicy: Owner", joined)
+        self.assertIn("deletionPolicy: Retain", joined)
+
+    def test_external_secret_non_hour_refresh_is_rejected(self) -> None:
+        joined = "\n".join(
+            self.secret_policy_failures("external-secret-non-hour-refresh.yaml")
+        )
+        self.assertIn("refreshInterval must be 1h0m0s", joined)
+
+    def test_external_secret_missing_data_is_rejected(self) -> None:
+        joined = "\n".join(
+            self.secret_policy_failures("external-secret-missing-data.yaml")
+        )
+        self.assertIn("requires explicit spec.data", joined)
+
+    def test_external_secrets_package_declares_expected_store_and_canary(self) -> None:
+        store = yaml.safe_load(
+            (ROOT / "components/external-secrets/store.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(store["metadata"]["name"], "bitwarden-platform")
+        self.assertEqual(
+            store["spec"]["conditions"],
+            [
+                {
+                    "namespaces": [
+                        "external-secrets",
+                        "platform-gateway",
+                        "tailscale",
+                        "argocd",
+                    ]
+                }
+            ],
+        )
+        canary = yaml.safe_load(
+            (ROOT / "components/external-secrets/platform-canary.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(canary["metadata"]["namespace"], "external-secrets")
+        self.assertEqual(canary["spec"]["data"][0]["secretKey"], "value")
+        self.assertEqual(
+            canary["spec"]["data"][0]["remoteRef"]["key"], "platform.canary.value"
+        )
+
     def test_secret_scan_skips_tests_fixtures(self) -> None:
         fixture = self.tmp / "tests/fixtures/policies/leak.txt"
         fixture.parent.mkdir(parents=True)

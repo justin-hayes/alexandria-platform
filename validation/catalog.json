@@ -4,7 +4,8 @@
     "clusters/homelab"
   ],
   "lifecycle_units": [
-    "certificates"
+    "certificates",
+    "external-secrets"
   ],
   "workload_bindings": [],
   "applications": [
@@ -18,6 +19,18 @@
         "repoURL": "https://charts.jetstack.io",
         "chart": "cert-manager",
         "version": "v1.22.0"
+      }
+    },
+    {
+      "name": "external-secrets",
+      "path": "components/external-secrets",
+      "project": "platform",
+      "namespace": "external-secrets",
+      "wave": 1,
+      "chart": {
+        "repoURL": "ghcr.io/external-secrets/charts",
+        "chart": "external-secrets",
+        "version": "3.0.0"
       }
     }
   ]
