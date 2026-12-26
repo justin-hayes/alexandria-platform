@@ -452,26 +452,27 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         failures = self.validator.check_secrets(self.tmp)
         self.assertTrue(any("secret-like material" in item for item in failures))
 
-    def test_platform_gateway_package_declares_staging_certificate(self) -> None:
+    def test_platform_gateway_package_declares_production_certificate(self) -> None:
         component = ROOT / "components/platform-gateway"
+        self.assertFalse((component / "issuer-staging.yaml").exists())
         namespace = yaml.safe_load(
             (component / "namespace.yaml").read_text(encoding="utf-8")
         )
         self.assertEqual(namespace["metadata"]["name"], "platform-gateway")
 
         issuer = yaml.safe_load(
-            (component / "issuer-staging.yaml").read_text(encoding="utf-8")
+            (component / "issuer-production.yaml").read_text(encoding="utf-8")
         )
         self.assertEqual(issuer["kind"], "Issuer")
-        self.assertEqual(issuer["metadata"]["name"], "letsencrypt-staging")
+        self.assertEqual(issuer["metadata"]["name"], "letsencrypt-production")
         self.assertEqual(issuer["metadata"]["namespace"], "platform-gateway")
         self.assertEqual(
             issuer["spec"]["acme"]["server"],
-            "https://acme-staging-v02.api.letsencrypt.org/directory",
+            "https://acme-v02.api.letsencrypt.org/directory",
         )
         self.assertEqual(
             issuer["spec"]["acme"]["privateKeySecretRef"]["name"],
-            "letsencrypt-staging-account-key",
+            "letsencrypt-production-account-key",
         )
         solvers = issuer["spec"]["acme"]["solvers"]
         self.assertEqual(len(solvers), 1)
@@ -495,7 +496,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertEqual(
             certificate["spec"]["issuerRef"],
             {
-                "name": "letsencrypt-staging",
+                "name": "letsencrypt-production",
                 "kind": "Issuer",
                 "group": "cert-manager.io",
             },
@@ -597,11 +598,22 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             if document is not None
         ]
         self.assertNotIn("ClusterIssuer", {doc["kind"] for doc in documents})
+        issuers = [doc for doc in documents if doc["kind"] == "Issuer"]
+        self.assertEqual(
+            [(doc["metadata"]["name"], doc["spec"]["acme"]["server"]) for doc in issuers],
+            [
+                (
+                    "letsencrypt-production",
+                    "https://acme-v02.api.letsencrypt.org/directory",
+                )
+            ],
+        )
         for document in documents:
             if document["kind"] in {"Issuer", "ClusterIssuer"}:
                 for solver in document["spec"]["acme"]["solvers"]:
                     self.assertNotIn("http01", solver)
         self.assertNotIn("PRIVATE KEY", result.stdout)
+        self.assertNotIn("acme-staging", result.stdout)
 
     def test_tailscale_package_declares_expected_chart_and_values(self) -> None:
         application = yaml.safe_load(

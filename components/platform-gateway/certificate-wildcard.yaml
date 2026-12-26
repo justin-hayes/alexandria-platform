@@ -14,6 +14,6 @@ spec:
     size: 2048
     rotationPolicy: Always
   issuerRef:
-    name: letsencrypt-staging
+    name: letsencrypt-production
     kind: Issuer
     group: cert-manager.io
