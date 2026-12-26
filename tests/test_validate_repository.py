@@ -1312,6 +1312,120 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             any("missing gateway" in item for item in failures), failures
         )
 
+    def refused_event_values(self) -> dict[str, str]:
+        # Built at runtime so the repository's own scans do not see them.
+        return {
+            "tailnet name": self.refused_identifiers()["tailnet name"],
+            "secret-like material": "gh" + "p_" + "A1b2C3d4E5f6G7h8J9k0",
+        }
+
+    def fill_event(self, template: object, value: str) -> object:
+        if template == "__VALUE__":
+            return value
+        if isinstance(template, dict):
+            return {
+                key: self.fill_event(item, value)
+                for key, item in template.items()
+            }
+        if isinstance(template, list):
+            return [self.fill_event(item, value) for item in template]
+        return template
+
+    def write_event(self, payload: object, name: str = "event.json") -> Path:
+        target = self.tmp / name
+        target.write_text(json.dumps(payload), encoding="utf-8")
+        return target
+
+    def run_event_text(self, payload: object) -> subprocess.CompletedProcess:
+        target = self.write_event(payload)
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "event-text", str(target)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_event_text_refuses_values_in_title_and_body_of_each_kind(self) -> None:
+        cases = (
+            ("issue title", {"issue": {"title": "__VALUE__"}}, "issue.title"),
+            ("issue body", {"issue": {"body": "__VALUE__"}}, "issue.body"),
+            (
+                "pull request title",
+                {"pull_request": {"title": "__VALUE__"}},
+                "pull_request.title",
+            ),
+            (
+                "pull request body",
+                {"pull_request": {"body": "__VALUE__"}},
+                "pull_request.body",
+            ),
+            (
+                "issue comment title",
+                {"issue": {"title": "__VALUE__"}},
+                "issue.title",
+            ),
+            (
+                "issue comment body",
+                {"comment": {"body": "__VALUE__"}},
+                "comment.body",
+            ),
+            ("review title", {"review": {"title": "__VALUE__"}}, "review.title"),
+            ("review body", {"review": {"body": "__VALUE__"}}, "review.body"),
+            (
+                "review comment title",
+                {"pull_request": {"title": "__VALUE__"}},
+                "pull_request.title",
+            ),
+            (
+                "review comment body",
+                {"comment": {"body": "__VALUE__"}},
+                "comment.body",
+            ),
+        )
+        for case_name, template, field in cases:
+            for kind, value in self.refused_event_values().items():
+                with self.subTest(case=case_name, kind=kind):
+                    target = self.write_event(
+                        self.fill_event(template, value)
+                    )
+                    failures = self.validator.check_event_text(target)
+                    joined = "\n".join(failures)
+                    self.assertIn(field, joined)
+                    self.assertIn(kind, joined)
+                    self.assertNotIn(value, joined)
+
+    def test_event_text_passes_ordinary_text_and_empty_body(self) -> None:
+        cases = (
+            {"issue": {"title": "Explain the gateway", "body": "The gate passed."}},
+            {"issue": {"title": "Empty body", "body": ""}},
+            {"issue": {"title": "Absent body", "body": None}},
+            {"pull_request": {"title": "Update docs", "body": "Ordinary text."}},
+            {"pull_request": {"title": "Empty body", "body": ""}},
+            {"issue": {"title": "Parent issue"}, "comment": {"body": "A comment."}},
+            {"issue": {"title": "Parent issue"}, "comment": {"body": ""}},
+            {"pull_request": {"title": "Review parent"}, "review": {"body": ""}},
+            {"review": {"title": "Review", "body": "Looks good."}},
+            {"pull_request": {"title": "Review comment parent"}, "comment": {"body": ""}},
+            {},
+        )
+        for index, payload in enumerate(cases):
+            with self.subTest(case=index):
+                result = self.run_event_text(payload)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+
+    def test_event_text_output_excludes_refused_value(self) -> None:
+        for kind, value in self.refused_event_values().items():
+            with self.subTest(kind=kind):
+                result = self.run_event_text(
+                    {"issue": {"title": value, "body": f"value: {value}"}}
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("issue.title", result.stderr)
+                self.assertIn(kind, result.stderr)
+                self.assertNotIn(value, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

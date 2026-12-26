@@ -127,6 +127,39 @@ def email_address_allowed(domain: str) -> bool:
     )
 
 
+def identifier_violation_kinds(text: str) -> Iterable[str]:
+    for _ in TAILNET_NAME.finditer(text):
+        yield "tailnet name"
+    for match in IPV4_TOKEN.finditer(text):
+        try:
+            address = ipaddress.ip_address(match.group(0))
+        except ValueError:
+            continue
+        if (
+            address in TAILNET_IPV4_NETWORK
+            and address not in IPV4_TEST_NETWORK
+            and address != TAILSCALE_DNS_IPV4
+        ):
+            yield "tailnet IPv4 address"
+    for match in TAILNET_IPV6_TOKEN.finditer(text):
+        if not TAILNET_IPV6_ALLOWED.match(match.group(0)):
+            yield "tailnet IPv6 address"
+    for match in EMAIL_TOKEN.finditer(text):
+        domain = match.group(0).split("@", 1)[1]
+        if not email_address_allowed(domain):
+            yield "email address"
+
+
+def text_violation_kinds(text: str) -> list[str]:
+    kinds: list[str] = []
+    if any(pattern.search(text) for pattern in SECRET_PATTERNS):
+        kinds.append("secret-like material")
+    for kind in identifier_violation_kinds(text):
+        if kind not in kinds:
+            kinds.append(kind)
+    return kinds
+
+
 def check_identifiers(root: Path = ROOT) -> list[str]:
     failures: list[str] = []
     for path in files(root):
@@ -137,51 +170,53 @@ def check_identifiers(root: Path = ROOT) -> list[str]:
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")
         for line_number, line in enumerate(text.splitlines(), 1):
-            for _ in TAILNET_NAME.finditer(line):
+            for kind in identifier_violation_kinds(line):
                 failures.append(
                     report(
                         path,
-                        f"line {line_number}: tailnet name is not allowed",
+                        f"line {line_number}: {kind} is not allowed",
                         root,
                     )
                 )
-            for match in IPV4_TOKEN.finditer(line):
-                try:
-                    address = ipaddress.ip_address(match.group(0))
-                except ValueError:
-                    continue
-                if (
-                    address in TAILNET_IPV4_NETWORK
-                    and address not in IPV4_TEST_NETWORK
-                    and address != TAILSCALE_DNS_IPV4
-                ):
-                    failures.append(
-                        report(
-                            path,
-                            f"line {line_number}: tailnet IPv4 address is not allowed",
-                            root,
-                        )
-                    )
-            for match in TAILNET_IPV6_TOKEN.finditer(line):
-                if not TAILNET_IPV6_ALLOWED.match(match.group(0)):
-                    failures.append(
-                        report(
-                            path,
-                            f"line {line_number}: tailnet IPv6 address is not allowed",
-                            root,
-                        )
-                    )
-            for match in EMAIL_TOKEN.finditer(line):
-                domain = match.group(0).split("@", 1)[1]
-                if email_address_allowed(domain):
-                    continue
-                failures.append(
-                    report(
-                        path,
-                        f"line {line_number}: email address is not allowed",
-                        root,
-                    )
-                )
+    return failures
+
+
+EVENT_TEXT_OBJECTS = ("issue", "pull_request", "comment", "review")
+EVENT_TEXT_FIELDS = ("title", "body")
+
+
+def _walk_event_text(value: object, path: str) -> Iterable[tuple[str, str]]:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            child_path = f"{path}.{key}"
+            if key in EVENT_TEXT_FIELDS and isinstance(item, str):
+                yield child_path, item
+            else:
+                yield from _walk_event_text(item, child_path)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _walk_event_text(item, f"{path}.{index}")
+
+
+def event_text_fields(event: object) -> Iterable[tuple[str, str]]:
+    if not isinstance(event, dict):
+        return
+    for name in EVENT_TEXT_OBJECTS:
+        if name in event:
+            yield from _walk_event_text(event[name], name)
+
+
+def check_event_text(event_path: Path) -> list[str]:
+    try:
+        event = json.loads(event_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return [report(event_path, f"invalid event JSON: {error}")]
+    failures: list[str] = []
+    for field_path, text in event_text_fields(event):
+        for kind in text_violation_kinds(text):
+            failures.append(
+                report(event_path, f"{field_path}: {kind} is not allowed")
+            )
     return failures
 
 
@@ -1155,13 +1190,25 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "check",
-        choices=("all", "secrets", "identifiers", "immutable", "catalog"),
+        choices=(
+            "all",
+            "secrets",
+            "identifiers",
+            "immutable",
+            "catalog",
+            "event-text",
+        ),
     )
+    parser.add_argument("path", nargs="?")
     args = parser.parse_args()
     if args.check == "secrets":
         failures = check_secrets()
     elif args.check == "identifiers":
         failures = check_identifiers()
+    elif args.check == "event-text":
+        if not args.path:
+            parser.error("event-text requires a GitHub event file path")
+        failures = check_event_text(Path(args.path))
     elif args.check == "immutable":
         failures = check_immutable_references()
     elif args.check == "catalog":
