@@ -1,0 +1,35 @@
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-front-egress-to-back
+  namespace: platform-smoke
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/component: front
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            app.kubernetes.io/component: back
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-back-ingress-from-front
+  namespace: platform-smoke
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/component: back
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            app.kubernetes.io/component: front
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP

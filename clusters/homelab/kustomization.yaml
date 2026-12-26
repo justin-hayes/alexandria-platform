@@ -9,3 +9,5 @@ resources:
   - applications/private-dns.yaml
   - applications/gateway.yaml
   - applications/tailnet-route.yaml
+  - applications/platform-smoke-boundary.yaml
+  - applications/platform-smoke.yaml
