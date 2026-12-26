@@ -1004,6 +1004,107 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         failures = self.validator.check_secrets(self.tmp)
         self.assertTrue(any("secret-like material" in item for item in failures))
 
+    def identifier_file(self, relative: str, content: str) -> Path:
+        target = self.tmp / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        return target
+
+    def refused_identifiers(self) -> dict[str, str]:
+        # Built at runtime so the repository's own scan does not see them.
+        return {
+            "tailnet name": "tail" + "9f3a" + ".ts.net",
+            "tailnet IPv4 address": ".".join(("100", "64", "7", "8")),
+            "tailnet IPv6 address": ":".join(
+                ("fd7a", "115c", "a1e0", "", "1", "2")
+            ),
+            "email address": "neighbor@" + "person.test",
+        }
+
+    def test_refused_identifiers_are_rejected_without_the_value(self) -> None:
+        for kind, value in self.refused_identifiers().items():
+            with self.subTest(kind=kind):
+                target = self.identifier_file(
+                    f"leak-{kind.replace(' ', '-')}.txt",
+                    f"value: {value}\n",
+                )
+                failures = self.validator.check_identifiers(self.tmp)
+                self.assertTrue(
+                    any(
+                        str(target.relative_to(self.tmp)) in item
+                        and "line 1" in item
+                        and kind in item
+                        and value not in item
+                        for item in failures
+                    ),
+                    failures,
+                )
+                target.unlink()
+
+    def test_other_refused_identifier_forms_are_rejected(self) -> None:
+        cases = (
+            "host." + "tail" + "9f3a" + ".ts.net",
+            "TAIL" + "9F3A" + ".TS.NET",
+            ":".join(
+                (
+                    "fd7a",
+                    "115c",
+                    "a1e0",
+                    "0000",
+                    "0000",
+                    "0000",
+                    "0000",
+                    "0001",
+                )
+            ),
+            ":".join(("fd7a", "115c", "a1e0")) + ":",
+        )
+        for index, value in enumerate(cases):
+            with self.subTest(case=index):
+                target = self.identifier_file("leak.txt", value + "\n")
+                failures = self.validator.check_identifiers(self.tmp)
+                self.assertTrue(failures, index)
+                self.assertFalse(any(value in item for item in failures))
+                target.unlink()
+
+    def test_allowed_identifiers_pass(self) -> None:
+        allowed = (
+            "example.ts.net",
+            "app.example.ts.net",
+            "<tailnet>.ts.net",
+            "100.64.0.0",
+            "100.64.0.128",
+            "100.64.0.255",
+            "100.100.100.100",
+            "192.168.0.240",
+            "fd7a:115c:a1e0::1",
+            "fd7a:115c:a1e0::ffff",
+            "FD7A:115C:A1E0::a",
+            "user@justinhayes.me",
+            "user@apps.justinhayes.me",
+            "user@github.com",
+            "user@sub.github.com",
+            "user@example.com",
+            "user@sub.example.com",
+            "user@host.invalid",
+            "user@sub.host.invalid",
+            "postgresql@19-main.service",
+        )
+        self.identifier_file("allowed.txt", "\n".join(allowed) + "\n")
+        self.assertEqual(self.validator.check_identifiers(self.tmp), [])
+
+    def test_identifier_scan_skips_tests_fixtures(self) -> None:
+        value = self.refused_identifiers()["email address"]
+        self.identifier_file(
+            "tests/fixtures/policies/leak.txt", f"contact {value}\n"
+        )
+        self.assertEqual(self.validator.check_identifiers(self.tmp), [])
+        self.identifier_file("clusters/leak.txt", f"contact {value}\n")
+        failures = self.validator.check_identifiers(self.tmp)
+        self.assertTrue(
+            any("email address" in item for item in failures), failures
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
