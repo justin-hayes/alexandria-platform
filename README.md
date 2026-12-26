@@ -113,6 +113,42 @@ reject any `Connector` that advertises a route other than exactly
 `192.168.0.240/32`, configures an exit node or app connector, and any Tailscale
 `Ingress`.
 
+The `platform-smoke` boundary is split across two Applications in the `platform`
+project, ordered in sync waves 7 and 8 after the existing catalog and both with
+Argo prune confirmation. The boundary Application
+(`components/platform-smoke-boundary`) creates the `platform-smoke` Namespace
+with the exact WORKLOAD-02 labels: tenancy `platform`, workload `platform-smoke`,
+lifecycle `active`, `alexandria.io/gateway-access: "true"`, and restricted Pod
+Security enforce, audit, and warn pinned to `v1.36`. It also declares the
+WORKLOAD-08 `ResourceQuota` (3 Pods, 2 Services, 0 PersistentVolumeClaims,
+aggregate requests 250m CPU and 256Mi memory, aggregate limits 500m CPU and
+512Mi memory), a consistent `LimitRange` with default requests 125m/128Mi and
+default/max limits 250m/256Mi per container, a tokenless `platform-smoke`
+`ServiceAccount` (`automountServiceAccountToken: false`), and default-deny
+`CiliumNetworkPolicy` resources. The only policy allowances are the Cilium
+Gateway Envoy (`fromEntities: [ingress]`) to front Pods on TCP 8080, front Pods
+to back Pods on TCP 8080, and DNS to `kube-system` `kube-dns` on TCP and UDP 53;
+Internet egress, undeclared ports, and all other traffic remain denied.
+
+The restricted `platform-smoke` Workload Application (`components/platform-smoke`)
+owns only the application resources: two Deployments (`front` and `back`), their
+two Services, and `HTTPRoute` `smoke` for host `smoke.apps.justinhayes.me`
+attached to Gateway `platform-gateway/shared` with a `/dial` path prefix routed
+to Service `front` port `8080`. Both Deployments run `agnhost` `2.53` from
+`registry.k8s.io/e2e-test-images/agnhost:2.53` pinned by manifest-list digest
+`sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85` as
+`/agnhost netexec --http-port=8080 --udp-port=8081`, with `/readyz` readiness
+and `/healthz` liveness probes on port 8080 and the restricted security context
+(non-root UID 65532, RuntimeDefault seccomp, no privilege escalation, all
+capabilities dropped, read-only root filesystem). A required pod anti-affinity
+on `alexandria.io/workload: platform-smoke` with topology key
+`kubernetes.io/hostname` places the front and back Pods on different Nodes.
+Front `/dial?host=back&port=8080&request=hostname` reaches the back Pod through
+Service `back` and returns its hostname in the agnhost JSON `responses` array;
+`netexec` also listens on UDP 8081, an undeclared port that the default-deny
+policy rejects, and no PersistentVolumeClaims or privileged containers are
+declared.
+
 The catalog deliberately has no ApplicationSet, directory generator, recursive
 hierarchy, speculative environment overlay, or mutable package reference.
 Applications join the catalog only when built, and sync waves express their

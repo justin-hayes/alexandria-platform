@@ -41,6 +41,37 @@ GATEWAY_HOSTNAME = "*.apps.justinhayes.me"
 GATEWAY_CERTIFICATE_SECRET = "wildcard-apps-tls"
 GATEWAY_ACCESS_LABEL = {"alexandria.io/gateway-access": "true"}
 CONNECTOR_ALLOWED_ROUTE = f"{GATEWAY_ADDRESS}/32"
+SMOKE_NAMESPACE = "platform-smoke"
+SMOKE_NAMESPACE_LABELS = {
+    "alexandria.io/tenancy": "platform",
+    "alexandria.io/workload": "platform-smoke",
+    "alexandria.io/lifecycle": "active",
+    "alexandria.io/gateway-access": "true",
+    "pod-security.kubernetes.io/enforce": "restricted",
+    "pod-security.kubernetes.io/enforce-version": "v1.36",
+    "pod-security.kubernetes.io/audit": "restricted",
+    "pod-security.kubernetes.io/audit-version": "v1.36",
+    "pod-security.kubernetes.io/warn": "restricted",
+    "pod-security.kubernetes.io/warn-version": "v1.36",
+}
+SMOKE_RESOURCE_QUOTA = {
+    "pods": "3",
+    "services": "2",
+    "persistentvolumeclaims": "0",
+    "requests.cpu": "250m",
+    "requests.memory": "256Mi",
+    "limits.cpu": "500m",
+    "limits.memory": "512Mi",
+}
+SMOKE_LIMIT_RANGE = {
+    "type": "Container",
+    "defaultRequest": {"cpu": "125m", "memory": "128Mi"},
+    "default": {"cpu": "250m", "memory": "256Mi"},
+    "max": {"cpu": "250m", "memory": "256Mi"},
+}
+SMOKE_HOST = "smoke.apps.justinhayes.me"
+SMOKE_SERVICE_ACCOUNT = "platform-smoke"
+PINNED_IMAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
 
 
 def report(path: Path, message: str, root: Path = ROOT) -> str:
@@ -560,6 +591,583 @@ def check_gateway_policy(root: Path = ROOT) -> list[str]:
         failures.append(
             report(gateway_paths[1], "only one shared Gateway is permitted", root)
         )
+    return failures
+
+
+def _workload_metadata(document: dict) -> dict:
+    metadata = document.get("metadata")
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def _workload_spec(document: dict) -> dict:
+    spec = document.get("spec")
+    return spec if isinstance(spec, dict) else {}
+
+
+def _workload_pod_spec(document: dict) -> dict | None:
+    kind = document.get("kind")
+    spec = _workload_spec(document)
+    if kind == "Pod":
+        return spec
+    if kind == "CronJob":
+        job_template = spec.get("jobTemplate")
+        job = job_template.get("spec") if isinstance(job_template, dict) else None
+        template = job.get("template") if isinstance(job, dict) else None
+    elif kind in {"Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job"}:
+        template = spec.get("template")
+    else:
+        return None
+    if not isinstance(template, dict):
+        return {}
+    pod_spec = template.get("spec")
+    return pod_spec if isinstance(pod_spec, dict) else {}
+
+
+def _check_smoke_deployment(
+    document: dict, path: Path, root: Path, failures: list[str]
+) -> None:
+    name = _workload_metadata(document).get("name")
+    spec = _workload_spec(document)
+    if spec.get("replicas") != 1:
+        failures.append(
+            report(path, f"Deployment {name} must run exactly one replica", root)
+        )
+    pod_spec = _workload_pod_spec(document)
+    if pod_spec is None:
+        failures.append(report(path, f"Deployment {name} has no Pod template", root))
+        return
+    if pod_spec.get("serviceAccountName") != SMOKE_SERVICE_ACCOUNT:
+        failures.append(
+            report(
+                path,
+                f"Deployment {name} must use ServiceAccount {SMOKE_SERVICE_ACCOUNT}",
+                root,
+            )
+        )
+    if pod_spec.get("automountServiceAccountToken") is not False:
+        failures.append(
+            report(
+                path,
+                f"Deployment {name} must disable service account token automount",
+                root,
+            )
+        )
+    for field in ("hostNetwork", "hostPID", "hostIPC"):
+        if pod_spec.get(field) is True:
+            failures.append(
+                report(path, f"Deployment {name} must not set {field}", root)
+            )
+    pod_security = pod_spec.get("securityContext")
+    pod_security = pod_security if isinstance(pod_security, dict) else {}
+    if pod_security.get("runAsNonRoot") is not True:
+        failures.append(
+            report(
+                path,
+                f"Deployment {name} must set runAsNonRoot: true",
+                root,
+            )
+        )
+    seccomp = pod_security.get("seccompProfile")
+    seccomp_type = seccomp.get("type") if isinstance(seccomp, dict) else None
+    if seccomp_type not in {"RuntimeDefault", "Localhost"}:
+        failures.append(
+            report(
+                path,
+                f"Deployment {name} must set a restricted seccompProfile",
+                root,
+            )
+        )
+    affinity = pod_spec.get("affinity")
+    anti_affinity = (
+        affinity.get("podAntiAffinity") if isinstance(affinity, dict) else None
+    )
+    required = (
+        anti_affinity.get("requiredDuringSchedulingIgnoredDuringExecution")
+        if isinstance(anti_affinity, dict)
+        else None
+    )
+    spreads = False
+    if isinstance(required, list):
+        for term in required:
+            if not isinstance(term, dict):
+                continue
+            selector = term.get("labelSelector")
+            labels = (
+                selector.get("matchLabels")
+                if isinstance(selector, dict)
+                else {}
+            )
+            if (
+                term.get("topologyKey") == "kubernetes.io/hostname"
+                and isinstance(labels, dict)
+                and labels.get("alexandria.io/workload") == SMOKE_NAMESPACE
+            ):
+                spreads = True
+    if not spreads:
+        failures.append(
+            report(
+                path,
+                f"Deployment {name} must require the pods spread across Nodes",
+                root,
+            )
+        )
+    containers = pod_spec.get("containers")
+    if not isinstance(containers, list) or not containers:
+        failures.append(
+            report(path, f"Deployment {name} must declare a container", root)
+        )
+        return
+    for container in containers:
+        if not isinstance(container, dict):
+            failures.append(
+                report(path, f"Deployment {name} has a malformed container", root)
+            )
+            continue
+        image = container.get("image")
+        if not isinstance(image, str) or not PINNED_IMAGE_DIGEST.search(image):
+            failures.append(
+                report(
+                    path,
+                    f"Deployment {name} container image must be pinned by digest",
+                    root,
+                )
+            )
+        container_name = container.get("name", "unnamed")
+        security = container.get("securityContext")
+        security = security if isinstance(security, dict) else {}
+        if security.get("privileged") is True:
+            failures.append(
+                report(
+                    path,
+                    f"Deployment {name} container {container_name} must not run privileged",
+                    root,
+                )
+            )
+        if security.get("allowPrivilegeEscalation") is not False:
+            failures.append(
+                report(
+                    path,
+                    f"Deployment {name} container {container_name} must disable privilege escalation",
+                    root,
+                )
+            )
+        capabilities = security.get("capabilities")
+        capabilities = capabilities if isinstance(capabilities, dict) else {}
+        drop = capabilities.get("drop")
+        add = capabilities.get("add")
+        if not isinstance(drop, list) or "ALL" not in drop:
+            failures.append(
+                report(
+                    path,
+                    f"Deployment {name} container {container_name} must drop ALL capabilities",
+                    root,
+                )
+            )
+        if add not in (None, []):
+            failures.append(
+                report(
+                    path,
+                    f"Deployment {name} container {container_name} must not add capabilities",
+                    root,
+                )
+            )
+        ports = container.get("ports")
+        if isinstance(ports, list):
+            for port in ports:
+                if not isinstance(port, dict) or port.get("hostPort") not in (None, 0):
+                    failures.append(
+                        report(
+                            path,
+                            f"Deployment {name} container {container_name} must not bind host ports",
+                            root,
+                        )
+                    )
+                    break
+
+
+def _check_cilium_policy_rules(
+    rules: object,
+    *,
+    policy_name: object,
+    direction: str,
+    path: Path,
+    root: Path,
+    failures: list[str],
+) -> None:
+    if not isinstance(rules, list):
+        failures.append(
+            report(
+                path,
+                f"CiliumNetworkPolicy {policy_name} {direction} must be a list",
+                root,
+            )
+        )
+        return
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        for field in ("fromCIDR", "toCIDR", "fromCIDRSet", "toCIDRSet"):
+            if rule.get(field):
+                failures.append(
+                    report(
+                        path,
+                        f"CiliumNetworkPolicy {policy_name} must not use CIDR rules",
+                        root,
+                    )
+                )
+        from_entities = rule.get("fromEntities")
+        if from_entities is not None and (
+            not isinstance(from_entities, list)
+            or any(entity != "ingress" for entity in from_entities)
+        ):
+            failures.append(
+                report(
+                    path,
+                    f"CiliumNetworkPolicy {policy_name} may allow only the ingress entity",
+                    root,
+                )
+            )
+        if rule.get("toEntities"):
+            failures.append(
+                report(
+                    path,
+                    f"CiliumNetworkPolicy {policy_name} must not allow any outbound entity",
+                    root,
+                )
+            )
+        allowed_endpoint_namespaces = {
+            "fromEndpoints": {SMOKE_NAMESPACE},
+            "toEndpoints": {SMOKE_NAMESPACE, "kube-system"},
+        }
+        for endpoint_field, allowed_namespaces in allowed_endpoint_namespaces.items():
+            endpoints = rule.get(endpoint_field)
+            if not isinstance(endpoints, list):
+                continue
+            for endpoint in endpoints:
+                if not isinstance(endpoint, dict):
+                    continue
+                match_labels = endpoint.get("matchLabels")
+                if not isinstance(match_labels, dict):
+                    continue
+                namespace = match_labels.get("k8s:io.kubernetes.pod.namespace")
+                if namespace is None:
+                    namespace = match_labels.get("io.kubernetes.pod.namespace")
+                if namespace is not None and namespace not in allowed_namespaces:
+                    failures.append(
+                        report(
+                            path,
+                            f"CiliumNetworkPolicy {policy_name} {endpoint_field} may select only "
+                            + ", ".join(sorted(allowed_namespaces))
+                            + " pods",
+                            root,
+                        )
+                    )
+                if endpoint_field == "toEndpoints" and namespace == "kube-system":
+                    if (
+                        match_labels.get("k8s-app") != "kube-dns"
+                        and match_labels.get("k8s:k8s-app") != "kube-dns"
+                    ):
+                        failures.append(
+                            report(
+                                path,
+                                f"CiliumNetworkPolicy {policy_name} may target only kube-dns in kube-system",
+                                root,
+                            )
+                        )
+
+
+def _check_smoke_policy(
+    document: dict, path: Path, root: Path, failures: list[str]
+) -> None:
+    name = _workload_metadata(document).get("name")
+    spec = _workload_spec(document)
+    for direction in ("ingress", "egress", "ingressDeny", "egressDeny"):
+        if direction in spec:
+            _check_cilium_policy_rules(
+                spec.get(direction),
+                policy_name=name,
+                direction=direction,
+                path=path,
+                root=root,
+                failures=failures,
+            )
+
+
+def _check_smoke_route(
+    document: dict, path: Path, root: Path, failures: list[str]
+) -> None:
+    spec = _workload_spec(document)
+    if spec.get("hostnames") != [SMOKE_HOST]:
+        failures.append(
+            report(
+                path,
+                f"HTTPRoute must serve only {SMOKE_HOST}",
+                root,
+            )
+        )
+    parent_refs = spec.get("parentRefs")
+    expected_parent = {
+        "group": "gateway.networking.k8s.io",
+        "kind": "Gateway",
+        "name": "shared",
+        "namespace": "platform-gateway",
+    }
+    if (
+        not isinstance(parent_refs, list)
+        or len(parent_refs) != 1
+        or parent_refs[0] != expected_parent
+    ):
+        failures.append(
+            report(
+                path,
+                "HTTPRoute must reference Gateway platform-gateway/shared only",
+                root,
+            )
+        )
+    rules = spec.get("rules")
+    backends: list[object] = []
+    if isinstance(rules, list):
+        for rule in rules:
+            if isinstance(rule, dict) and isinstance(rule.get("backendRefs"), list):
+                backends.extend(rule["backendRefs"])
+    if backends != [
+        {"group": "", "kind": "Service", "name": "front", "port": 8080}
+    ]:
+        failures.append(
+            report(
+                path,
+                "HTTPRoute must route only to Service platform-smoke/front port 8080",
+                root,
+            )
+        )
+
+
+def check_workload_policy(root: Path = ROOT) -> list[str]:
+    failures: list[str] = []
+    documents: list[tuple[Path, dict]] = []
+    for path in yaml_files(root):
+        if path.name == "kustomization.yaml":
+            continue
+        try:
+            loaded = load_documents(path)
+        except ValueError as error:
+            failures.append(report(path, f"invalid YAML: {error}", root))
+            continue
+        for document in loaded:
+            if isinstance(document, dict):
+                documents.append((path, document))
+    relevant = [
+        (path, document)
+        for path, document in documents
+        if _workload_metadata(document).get("namespace") == SMOKE_NAMESPACE
+        or (
+            document.get("kind") == "Namespace"
+            and _workload_metadata(document).get("name") == SMOKE_NAMESPACE
+        )
+    ]
+    if not relevant:
+        return failures
+    namespaces = [
+        (path, document)
+        for path, document in relevant
+        if document.get("kind") == "Namespace"
+    ]
+    if len(namespaces) != 1:
+        failures.append(
+            report(
+                namespaces[1][0] if len(namespaces) > 1 else root,
+                f"Namespace {SMOKE_NAMESPACE} must be declared exactly once",
+                root,
+            )
+        )
+    else:
+        path, document = namespaces[0]
+        if _workload_metadata(document).get("labels") != SMOKE_NAMESPACE_LABELS:
+            failures.append(
+                report(
+                    path,
+                    f"Namespace {SMOKE_NAMESPACE} labels must match WORKLOAD-02 exactly",
+                    root,
+                )
+            )
+    quota = [
+        (path, document)
+        for path, document in relevant
+        if document.get("kind") == "ResourceQuota"
+        and _workload_metadata(document).get("name") == SMOKE_NAMESPACE
+    ]
+    if len(quota) != 1:
+        failures.append(
+            report(root, f"ResourceQuota {SMOKE_NAMESPACE} must be declared once", root)
+        )
+    else:
+        path, document = quota[0]
+        hard = _workload_spec(document).get("hard")
+        hard = hard if isinstance(hard, dict) else {}
+        mismatched = sorted(
+            key
+            for key, value in SMOKE_RESOURCE_QUOTA.items()
+            if hard.get(key) != value
+        )
+        extra = sorted(set(hard) - set(SMOKE_RESOURCE_QUOTA))
+        if mismatched or extra:
+            keys = ", ".join(mismatched + extra)
+            failures.append(
+                report(
+                    path,
+                    f"ResourceQuota {SMOKE_NAMESPACE} hard limits differ: {keys}",
+                    root,
+                )
+            )
+    limit_ranges = [
+        (path, document)
+        for path, document in relevant
+        if document.get("kind") == "LimitRange"
+        and _workload_metadata(document).get("name") == SMOKE_NAMESPACE
+    ]
+    if len(limit_ranges) != 1:
+        failures.append(
+            report(root, f"LimitRange {SMOKE_NAMESPACE} must be declared once", root)
+        )
+    else:
+        path, document = limit_ranges[0]
+        limits = _workload_spec(document).get("limits")
+        container_limit = None
+        if isinstance(limits, list):
+            container_limit = next(
+                (
+                    item
+                    for item in limits
+                    if isinstance(item, dict) and item.get("type") == "Container"
+                ),
+                None,
+            )
+        if container_limit != SMOKE_LIMIT_RANGE:
+            failures.append(
+                report(
+                    path,
+                    f"LimitRange {SMOKE_NAMESPACE} container defaults and maxima are inconsistent",
+                    root,
+                )
+            )
+    service_accounts = [
+        (path, document)
+        for path, document in relevant
+        if document.get("kind") == "ServiceAccount"
+        and _workload_metadata(document).get("name") == SMOKE_SERVICE_ACCOUNT
+    ]
+    if len(service_accounts) != 1:
+        failures.append(
+            report(
+                root,
+                f"ServiceAccount {SMOKE_SERVICE_ACCOUNT} must be declared once",
+                root,
+            )
+        )
+    else:
+        path, document = service_accounts[0]
+        if document.get("automountServiceAccountToken") is not False:
+            failures.append(
+                report(
+                    path,
+                    f"ServiceAccount {SMOKE_SERVICE_ACCOUNT} must disable token automount",
+                    root,
+                )
+            )
+    deployments = {
+        _workload_metadata(document).get("name"): (path, document)
+        for path, document in relevant
+        if document.get("kind") == "Deployment"
+    }
+    for required in ("front", "back"):
+        if required not in deployments:
+            failures.append(
+                report(root, f"Deployment {SMOKE_NAMESPACE}/{required} missing", root)
+            )
+    if set(deployments) - {"front", "back"}:
+        failures.append(
+            report(root, f"Deployment set in {SMOKE_NAMESPACE} must be front and back", root)
+        )
+    for name, (path, document) in deployments.items():
+        if name in {"front", "back"}:
+            _check_smoke_deployment(document, path, root, failures)
+    services = {
+        _workload_metadata(document).get("name")
+        for path, document in relevant
+        if document.get("kind") == "Service"
+    }
+    if services != {"front", "back"}:
+        failures.append(
+            report(root, f"Services in {SMOKE_NAMESPACE} must be front and back", root)
+        )
+    http_routes = [
+        (path, document)
+        for path, document in relevant
+        if document.get("kind") == "HTTPRoute"
+    ]
+    if len(http_routes) != 1:
+        failures.append(
+            report(root, f"HTTPRoute in {SMOKE_NAMESPACE} must be declared once", root)
+        )
+    else:
+        _check_smoke_route(http_routes[0][1], http_routes[0][0], root, failures)
+    default_deny = [
+        (path, document)
+        for path, document in relevant
+        if document.get("kind") == "CiliumNetworkPolicy"
+        and _workload_metadata(document).get("name") == "default-deny"
+    ]
+    if len(default_deny) != 1:
+        failures.append(
+            report(
+                root,
+                f"CiliumNetworkPolicy {SMOKE_NAMESPACE}/default-deny must be declared once",
+                root,
+            )
+        )
+    else:
+        path, document = default_deny[0]
+        spec = _workload_spec(document)
+        if (
+            spec.get("endpointSelector") != {}
+            or spec.get("ingress") != [{}]
+            or spec.get("egress") != [{}]
+        ):
+            failures.append(
+                report(
+                    path,
+                    f"CiliumNetworkPolicy {SMOKE_NAMESPACE}/default-deny must deny ingress and egress by default",
+                    root,
+                )
+            )
+    for path, document in relevant:
+        kind = document.get("kind")
+        if kind == "PersistentVolumeClaim":
+            failures.append(
+                report(
+                    path,
+                    f"PersistentVolumeClaims are forbidden in {SMOKE_NAMESPACE}",
+                    root,
+                )
+            )
+        elif kind in {
+            "Pod",
+            "Deployment",
+            "StatefulSet",
+            "DaemonSet",
+            "ReplicaSet",
+            "Job",
+            "CronJob",
+        } and kind != "Deployment":
+            failures.append(
+                report(
+                    path,
+                    f"{kind} workloads are forbidden in {SMOKE_NAMESPACE}",
+                    root,
+                )
+            )
+        elif kind == "CiliumNetworkPolicy":
+            _check_smoke_policy(document, path, root, failures)
     return failures
 
 
@@ -1092,6 +1700,7 @@ def main() -> int:
             + check_certificate_policy()
             + check_tailscale_policy()
             + check_gateway_policy()
+            + check_workload_policy()
             + check_catalog_paths()
             + check_ownership()
             + check_kustomizations()
@@ -1107,6 +1716,7 @@ def main() -> int:
             + check_certificate_policy()
             + check_tailscale_policy()
             + check_gateway_policy()
+            + check_workload_policy()
             + check_catalog_paths()
             + check_ownership()
             + check_kustomizations()
