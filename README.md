@@ -108,13 +108,16 @@ confirmation at the resource boundary.
 ## Local validation
 
 The pull-request gate requires Python 3.13, PyYAML 6.0.2, Helm 3.18.4, Go
-1.26.6 for the pinned Kubeconform validator, and a `kubectl` client with
-Kustomize support:
+1.26.6 for the pinned Kubeconform validator, gitleaks 8.30.1, and a `kubectl`
+client with Kustomize support. Install gitleaks from its Linux x64 GitHub
+release archive after checking SHA-256
+`551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb`:
 
 ```bash
 python3 -m pip install pyyaml==6.0.2
 helm version --short
 go install github.com/yannh/kubeconform/cmd/kubeconform@v0.6.7
+gitleaks git . --log-opts=HEAD --redact
 python3 scripts/validate_repository.py all
 python3 -m unittest discover -s tests -v --durations 0
 kubectl kustomize clusters/homelab/bootstrap > bootstrap.yaml
@@ -140,6 +143,14 @@ values are accepted: names under `example.ts.net` and `<tailnet>.ts.net`,
 `fd7a:115c:a1e0::1` with one trailing group, and addresses at
 `justinhayes.me`, `github.com`, `example.com` or ending in `.invalid`.
 A systemd unit such as `postgresql@19-main.service` is not an email address.
+
+The `validate` job checks out the full history and scans every commit reachable
+from the pull request with gitleaks 8.30.1 pinned by SHA-256, so a secret
+removed by a later commit still fails the check. It runs with redacted output,
+so a finding never prints the secret in the log. Gitleaks uses its default
+rules and needs no configuration file in this repository. If a test value ever
+needs an exception, allow that exact value in a gitleaks allowlist, never a
+path.
 
 Kubeconform uses `-ignore-missing-schemas` so unknown custom resource kinds are
 skipped; `validation/schema-policy.json` requires their exact dotted fields.
