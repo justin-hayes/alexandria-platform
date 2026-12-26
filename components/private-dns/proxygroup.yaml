@@ -1,0 +1,9 @@
+apiVersion: tailscale.com/v1alpha1
+kind: ProxyGroup
+metadata:
+  name: private-dns
+spec:
+  type: ingress
+  replicas: 2
+  tags:
+    - tag:alexandria-platform

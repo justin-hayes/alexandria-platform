@@ -6,8 +6,9 @@
   "lifecycle_units": [
     "certificates",
     "external-secrets",
+    "tailscale",
     "platform-gateway",
-    "tailscale"
+    "private-dns"
   ],
   "workload_bindings": [],
   "applications": [
@@ -36,6 +37,18 @@
       }
     },
     {
+      "name": "tailscale-operator",
+      "path": "components/tailscale",
+      "project": "platform",
+      "namespace": "tailscale",
+      "wave": 2,
+      "chart": {
+        "repoURL": "https://pkgs.tailscale.com/helmcharts",
+        "chart": "tailscale-operator",
+        "version": "1.106.6"
+      }
+    },
+    {
       "name": "cert-manager-desec-webhook",
       "path": "components/platform-gateway",
       "project": "platform",
@@ -48,16 +61,11 @@
       }
     },
     {
-      "name": "tailscale-operator",
-      "path": "components/tailscale",
+      "name": "private-dns",
+      "path": "components/private-dns",
       "project": "platform",
-      "namespace": "tailscale",
-      "wave": 2,
-      "chart": {
-        "repoURL": "https://pkgs.tailscale.com/helmcharts",
-        "chart": "tailscale-operator",
-        "version": "1.106.6"
-      }
+      "namespace": "platform-dns",
+      "wave": 4
     }
   ]
 }
