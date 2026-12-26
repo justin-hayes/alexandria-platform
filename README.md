@@ -30,6 +30,9 @@ flowchart LR
 | `cert-manager-desec-webhook` | Solves DNS-01 challenges through the deSEC webhook. | `2.0.2` | 3 |
 | `private-dns` | Serves authoritative DNS for app names through Tailscale. | local source | 4 |
 | `gateway` | Exposes HTTPS app routes through the shared Cilium Gateway. | local source | 5 |
+| `tailnet-route` | Routes the Gateway address to the tailnet through a Tailscale Connector. | local source | 6 |
+| `platform-smoke-boundary` | Creates the restricted namespace, quotas and network policies for the smoke test. | local source | 7 |
+| `platform-smoke` | Proves the private HTTPS path with a two-part test workload. | local source | 8 |
 
 ## Design rules
 

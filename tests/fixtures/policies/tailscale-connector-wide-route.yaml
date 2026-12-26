@@ -1,0 +1,11 @@
+apiVersion: tailscale.com/v1alpha1
+kind: Connector
+metadata:
+  name: sample-wide-connector
+spec:
+  replicas: 2
+  tags:
+    - tag:alexandria-platform
+  subnetRouter:
+    advertiseRoutes:
+      - 192.168.0.0/24

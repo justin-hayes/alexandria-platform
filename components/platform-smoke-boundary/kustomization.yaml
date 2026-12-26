@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - resourcequota.yaml
+  - limitrange.yaml
+  - serviceaccount.yaml
+  - default-deny.yaml
+  - allow-gateway-to-front.yaml
+  - front-to-back.yaml
+  - dns-egress.yaml
