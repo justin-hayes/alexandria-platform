@@ -87,8 +87,17 @@ with no forwarder: `*.apps.justinhayes.me` answers A `192.168.0.240` with TTL
 `svc:private-dns` on TCP and UDP 53 through the two-replica ingress
 `ProxyGroup` `private-dns`. Both the Service annotation
 `tailscale.com/tags: tag:alexandria-platform` and `ProxyGroup.spec.tags` set
-the tag the #60 policy auto-approves for `svc:private-dns`. Split DNS and the
-shared Gateway are not part of this package.
+the tag the #60 policy auto-approves for `svc:private-dns`. Split DNS is not
+part of this package.
+
+The `gateway` package is a local Git source in `components/gateway`. It creates
+the single shared `Gateway` `shared` in `platform-gateway` with class `cilium`,
+requesting only address `192.168.0.240`; its one `HTTPS` listener on port 443
+serves `*.apps.justinhayes.me`, terminates TLS with the `wildcard-apps-tls`
+certificate Secret, and allows routes only from namespaces whose
+`alexandria.io/gateway-access` label is `"true"`. It has no HTTP port 80
+listener and declares no route. Its Application requires Argo CD prune
+confirmation.
 
 The catalog deliberately has no ApplicationSet, directory generator, recursive
 hierarchy, speculative environment overlay, or mutable package reference.

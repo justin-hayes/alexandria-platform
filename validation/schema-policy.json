@@ -21,6 +21,13 @@
       "spec.replicas",
       "spec.tags"
     ],
+    "gateway.networking.k8s.io/v1/Gateway": [
+      "metadata.name",
+      "metadata.namespace",
+      "spec.gatewayClassName",
+      "spec.addresses",
+      "spec.listeners"
+    ],
     "cert-manager.io/v1/Issuer": [
       "metadata.name",
       "metadata.namespace",

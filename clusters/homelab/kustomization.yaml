@@ -7,3 +7,4 @@ resources:
   - applications/tailscale-operator.yaml
   - applications/webhook.yaml
   - applications/private-dns.yaml
+  - applications/gateway.yaml

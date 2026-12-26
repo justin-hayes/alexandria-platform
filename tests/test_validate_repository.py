@@ -735,6 +735,136 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             self.validator.check_rendered_documents([crd], "rendered"), []
         )
 
+    def gateway_policy_failures(self, fixture_name: str) -> list[str]:
+        target = self.tmp / "components/gateway" / fixture_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            (FIXTURES / fixture_name).read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        return self.validator.check_gateway_policy(self.tmp)
+
+    def test_gateway_policy_passes_for_repository(self) -> None:
+        self.assertEqual(self.validator.check_gateway_policy(ROOT), [])
+
+    def test_gateway_negative_fixtures_are_rejected(self) -> None:
+        cases = (
+            ("gateway-http-listener.yaml", "exactly one HTTPS listener"),
+            ("gateway-wrong-address.yaml", "only address 192.168.0.240"),
+            ("gateway-wrong-certificate.yaml", "wildcard-apps-tls"),
+            ("gateway-unselected-routes.yaml", "gateway-access"),
+        )
+        for fixture, expected in cases:
+            with self.subTest(fixture=fixture):
+                joined = "\n".join(self.gateway_policy_failures(fixture))
+                self.assertIn(expected, joined)
+
+    def test_second_gateway_is_rejected(self) -> None:
+        component = self.tmp / "components/gateway"
+        component.mkdir(parents=True, exist_ok=True)
+        gateway = (ROOT / "components/gateway/gateway.yaml").read_text(
+            encoding="utf-8"
+        )
+        (component / "gateway.yaml").write_text(gateway, encoding="utf-8")
+        (component / "second-gateway.yaml").write_text(gateway, encoding="utf-8")
+        joined = "\n".join(self.validator.check_gateway_policy(self.tmp))
+        self.assertIn("only one shared Gateway is permitted", joined)
+
+    def test_gateway_package_declares_single_https_listener_and_certificate(self) -> None:
+        application = yaml.safe_load(
+            (ROOT / "clusters/homelab/applications/gateway.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(application["metadata"]["name"], "gateway")
+        self.assertEqual(application["metadata"]["namespace"], "argocd")
+        self.assertEqual(
+            application["metadata"]["annotations"],
+            {
+                "argocd.argoproj.io/sync-options": "Prune=confirm",
+                "argocd.argoproj.io/sync-wave": "5",
+            },
+        )
+        self.assertEqual(application["spec"]["project"], "platform")
+        self.assertEqual(
+            application["spec"]["source"],
+            {
+                "repoURL": PLATFORM_REPO_URL,
+                "targetRevision": "main",
+                "path": "components/gateway",
+            },
+        )
+        self.assertNotIn("sources", application["spec"])
+        self.assertEqual(
+            application["spec"]["destination"],
+            {
+                "server": "https://kubernetes.default.svc",
+                "namespace": "platform-gateway",
+            },
+        )
+
+        result = subprocess.run(
+            ["kubectl", "kustomize", "components/gateway"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        documents = [
+            document
+            for document in yaml.safe_load_all(result.stdout)
+            if document is not None
+        ]
+        self.assertEqual(
+            [document["kind"] for document in documents], ["Gateway"]
+        )
+        gateway = documents[0]
+        self.assertEqual(gateway["apiVersion"], "gateway.networking.k8s.io/v1")
+        self.assertEqual(
+            gateway["metadata"],
+            {"name": "shared", "namespace": "platform-gateway"},
+        )
+        self.assertEqual(gateway["spec"]["gatewayClassName"], "cilium")
+        self.assertEqual(
+            gateway["spec"]["addresses"],
+            [{"type": "IPAddress", "value": "192.168.0.240"}],
+        )
+        listeners = gateway["spec"]["listeners"]
+        self.assertEqual(len(listeners), 1)
+        listener = listeners[0]
+        self.assertEqual(
+            listener,
+            {
+                "name": "https",
+                "protocol": "HTTPS",
+                "port": 443,
+                "hostname": "*.apps.justinhayes.me",
+                "tls": {
+                    "mode": "Terminate",
+                    "certificateRefs": [
+                        {"kind": "Secret", "name": "wildcard-apps-tls"}
+                    ],
+                },
+                "allowedRoutes": {
+                    "namespaces": {
+                        "from": "Selector",
+                        "selector": {
+                            "matchLabels": {
+                                "alexandria.io/gateway-access": "true"
+                            }
+                        },
+                    }
+                },
+            },
+        )
+        self.assertEqual(
+            [item["port"] for item in listeners if item.get("port") == 80], []
+        )
+        self.assertNotIn(
+            "HTTP", {item.get("protocol") for item in listeners}
+        )
+        self.assertNotIn("HTTPRoute", {document["kind"] for document in documents})
+
     def test_private_dns_package_declares_coredns_and_tailscale_service(self) -> None:
         application = yaml.safe_load(
             (ROOT / "clusters/homelab/applications/private-dns.yaml").read_text(
