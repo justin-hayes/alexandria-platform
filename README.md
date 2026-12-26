@@ -1,109 +1,54 @@
 # alexandria-platform
 
-The private Desired-state repository for the Alexandria Reconciled platform.
-Argo CD reads the protected `main` branch. The Bootstrap substrate remains
-owned by `alexandria-infra`; this repository starts at the handoff boundary.
+## Introduction
 
-## Layout
+The Desired-state repository for a homelab cluster, reconciled by Argo CD from
+the protected `main` branch. The Bootstrap substrate remains owned by
+`alexandria-infra`; this repository starts at the handoff boundary. See
+[Package details](docs/packages.md) for the long description of each package.
 
-- `clusters/homelab/bootstrap/` contains only the explicit `platform` and
-  `mouseion` AppProjects.
-- `clusters/homelab/` is the complete, explicit catalog for the homelab. It
-  starts with only the projects; each Application and its component catalog are
-  added by the ticket that builds them (ADR 0008 §6).
-- `components/` holds the local Kubernetes resources for each package. A package
-  Application uses either two sources (an upstream Helm chart pinned to an exact
-  version plus its local `components/` folder) or a single local Git source.
-- `validation/` records ownership, catalog, and schema policy used by pull
-  requests.
-- `scripts/validate_repository.py` performs credential-free policy checks.
-- `scripts/render_sources.py` renders catalog Helm chart sources with `helm
-  template` and local component Kustomize sources for schema validation.
+## How it fits
 
-The `external-secrets` package installs External Secrets chart `3.0.0` from
-`ghcr.io/external-secrets/charts` with the Bitwarden SDK server enabled and
-push reconcilers off. Its local `components/external-secrets` source declares
-`ClusterSecretStore bitwarden-platform`, limited to the explicit namespaces
-`external-secrets`, `platform-gateway`, `tailscale`, and `argocd`;
-`ClusterSecretStore bitwarden-mouseion`, limited to the explicit namespaces
-`external-secrets` and `mouseion`; and the `platform-canary` and
-`mouseion-canary` `ExternalSecret`s. Repository checks require every
-`ExternalSecret` to use explicit `spec.data`, project- or component-scoped
-`<scope>.<secret>.<key>` remote keys, `refreshInterval: 1h0m0s` with
-`refreshPolicy: Periodic`, and target creation/deletion policies `Owner` and
-`Retain`; they forbid `dataFrom.find`, `PushSecret`, inline CA bundles, and
-namespace regex or selector allowlists.
+A merged pull request to `main` is the desired state. Argo CD reconciles that
+revision into the platform packages, while `alexandria-infra` owns the
+Bootstrap substrate that precedes this repository's handoff.
 
-The `platform-gateway` package installs `cert-manager-desec-webhook` chart
-`2.0.2` from `ghcr.io/su541/helm` (OCI artifact
-`oci://ghcr.io/su541/helm/cert-manager-desec-webhook`) into `cert-manager`,
-with image `ghcr.io/su541/cert-manager-desec-webhook:2.0.2@sha256:5a196a9553b0eaa3cc597afe65188dcc180072638d70862e8d61e30ae7add591`
-pinned by digest. Its local `components/platform-gateway` source declares the
-`platform-gateway` Namespace; `ExternalSecret desec-token` reading
-`platform-gateway.desec.token` into Secret `desec-io-token` key `token`;
-namespaced Issuer `letsencrypt-production` using the Let's Encrypt production
-ACME server `https://acme-v02.api.letsencrypt.org/directory` and DNS-01 through
-webhook group `de.su541.acme`, solver `desec`; Certificate `wildcard-apps`
-covering `*.apps.justinhayes.me` into Secret `wildcard-apps-tls` with
-private-key rotation on renewal; and Role/RoleBinding
-`desec-webhook:secret-reader` giving the webhook ServiceAccount
-`desec-webhook-cert-manager-desec-webhook` get access only to Secret
-`desec-io-token` in `platform-gateway`. The `platform` AppProject also permits
-the `kube-system` destination and the `APIService` kind solely because the chart
-renders its authentication-reader RoleBinding in `kube-system` and its
-`APIService` is cluster-scoped. The Gateway later consumes `wildcard-apps-tls`.
-Repository checks forbid `ClusterIssuer` and HTTP-01 solvers. Cert-manager keeps
-its default authoritative-nameserver check with no recursive-only option.
+```mermaid
+flowchart LR
+    PR["Merged pull request to main"] --> Argo["Argo CD<br/>reconciles main"]
+    Argo --> Packages["Platform packages<br/>clusters/homelab"]
+    Infra["alexandria-infra<br/>owns Bootstrap substrate"] --> Argo
+```
 
-Pinned `cert-manager-desec-webhook` 2.0.2 source review: the solver reads only
-the token Secret referenced by `apiKeySecretRef` in the Issuer's namespace (the
-chart also reads the apiserver requestheader ConfigMap for delegated
-authentication) and contacts the Kubernetes API server and the deSEC API at
-`https://desec.io/api/v1/` to look up the responsible domain and manage TXT
-records. It contacts no other hosts and sends no data elsewhere.
+## Packages
 
-The `tailscale` package installs the Tailscale Operator chart `1.106.6` from
-`https://pkgs.tailscale.com/helmcharts` into the `tailscale` namespace. The
-Operator authenticates with the `tag:k8s-operator` tag; its proxies default to
-`tag:alexandria-platform`; the API server proxy and Tailscale Ingress class are
-disabled. Its local `components/tailscale` source creates the `tailscale`
-Namespace and the `operator-oauth` `ExternalSecret`, which materializes the
-chart's `operator-oauth` Secret keys `client_id` and `client_secret` from
-Bitwarden keys `tailscale.operator-oauth.client_id` and
-`tailscale.operator-oauth.client_secret`. Rendered output checks forbid
-`Connector` resources, Tailscale `Ingress` resources, and OAuth credential
-Secrets or values; the Connector arrives with #13 and private DNS with #4.
-The chart's operator and proxy images use its exact `v1.106.6` appVersion.
+| Package | Purpose | Version | Sync wave |
+| --- | --- | --- | --- |
+| `cert-manager` | Issues and renews TLS certificates. | `v1.22.0` | 0 |
+| `external-secrets` | Materializes Kubernetes Secrets from Bitwarden by reference. | `3.0.0` | 1 |
+| `tailscale-operator` | Connects the cluster to the tailnet and provides Tailscale services. | `1.106.6` | 2 |
+| `cert-manager-desec-webhook` | Solves DNS-01 challenges through the deSEC webhook. | `2.0.2` | 3 |
+| `private-dns` | Serves authoritative DNS for app names through Tailscale. | local source | 4 |
+| `gateway` | Exposes HTTPS app routes through the shared Cilium Gateway. | local source | 5 |
 
-The `private-dns` package is a local Git source in `components/private-dns`. It
-runs two CoreDNS `1.15.0` replicas in `platform-dns`, pinned by image digest
-`registry.k8s.io/coredns/coredns:v1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26`
-with required pod anti-affinity so the replicas run on different Nodes. Its
-Corefile loads an authoritative, non-recursive zone for `apps.justinhayes.me`
-with no forwarder: `*.apps.justinhayes.me` answers A `192.168.0.240` with TTL
-300, AAAA is NODATA, and every other name is refused. A `LoadBalancer`
-`Service` with `loadBalancerClass: tailscale`, hostname `private-dns` and
-`tailscale.com/proxy-group: private-dns` exposes it as Tailscale Service
-`svc:private-dns` on TCP and UDP 53 through the two-replica ingress
-`ProxyGroup` `private-dns`. Both the Service annotation
-`tailscale.com/tags: tag:alexandria-platform` and `ProxyGroup.spec.tags` set
-the tag the #60 policy auto-approves for `svc:private-dns`. Split DNS is not
-part of this package.
+## Design rules
 
-The `gateway` package is a local Git source in `components/gateway`. It creates
-the single shared `Gateway` `shared` in `platform-gateway` with class `cilium`,
-requesting only address `192.168.0.240`; its one `HTTPS` listener on port 443
-serves `*.apps.justinhayes.me`, terminates TLS with the `wildcard-apps-tls`
-certificate Secret, and allows routes only from namespaces whose
-`alexandria.io/gateway-access` label is `"true"`. It has no HTTP port 80
-listener and declares no route. Its Application requires Argo CD prune
-confirmation.
+- **Exact versions:** Helm charts use an exact version and container images
+  are pinned by digest.
+- **Explicit catalog:** every package is listed explicitly in
+  `validation/catalog.json`; there is no ApplicationSet, directory generator,
+  recursive hierarchy, speculative environment overlay, or mutable package
+  reference.
+- **Secrets only by reference:** manifests name secrets and let External
+  Secrets materialize them from Bitwarden; credentials are never committed.
+- **Confirmation before pruning:** high-blast-radius resources opt into
+  explicit Argo CD prune confirmation at the resource boundary.
 
-The catalog deliberately has no ApplicationSet, directory generator, recursive
-hierarchy, speculative environment overlay, or mutable package reference.
-Applications join the catalog only when built, and sync waves express their
-lifecycle order. High-blast-radius resources opt into explicit Argo prune
-confirmation at the resource boundary.
+## Repositories
+
+- [`alexandria-platform`](https://github.com/justin-hayes/alexandria-platform) — the Desired-state repository for the Reconciled platform.
+- [`alexandria-infra`](https://github.com/justin-hayes/alexandria-infra) — the Bootstrap substrate and infrastructure-as-code for the homelab.
+- [`mouseion`](https://github.com/justin-hayes/mouseion) — the application hosted on the platform.
 
 ## Local validation
 
@@ -156,3 +101,8 @@ Kubeconform uses `-ignore-missing-schemas` so unknown custom resource kinds are
 skipped; `validation/schema-policy.json` requires their exact dotted fields.
 The non-standalone Kubernetes schema location supplies the standard
 `CustomResourceDefinition` schema, which the standalone-strict bundle omits.
+
+## Licence
+
+This repository is licensed under the [Apache License 2.0](LICENSE). Report
+security problems through the [security policy](SECURITY.md).
