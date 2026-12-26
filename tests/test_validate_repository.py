@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -1595,7 +1596,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                                     "http": [
                                         {
                                             "method": "^GET$",
-                                            "path": "^/dial$",
+                                            "path": r"^/dial(\?[^#]*)?$",
                                         }
                                     ]
                                 },
@@ -1703,6 +1704,37 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertNotIn(
             "PersistentVolumeClaim", {document["kind"] for document in documents}
         )
+
+    def test_platform_smoke_gateway_policy_allows_dial_query_string_only(self) -> None:
+        documents = self.render_component("components/platform-smoke-boundary")
+        policy = next(
+            document
+            for document in documents
+            if document["kind"] == "CiliumNetworkPolicy"
+            and document["metadata"]["name"] == "allow-gateway-to-front"
+        )
+        http_rule = policy["spec"]["ingress"][0]["toPorts"][0]["rules"]["http"][0]
+        self.assertIsNotNone(re.fullmatch(http_rule["method"], "GET"))
+        self.assertIsNone(re.fullmatch(http_rule["method"], "POST"))
+        for allowed in (
+            "/dial",
+            "/dial?host=back&port=8080&request=hostname",
+        ):
+            self.assertIsNotNone(
+                re.fullmatch(http_rule["path"], allowed),
+                f"{allowed!r} should match {http_rule['path']!r}",
+            )
+        for denied in (
+            "/shell",
+            "/shutdown",
+            "/dialx",
+            "/dial/shell",
+            "/dial?host=back#fragment",
+        ):
+            self.assertIsNone(
+                re.fullmatch(http_rule["path"], denied),
+                f"{denied!r} should not match {http_rule['path']!r}",
+            )
 
     def test_platform_smoke_workload_package_declares_pinned_agnhost_spread_and_route(
         self,
