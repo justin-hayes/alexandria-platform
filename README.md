@@ -41,17 +41,17 @@ with image `ghcr.io/su541/cert-manager-desec-webhook:2.0.2@sha256:5a196a9553b0ea
 pinned by digest. Its local `components/platform-gateway` source declares the
 `platform-gateway` Namespace; `ExternalSecret desec-token` reading
 `platform-gateway.desec.token` into Secret `desec-io-token` key `token`;
-namespaced Issuer `letsencrypt-staging` using the Let's Encrypt staging ACME
-server and DNS-01 through webhook group `de.su541.acme`, solver `desec`;
-Certificate `wildcard-apps` covering `*.apps.justinhayes.me` into Secret
-`wildcard-apps-tls` with private-key rotation on renewal; and Role/RoleBinding
+namespaced Issuer `letsencrypt-production` using the Let's Encrypt production
+ACME server `https://acme-v02.api.letsencrypt.org/directory` and DNS-01 through
+webhook group `de.su541.acme`, solver `desec`; Certificate `wildcard-apps`
+covering `*.apps.justinhayes.me` into Secret `wildcard-apps-tls` with
+private-key rotation on renewal; and Role/RoleBinding
 `desec-webhook:secret-reader` giving the webhook ServiceAccount
 `desec-webhook-cert-manager-desec-webhook` get access only to Secret
 `desec-io-token` in `platform-gateway`. The `platform` AppProject also permits
 the `kube-system` destination and the `APIService` kind solely because the chart
 renders its authentication-reader RoleBinding in `kube-system` and its
-`APIService` is cluster-scoped. The production ACME server switch lands
-in a second pull request; the Gateway later consumes `wildcard-apps-tls`.
+`APIService` is cluster-scoped. The Gateway later consumes `wildcard-apps-tls`.
 Repository checks forbid `ClusterIssuer` and HTTP-01 solvers. Cert-manager keeps
 its default authoritative-nameserver check with no recursive-only option.
 

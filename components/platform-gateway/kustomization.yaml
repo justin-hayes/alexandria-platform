@@ -4,5 +4,5 @@ resources:
   - namespace.yaml
   - desec-token-external-secret.yaml
   - rbac.yaml
-  - issuer-staging.yaml
+  - issuer-production.yaml
   - certificate-wildcard.yaml
