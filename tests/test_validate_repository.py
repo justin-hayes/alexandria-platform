@@ -1300,6 +1300,17 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
         failures = self.readme_package_table_failures(self.tmp)
         self.assertTrue(any("unknown package extra" in item for item in failures), failures)
+        readme.write_text(
+            "# Test\n\n## Packages\n\n"
+            "| Package | Purpose | Version | Sync wave |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `cert-manager` | Certificates | `v1.22.0` | 0 |\n",
+            encoding="utf-8",
+        )
+        failures = self.readme_package_table_failures(self.tmp)
+        self.assertTrue(
+            any("missing gateway" in item for item in failures), failures
+        )
 
 
 if __name__ == "__main__":
