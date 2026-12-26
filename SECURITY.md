@@ -16,5 +16,5 @@ https://github.com/justin-hayes/alexandria-platform/security/advisories/new
 
 Please do not disclose a vulnerability in a public issue.
 
-I aim to acknowledge reports within a week. Fixes are provided on a best-effort
+I will acknowledge reports within a week. Fixes are provided on a best-effort
 basis.

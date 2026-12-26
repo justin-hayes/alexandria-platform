@@ -13,4 +13,10 @@
   vulnerabilityAlerts: { enabled: true },
   enabledManagers: ["github-actions"],
   "github-actions": { semanticCommitType: "ci", pinDigests: true },
+  packageRules: [
+    {
+      matchDatasources: ["docker", "helm"],
+      enabled: false,
+    },
+  ],
 }
