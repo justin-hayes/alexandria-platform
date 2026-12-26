@@ -3,9 +3,11 @@ kind: Application
 metadata:
   name: cert-manager-desec-webhook
   namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
   annotations:
     argocd.argoproj.io/sync-options: Prune=confirm
-    argocd.argoproj.io/sync-wave: "3"
+    argocd.argoproj.io/sync-wave: "2"
 spec:
   project: platform
   sources:
@@ -22,8 +24,11 @@ spec:
           image:
             repository: ghcr.io/su541/cert-manager-desec-webhook
             tag: "2.0.2@sha256:5a196a9553b0eaa3cc597afe65188dcc180072638d70862e8d61e30ae7add591"
+          # Chart 2.0.2 always renders a secret-reader Role/RoleBinding in the
+          # release namespace; point it at an unused name so the only grant on
+          # desec-io-token is the platform-gateway Role/RoleBinding.
           secretName:
-            - desec-io-token
+            - desec-webhook-unused-token
     - repoURL: https://github.com/justin-hayes/alexandria-platform.git
       targetRevision: main
       path: components/platform-gateway
@@ -35,3 +40,5 @@ spec:
       allowEmpty: false
       prune: true
       selfHeal: true
+    syncOptions:
+      - Prune=confirm

@@ -3,9 +3,11 @@ kind: Application
 metadata:
   name: tailscale-operator
   namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
   annotations:
     argocd.argoproj.io/sync-options: Prune=confirm
-    argocd.argoproj.io/sync-wave: "2"
+    argocd.argoproj.io/sync-wave: "3"
 spec:
   project: platform
   sources:
@@ -36,3 +38,5 @@ spec:
       allowEmpty: false
       prune: true
       selfHeal: true
+    syncOptions:
+      - Prune=confirm

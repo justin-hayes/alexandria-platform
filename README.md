@@ -26,8 +26,8 @@ flowchart LR
 | --- | --- | --- | --- |
 | `cert-manager` | Issues and renews TLS certificates. | `v1.22.0` | 0 |
 | `external-secrets` | Materializes Kubernetes Secrets from Bitwarden by reference. | `3.0.0` | 1 |
-| `tailscale-operator` | Connects the cluster to the tailnet and provides Tailscale services. | `1.106.6` | 2 |
-| `cert-manager-desec-webhook` | Solves DNS-01 challenges through the deSEC webhook. | `2.0.2` | 3 |
+| `cert-manager-desec-webhook` | Solves DNS-01 challenges through the deSEC webhook. | `2.0.2` | 2 |
+| `tailscale-operator` | Connects the cluster to the tailnet and provides Tailscale services. | `1.106.6` | 3 |
 | `private-dns` | Serves authoritative DNS for app names through Tailscale. | local source | 4 |
 | `gateway` | Exposes HTTPS app routes through the shared Cilium Gateway. | local source | 5 |
 | `tailnet-route` | Routes the Gateway address to the tailnet through a Tailscale Connector. | local source | 6 |
@@ -44,8 +44,8 @@ flowchart LR
   reference.
 - **Secrets only by reference:** manifests name secrets and let External
   Secrets materialize them from Bitwarden; credentials are never committed.
-- **Confirmation before pruning:** high-blast-radius resources opt into
-  explicit Argo CD prune confirmation at the resource boundary.
+- **Confirmation before pruning:** every Application, and every locally declared
+  high-blast-radius resource, requires explicit Argo CD prune confirmation.
 
 ## Repositories
 
@@ -69,16 +69,20 @@ gitleaks_config="$(mktemp)"
 printf '[extend]\nuseDefault = true\n' > "$gitleaks_config"
 gitleaks git . --log-opts="-m HEAD" --redact --config "$gitleaks_config"
 git log --format='%B' HEAD | gitleaks stdin --redact --config "$gitleaks_config"
+python3 scripts/crd_schemas.py --verify
 python3 scripts/validate_repository.py all
 python3 -m unittest discover -s tests -v --durations 0
 kubectl kustomize clusters/homelab/bootstrap > bootstrap.yaml
 kubectl kustomize clusters/homelab > platform.yaml
 python3 scripts/render_sources.py --output rendered
-kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.36.0 \
-  -schema-location default \
-  -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/master/{{.NormalizedKubernetesVersion}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
+kubeconform -strict -summary -kubernetes-version 1.36.0 \
+  -schema-location 'rendered/crd-schemas/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
+  -schema-location 'validation/schemas/crd/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
   -schema-location 'validation/schemas/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
-  bootstrap.yaml platform.yaml rendered/helm/*.yaml rendered/kustomize/*.yaml
+  -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/d1c4696e4196b30341bd6831f1eaead0585ce936/{{ .NormalizedKubernetesVersion }}-standalone{{ .StrictSuffix }}/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
+  -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/d1c4696e4196b30341bd6831f1eaead0585ce936/{{ .NormalizedKubernetesVersion }}/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
+  bootstrap.yaml platform.yaml rendered/catalog/*.yaml \
+  rendered/helm/*.yaml rendered/kustomize/*.yaml
 ```
 
 Pull-request checks fetch only public Helm charts from public chart
@@ -117,10 +121,18 @@ repository test-value allowances. If a test value ever needs an exception,
 allow that exact value (anchored and escaped in the regex), never a path or
 prefix.
 
-Kubeconform uses `-ignore-missing-schemas` so unknown custom resource kinds are
-skipped; `validation/schema-policy.json` requires their exact dotted fields.
-The non-standalone Kubernetes schema location supplies the standard
-`CustomResourceDefinition` schema, which the standalone-strict bundle omits.
+`render_sources.py` renders the catalog roots and each Application's actual
+sources (rejecting unsupported Argo source options such as Helm `parameters`,
+`valueFiles`, or source-specific Kustomize options), checks rendered policy and
+duplicate identities, and extracts kubeconform JSON schemas from the pinned
+chart CRDs into `rendered/crd-schemas/`. Gateway API `v1.6.3` and Cilium
+`v1.20.6` CRD schemas are committed under `validation/schemas/crd/` and
+verified against their pinned source URLs and SHA-256 digests by
+`scripts/crd_schemas.py --verify`. Kubeconform runs without
+`-ignore-missing-schemas`; every rendered kind must match a pinned schema. The
+pinned Kubernetes schema commit supplies the standard `CustomResourceDefinition`
+schema, which the standalone-strict bundle omits. `validation/schema-policy.json`
+continues to require exact dotted fields for raw repository YAML.
 
 ## Licence
 

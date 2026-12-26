@@ -117,7 +117,8 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             (bootstrap / "projects.yaml").write_text(
                 yaml.safe_dump(projects_document, sort_keys=False), encoding="utf-8"
             )
-        component = self.tmp / "components/certificates"
+        local_path = catalog_application.get("path", "components/certificates")
+        component = self.tmp / local_path
         component.mkdir(parents=True, exist_ok=True)
         (component / "kustomization.yaml").write_text(
             "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: []\n",
@@ -127,6 +128,11 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         applications.mkdir(parents=True, exist_ok=True)
         (applications / "application.yaml").write_text(
             yaml.safe_dump(application, sort_keys=False), encoding="utf-8"
+        )
+        (self.tmp / "clusters/homelab/kustomization.yaml").write_text(
+            "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\n"
+            "resources:\n  - applications/application.yaml\n",
+            encoding="utf-8",
         )
         return self.tmp
 
@@ -142,6 +148,186 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_applications_require_prune_confirmation_finalizer_and_unique_waves(
+        self,
+    ) -> None:
+        expected_waves = {
+            "cert-manager": 0,
+            "external-secrets": 1,
+            "cert-manager-desec-webhook": 2,
+            "tailscale-operator": 3,
+            "private-dns": 4,
+            "gateway": 5,
+            "tailnet-route": 6,
+            "platform-smoke-boundary": 7,
+            "platform-smoke": 8,
+        }
+        found: dict[str, int] = {}
+        for path in sorted((ROOT / "clusters/homelab/applications").glob("*.yaml")):
+            application = yaml.safe_load(path.read_text(encoding="utf-8"))
+            name = application["metadata"]["name"]
+            self.assertEqual(
+                application["metadata"]["annotations"][
+                    "argocd.argoproj.io/sync-options"
+                ],
+                "Prune=confirm",
+            )
+            self.assertIn(
+                "resources-finalizer.argocd.argoproj.io",
+                application["metadata"]["finalizers"],
+            )
+            self.assertIn(
+                "Prune=confirm",
+                application["spec"]["syncPolicy"]["syncOptions"],
+            )
+            found[name] = int(
+                application["metadata"]["annotations"][
+                    "argocd.argoproj.io/sync-wave"
+                ]
+            )
+        self.assertEqual(found, expected_waves)
+
+    def test_high_blast_resources_require_prune_confirmation_annotation(self) -> None:
+        self.assertEqual(self.validator.check_prune_confirmation(ROOT), [])
+        high_blast_kinds = {
+            "Namespace",
+            "Gateway",
+            "Certificate",
+            "ClusterSecretStore",
+        }
+        found = 0
+        for path in self.validator.yaml_files(ROOT / "components"):
+            if path.name == "kustomization.yaml":
+                continue
+            for document in self.validator.load_documents(path):
+                if document.get("kind") not in high_blast_kinds:
+                    continue
+                found += 1
+                self.assertEqual(
+                    document["metadata"]["annotations"].get(
+                        "argocd.argoproj.io/sync-options"
+                    ),
+                    "Prune=confirm",
+                    str(path),
+                )
+        self.assertGreater(found, 0)
+
+        bad_root = self.tmp / "bad"
+        namespace = bad_root / "components/private-dns/namespace.yaml"
+        namespace.parent.mkdir(parents=True)
+        namespace.write_text(
+            (ROOT / "components/private-dns/namespace.yaml")
+            .read_text(encoding="utf-8")
+            .replace(
+                "    argocd.argoproj.io/sync-options: Prune=confirm\n", ""
+            ),
+            encoding="utf-8",
+        )
+        joined = "\n".join(
+            self.validator.check_prune_confirmation(bad_root)
+        )
+        self.assertIn("argocd.argoproj.io/sync-options", joined)
+        self.assertIn("Prune=confirm", joined)
+
+    def test_rendered_roles_outside_platform_gateway_cannot_read_platform_secrets(
+        self,
+    ) -> None:
+        bad = {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {"name": "reader", "namespace": "cert-manager"},
+            "rules": [
+                {
+                    "apiGroups": [""],
+                    "resources": ["secrets"],
+                    "resourceNames": ["desec-io-token"],
+                    "verbs": ["get", "watch"],
+                }
+            ],
+        }
+        self.assertIn(
+            "platform Secret desec-io-token",
+            "\n".join(self.validator.check_rendered_documents([bad], "chart")),
+        )
+        broad = {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {"name": "reader", "namespace": "platform-gateway"},
+            "rules": [
+                {
+                    "apiGroups": [""],
+                    "resources": ["secrets"],
+                    "verbs": ["get"],
+                }
+            ],
+        }
+        self.assertIn(
+            "explicit resourceNames",
+            "\n".join(self.validator.check_rendered_documents([broad], "local")),
+        )
+        allowed = {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {"name": "reader", "namespace": "platform-gateway"},
+            "rules": [
+                {
+                    "apiGroups": [""],
+                    "resources": ["secrets"],
+                    "resourceNames": ["desec-io-token"],
+                    "verbs": ["get"],
+                }
+            ],
+        }
+        self.assertEqual(
+            self.validator.check_rendered_documents([allowed], "local"), []
+        )
+        application = yaml.safe_load(
+            (ROOT / "clusters/homelab/applications/webhook.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        chart_source = next(
+            source for source in application["spec"]["sources"] if "chart" in source
+        )
+        values = yaml.safe_load(chart_source["helm"]["values"])
+        chart_role = {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {
+                "name": "desec-webhook-cert-manager-desec-webhook:secret-reader",
+                "namespace": "cert-manager",
+            },
+            "rules": [
+                {
+                    "apiGroups": [""],
+                    "resources": ["secrets"],
+                    "resourceNames": values["secretName"],
+                    "verbs": ["get", "watch"],
+                }
+            ],
+        }
+        self.assertEqual(
+            self.validator.check_rendered_documents([chart_role], "chart"), []
+        )
+        for component in sorted((ROOT / "components").iterdir()):
+            if not (component / "kustomization.yaml").is_file():
+                continue
+            rendered = self.render_component(str(component.relative_to(ROOT)))
+            for document in rendered:
+                if document.get("kind") != "Role":
+                    continue
+                self.assertEqual(
+                    document.get("metadata", {}).get("namespace"),
+                    "platform-gateway",
+                    str(component),
+                )
+            self.assertEqual(
+                self.validator.check_rendered_documents(
+                    rendered, str(component.relative_to(ROOT))
+                ),
+                [],
+            )
 
     def test_multi_source_chart_and_local_application_is_accepted(self) -> None:
         application = self.load_fixture("application-multi-source.yaml")
@@ -193,6 +379,18 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         joined = "\n".join(self.validator.check_argo_graph(root))
         self.assertIn("prune confirmation", joined)
 
+        without_finalizer = copy.deepcopy(base)
+        without_finalizer["metadata"].pop("finalizers")
+        root = self.make_root(without_finalizer)
+        joined = "\n".join(self.validator.check_argo_graph(root))
+        self.assertIn("resources-finalizer.argocd.argoproj.io", joined)
+
+        without_sync_options = copy.deepcopy(base)
+        without_sync_options["spec"]["syncPolicy"].pop("syncOptions")
+        root = self.make_root(without_sync_options)
+        joined = "\n".join(self.validator.check_argo_graph(root))
+        self.assertIn("spec.syncPolicy.syncOptions", joined)
+
         without_sync = copy.deepcopy(base)
         without_sync["spec"]["syncPolicy"]["automated"].pop("allowEmpty")
         root = self.make_root(without_sync)
@@ -201,7 +399,21 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
 
         wrong_path = copy.deepcopy(base)
         wrong_path["spec"]["sources"][1]["path"] = "components/other"
-        root = self.make_root(wrong_path)
+        root = self.make_root(
+            wrong_path,
+            catalog_application={
+                "name": "cert-manager",
+                "path": "components/certificates",
+                "project": "platform",
+                "namespace": "cert-manager",
+                "wave": 0,
+                "chart": {
+                    "repoURL": "https://charts.jetstack.io",
+                    "chart": "cert-manager",
+                    "version": "v1.22.0",
+                },
+            },
+        )
         joined = "\n".join(self.validator.check_argo_graph(root))
         self.assertIn("path is incomplete", joined)
 
@@ -584,7 +796,8 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             {"namespace": "cert-manager", "serviceAccountName": "cert-manager"},
         )
         self.assertEqual(values["groupName"], "de.su541.acme")
-        self.assertEqual(values["secretName"], ["desec-io-token"])
+        self.assertEqual(values["secretName"], ["desec-webhook-unused-token"])
+        self.assertNotIn("desec-io-token", values["secretName"])
 
     def test_rendered_platform_gateway_has_no_forbidden_resources_or_material(self) -> None:
         result = subprocess.run(
@@ -630,7 +843,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             application["metadata"]["annotations"][
                 "argocd.argoproj.io/sync-wave"
             ],
-            "2",
+            "3",
         )
         self.assertEqual(application["spec"]["project"], "platform")
         self.assertEqual(
@@ -945,7 +1158,13 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertEqual(gateway["apiVersion"], "gateway.networking.k8s.io/v1")
         self.assertEqual(
             gateway["metadata"],
-            {"name": "shared", "namespace": "platform-gateway"},
+            {
+                "name": "shared",
+                "namespace": "platform-gateway",
+                "annotations": {
+                    "argocd.argoproj.io/sync-options": "Prune=confirm"
+                },
+            },
         )
         self.assertEqual(gateway["spec"]["gatewayClassName"], "cilium")
         self.assertEqual(
@@ -1070,6 +1289,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
         self.assertEqual(service["spec"]["type"], "LoadBalancer")
         self.assertEqual(service["spec"]["loadBalancerClass"], "tailscale")
+        self.assertIs(service["spec"]["allocateLoadBalancerNodePorts"], False)
         self.assertEqual(
             {(port["port"], port["protocol"]) for port in service["spec"]["ports"]},
             {(53, "UDP"), (53, "TCP")},
@@ -1090,6 +1310,51 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "type": "ingress",
                 "replicas": 2,
                 "tags": ["tag:alexandria-platform"],
+                "proxyClass": "private-dns",
+            },
+        )
+        proxy_class = yaml.safe_load(
+            (ROOT / "components/private-dns/proxyclass.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(proxy_class["apiVersion"], "tailscale.com/v1alpha1")
+        self.assertEqual(proxy_class["kind"], "ProxyClass")
+        self.assertEqual(proxy_class["metadata"], {"name": "private-dns"})
+        self.assertEqual(
+            proxy_class["spec"],
+            {
+                "statefulSet": {
+                    "pod": {
+                        "affinity": {
+                            "podAntiAffinity": {
+                                "requiredDuringSchedulingIgnoredDuringExecution": [
+                                    {
+                                        "labelSelector": {
+                                            "matchLabels": {
+                                                "tailscale.com/parent-resource": "private-dns",
+                                                "tailscale.com/parent-resource-type": "proxygroup",
+                                            }
+                                        },
+                                        "topologyKey": "kubernetes.io/hostname",
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        rendered = self.render_component("components/private-dns")
+        self.assertEqual(
+            {(doc["kind"], doc["metadata"]["name"]) for doc in rendered},
+            {
+                ("Namespace", "platform-dns"),
+                ("ConfigMap", "private-dns"),
+                ("Deployment", "private-dns"),
+                ("Service", "private-dns"),
+                ("ProxyClass", "private-dns"),
+                ("ProxyGroup", "private-dns"),
             },
         )
 
@@ -1327,7 +1592,17 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     {
                         "fromEntities": ["ingress"],
                         "toPorts": [
-                            {"ports": [{"port": "8080", "protocol": "TCP"}]}
+                            {
+                                "ports": [{"port": "8080", "protocol": "TCP"}],
+                                "rules": {
+                                    "http": [
+                                        {
+                                            "method": "^GET$",
+                                            "path": r"^/dial(\?[^#]*)?$",
+                                        }
+                                    ]
+                                },
+                            }
                         ],
                     }
                 ],
@@ -1351,7 +1626,17 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                             }
                         ],
                         "toPorts": [
-                            {"ports": [{"port": "8080", "protocol": "TCP"}]}
+                            {
+                                "ports": [{"port": "8080", "protocol": "TCP"}],
+                                "rules": {
+                                    "http": [
+                                        {
+                                            "method": "^GET$",
+                                            "path": "^/hostname$",
+                                        }
+                                    ]
+                                },
+                            }
                         ],
                     }
                 ],
@@ -1375,7 +1660,17 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                             }
                         ],
                         "toPorts": [
-                            {"ports": [{"port": "8080", "protocol": "TCP"}]}
+                            {
+                                "ports": [{"port": "8080", "protocol": "TCP"}],
+                                "rules": {
+                                    "http": [
+                                        {
+                                            "method": "^GET$",
+                                            "path": "^/hostname$",
+                                        }
+                                    ]
+                                },
+                            }
                         ],
                     }
                 ],
@@ -1412,6 +1707,37 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "PersistentVolumeClaim", {document["kind"] for document in documents}
         )
 
+    def test_platform_smoke_gateway_policy_allows_dial_query_string_only(self) -> None:
+        documents = self.render_component("components/platform-smoke-boundary")
+        policy = next(
+            document
+            for document in documents
+            if document["kind"] == "CiliumNetworkPolicy"
+            and document["metadata"]["name"] == "allow-gateway-to-front"
+        )
+        http_rule = policy["spec"]["ingress"][0]["toPorts"][0]["rules"]["http"][0]
+        self.assertIsNotNone(re.fullmatch(http_rule["method"], "GET"))
+        self.assertIsNone(re.fullmatch(http_rule["method"], "POST"))
+        for allowed in (
+            "/dial",
+            "/dial?host=back&port=8080&request=hostname",
+        ):
+            self.assertIsNotNone(
+                re.fullmatch(http_rule["path"], allowed),
+                f"{allowed!r} should match {http_rule['path']!r}",
+            )
+        for denied in (
+            "/shell",
+            "/shutdown",
+            "/dialx",
+            "/dial/shell",
+            "/dial?host=back#fragment",
+        ):
+            self.assertIsNone(
+                re.fullmatch(http_rule["path"], denied),
+                f"{denied!r} should not match {http_rule['path']!r}",
+            )
+
     def test_platform_smoke_workload_package_declares_pinned_agnhost_spread_and_route(
         self,
     ) -> None:
@@ -1438,6 +1764,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             deployment = by_kind_name[("Deployment", component)]
             self.assertEqual(deployment["metadata"]["namespace"], "platform-smoke")
             self.assertEqual(deployment["spec"]["replicas"], 1)
+            self.assertEqual(deployment["spec"]["strategy"], {"type": "Recreate"})
             template = deployment["spec"]["template"]
             self.assertEqual(
                 template["metadata"]["labels"],
@@ -1542,10 +1869,11 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     {
                         "matches": [
                             {
+                                "method": "GET",
                                 "path": {
-                                    "type": "PathPrefix",
+                                    "type": "Exact",
                                     "value": "/dial",
-                                }
+                                },
                             }
                         ],
                         "backendRefs": [
@@ -1606,6 +1934,14 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             self.assertEqual(
                 application["spec"]["syncPolicy"]["automated"],
                 {"allowEmpty": False, "prune": True, "selfHeal": True},
+            )
+            self.assertEqual(
+                application["spec"]["syncPolicy"]["syncOptions"],
+                ["Prune=confirm"],
+            )
+            self.assertIn(
+                "resources-finalizer.argocd.argoproj.io",
+                application["metadata"]["finalizers"],
             )
 
     def test_platform_project_allows_platform_smoke_destination_and_kinds(
@@ -1668,6 +2004,18 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "platform-smoke-wrong-route.yaml",
                 "HTTPRoute must serve only smoke.apps.justinhayes.me",
             ),
+            (
+                "platform-smoke-route-prefix.yaml",
+                "HTTPRoute must match only GET /dial exactly",
+            ),
+            (
+                "platform-smoke-policy-l7-wide.yaml",
+                "may allow only the exact proof HTTP rule",
+            ),
+            (
+                "platform-smoke-rolling.yaml",
+                "must use strategy type Recreate",
+            ),
         )
         for fixture, expected in cases:
             with self.subTest(fixture=fixture):
@@ -1680,6 +2028,204 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 )
                 joined = "\n".join(self.validator.check_workload_policy(root))
                 self.assertIn(expected, joined)
+
+    def test_application_omitted_from_root_kustomization_is_rejected(self) -> None:
+        application = self.load_fixture("application-multi-source.yaml")
+        root = self.make_root(application)
+        (root / "clusters/homelab/kustomization.yaml").write_text(
+            "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: []\n",
+            encoding="utf-8",
+        )
+        joined = "\n".join(self.validator.check_argo_graph(root))
+        self.assertIn("not reachable from the root Kustomization", joined)
+
+    def test_unsupported_argo_source_options_are_rejected(self) -> None:
+        for fixture in (
+            "application-unsupported-helm-parameters.yaml",
+            "application-unsupported-kustomize.yaml",
+        ):
+            with self.subTest(fixture=fixture):
+                application = self.load_fixture(fixture)
+                root = self.make_root(application)
+                joined = "\n".join(self.validator.check_argo_graph(root))
+                self.assertIn("not supported by the renderer", joined)
+        base = self.load_fixture("application-multi-source.yaml")
+        base["spec"]["sources"][0]["helm"]["valueFiles"] = ["values.yaml"]
+        root = self.make_root(base)
+        joined = "\n".join(self.validator.check_argo_graph(root))
+        self.assertIn("Helm option valueFiles is not supported", joined)
+
+    def test_package_shape_is_enforced(self) -> None:
+        chart_single = self.load_fixture("application-chart-single-source.yaml")
+        root = self.make_root(
+            chart_single,
+            catalog_application={
+                "name": "cert-manager",
+                "path": "components/certificates",
+                "project": "platform",
+                "namespace": "cert-manager",
+                "wave": 0,
+                "chart": {
+                    "repoURL": "https://charts.jetstack.io",
+                    "chart": "cert-manager",
+                    "version": "v1.22.0",
+                },
+            },
+        )
+        joined = "\n".join(self.validator.check_argo_graph(root))
+        self.assertIn(
+            "must use spec.sources with one chart and one local source", joined
+        )
+
+        local_two = self.load_fixture("application-local-two-sources.yaml")
+        root = self.make_root(
+            local_two,
+            catalog_application={
+                "name": "gateway",
+                "path": "components/gateway",
+                "project": "platform",
+                "namespace": "platform-gateway",
+                "wave": 0,
+            },
+        )
+        joined = "\n".join(self.validator.check_argo_graph(root))
+        self.assertIn(
+            "local-only catalog unit and must use a single local Git source", joined
+        )
+
+    def test_duplicate_rendered_resources_are_rejected(self) -> None:
+        document = {
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": "cert-manager",
+                "annotations": {
+                    "argocd.argoproj.io/sync-options": "Prune=confirm"
+                },
+            },
+        }
+        joined = "\n".join(
+            self.validator.check_rendered_set([document, copy.deepcopy(document)], "fixture")
+        )
+        self.assertIn("duplicate resource identity", joined)
+
+    def test_duplicate_ownership_claims_are_rejected(self) -> None:
+        root = self.tmp / "ownership"
+        (root / "validation").mkdir(parents=True)
+        (root / "validation/ownership.json").write_text(
+            json.dumps(
+                {
+                    "bootstrap": ["test"],
+                    "reconciled": [],
+                    "resource_claims": {
+                        "bootstrap": [],
+                        "reconciled": [
+                            "v1/Namespace//cert-manager",
+                            "v1/Namespace//cert-manager",
+                        ],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        joined = "\n".join(self.validator.check_ownership(root))
+        self.assertIn("duplicate reconciled resource claim", joined)
+
+    def test_rendered_policy_checks_cover_all_relevant_kinds(self) -> None:
+        certificate = yaml.safe_load(
+            (ROOT / "components/platform-gateway/certificate-wildcard.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        certificate["metadata"].pop("annotations")
+        joined = "\n".join(
+            self.validator.check_rendered_documents([certificate], "fixture")
+        )
+        self.assertIn("high-blast resource Certificate", joined)
+        self.assertIn("Prune=confirm", joined)
+
+        for fixture, expected in (
+            ("cluster-issuer.yaml", "ClusterIssuer is forbidden"),
+            ("external-secret-data-from-find.yaml", "dataFrom.find is forbidden"),
+            (
+                "platform-smoke-policy-broad.yaml",
+                "must not allow any outbound entity",
+            ),
+            (
+                "private-dns-service-nodeport.yaml",
+                "allocateLoadBalancerNodePorts: false",
+            ),
+            (
+                "proxyclass-no-spread.yaml",
+                "must require parent Pods spread across Nodes",
+            ),
+        ):
+            with self.subTest(fixture=fixture):
+                document = self.load_fixture(fixture)
+                joined = "\n".join(
+                    self.validator.check_rendered_documents([document], fixture)
+                )
+                self.assertIn(expected, joined)
+
+        application = self.load_fixture("application-multi-source.yaml")
+        application["spec"]["syncPolicy"].pop("syncOptions")
+        application["metadata"].pop("finalizers")
+        joined = "\n".join(
+            self.validator.check_rendered_documents([application], "fixture")
+        )
+        self.assertIn("spec.syncPolicy.syncOptions", joined)
+        self.assertIn("resources-finalizer.argocd.argoproj.io", joined)
+
+        namespace = yaml.safe_load(
+            (ROOT / "components/platform-smoke-boundary/namespace.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        joined = "\n".join(
+            self.validator.check_rendered_set([namespace], "fixture")
+        )
+        self.assertIn("ResourceQuota platform-smoke must be declared once", joined)
+        self.assertIn("Deployment platform-smoke/front missing", joined)
+
+    def test_private_dns_service_and_proxyclass_policy_passes_for_repository(self) -> None:
+        self.assertEqual(self.validator.check_service_policy(ROOT), [])
+        self.assertEqual(self.validator.check_tailscale_policy(ROOT), [])
+        service_root = self.tmp / "service"
+        target = service_root / "components/private-dns/service.yaml"
+        target.parent.mkdir(parents=True)
+        target.write_text(
+            (FIXTURES / "private-dns-service-nodeport.yaml").read_text(
+                encoding="utf-8"
+            ),
+            encoding="utf-8",
+        )
+        joined = "\n".join(self.validator.check_service_policy(service_root))
+        self.assertIn("allocateLoadBalancerNodePorts: false", joined)
+        proxy_root = self.tmp / "proxy"
+        target = proxy_root / "components/private-dns/proxyclass.yaml"
+        target.parent.mkdir(parents=True)
+        target.write_text(
+            (FIXTURES / "proxyclass-no-spread.yaml").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        joined = "\n".join(self.validator.check_tailscale_policy(proxy_root))
+        self.assertIn("must require parent Pods spread across Nodes", joined)
+
+    def test_rendered_local_components_pass_all_policy_checks(self) -> None:
+        documents: list[dict] = []
+        for component in sorted((ROOT / "components").iterdir()):
+            if not (component / "kustomization.yaml").is_file():
+                continue
+            documents.extend(self.render_component(str(component.relative_to(ROOT))))
+        self.assertEqual(
+            self.validator.check_rendered_set(
+                documents,
+                "components",
+                require_prune=True,
+                require_gateway=True,
+            ),
+            [],
+        )
 
     def test_secret_scan_skips_only_explicit_known_bad_fixtures(self) -> None:
         leak_content = "token: " + "abcdefghijklmnopqrstuvwxyz123456\n"
