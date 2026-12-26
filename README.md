@@ -57,8 +57,10 @@ with no forwarder: `*.apps.justinhayes.me` answers A `192.168.0.240` with TTL
 `Service` with `loadBalancerClass: tailscale`, hostname `private-dns` and
 `tailscale.com/proxy-group: private-dns` exposes it as Tailscale Service
 `svc:private-dns` on TCP and UDP 53 through the two-replica ingress
-`ProxyGroup` `private-dns`. Split DNS and the shared Gateway are not part of
-this package.
+`ProxyGroup` `private-dns`. Both the Service annotation
+`tailscale.com/tags: tag:alexandria-platform` and `ProxyGroup.spec.tags` set
+the tag the #60 policy auto-approves for `svc:private-dns`. Split DNS and the
+shared Gateway are not part of this package.
 
 The catalog deliberately has no ApplicationSet, directory generator, recursive
 hierarchy, speculative environment overlay, or mutable package reference.
