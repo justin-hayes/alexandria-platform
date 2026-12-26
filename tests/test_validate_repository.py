@@ -1106,6 +1106,23 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             any("email address" in item for item in failures), failures
         )
 
+    def test_repository_scans_skip_git_metadata(self) -> None:
+        email = self.refused_identifiers()["email address"]
+        content = (
+            f"commit by {email}\n"
+            + "token: "
+            + "abcdefghijklmnopqrstuvwxyz123456\n"
+        )
+        self.identifier_file(".git/logs/HEAD", content)
+        self.identifier_file(".git/logs/refs/heads/main", content)
+        self.assertEqual(self.validator.check_identifiers(self.tmp), [])
+        self.assertEqual(self.validator.check_secrets(self.tmp), [])
+        self.identifier_file(".github/leak.txt", content)
+        for check in (self.validator.check_identifiers, self.validator.check_secrets):
+            failures = check(self.tmp)
+            self.assertEqual(len(failures), 1, failures)
+            self.assertTrue(failures[0].startswith(".github/leak.txt:"), failures)
+
     def readme_relative_link_failures(self, root: Path) -> list[str]:
         text = (root / "README.md").read_text(encoding="utf-8")
         failures: list[str] = []

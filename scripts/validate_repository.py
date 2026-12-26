@@ -80,7 +80,11 @@ def report(path: Path, message: str, root: Path = ROOT) -> str:
 
 
 def files(root: Path = ROOT) -> Iterable[Path]:
-    yield from sorted(path for path in root.rglob("*") if path.is_file())
+    yield from sorted(
+        path
+        for path in root.rglob("*")
+        if ".git" not in path.relative_to(root).parts and path.is_file()
+    )
 
 
 def yaml_files(root: Path = ROOT) -> Iterable[Path]:
