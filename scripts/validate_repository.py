@@ -335,6 +335,44 @@ def check_secret_policy(root: Path = ROOT) -> list[str]:
     return failures
 
 
+def check_certificate_policy(root: Path = ROOT) -> list[str]:
+    failures: list[str] = []
+    for path in yaml_files(root):
+        if path.name == "kustomization.yaml":
+            continue
+        for document in load_documents(path):
+            if not isinstance(document, dict):
+                continue
+            kind = document.get("kind")
+            if kind == "ClusterIssuer":
+                failures.append(
+                    report(
+                        path,
+                        "ClusterIssuer is forbidden; use a namespaced Issuer",
+                        root,
+                    )
+                )
+            if kind not in {"Issuer", "ClusterIssuer"}:
+                continue
+            spec = document.get("spec")
+            spec = spec if isinstance(spec, dict) else {}
+            acme = spec.get("acme")
+            acme = acme if isinstance(acme, dict) else {}
+            solvers = acme.get("solvers")
+            if not isinstance(solvers, list):
+                continue
+            for solver in solvers:
+                if isinstance(solver, dict) and "http01" in solver:
+                    failures.append(
+                        report(
+                            path,
+                            "HTTP-01 solver is forbidden; use DNS-01",
+                            root,
+                        )
+                    )
+    return failures
+
+
 def tailscale_document_failures(document: dict) -> list[str]:
     failures: list[str] = []
     kind = document.get("kind")
@@ -925,6 +963,7 @@ def main() -> int:
             check_yaml_documents()
             + check_schema_policy()
             + check_secret_policy()
+            + check_certificate_policy()
             + check_tailscale_policy()
             + check_catalog_paths()
             + check_ownership()
@@ -938,6 +977,7 @@ def main() -> int:
             + check_yaml_documents()
             + check_schema_policy()
             + check_secret_policy()
+            + check_certificate_policy()
             + check_tailscale_policy()
             + check_catalog_paths()
             + check_ownership()

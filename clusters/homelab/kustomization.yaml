@@ -5,4 +5,5 @@ resources:
   - applications/cert-manager.yaml
   - applications/external-secrets.yaml
   - applications/tailscale-operator.yaml
+  - applications/webhook.yaml
   - applications/private-dns.yaml

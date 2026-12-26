@@ -53,6 +53,19 @@
       "spec.provider.bitwardensecretsmanager.caProvider.key",
       "spec.provider.bitwardensecretsmanager.caProvider.namespace"
     ],
+    "rbac.authorization.k8s.io/v1/Role": [
+      "metadata.name",
+      "metadata.namespace",
+      "rules"
+    ],
+    "rbac.authorization.k8s.io/v1/RoleBinding": [
+      "metadata.name",
+      "metadata.namespace",
+      "roleRef.name",
+      "roleRef.kind",
+      "roleRef.apiGroup",
+      "subjects"
+    ],
     "external-secrets.io/v1/ExternalSecret": [
       "metadata.name",
       "metadata.namespace",
