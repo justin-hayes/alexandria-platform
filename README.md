@@ -51,7 +51,7 @@ flowchart LR
 
 - [`alexandria-platform`](https://github.com/justin-hayes/alexandria-platform) — the Desired-state repository for the Reconciled platform.
 - [`alexandria-infra`](https://github.com/justin-hayes/alexandria-infra) — the Bootstrap substrate and infrastructure-as-code for the homelab.
-- [`mouseion`](https://github.com/justin-hayes/mouseion) — the application hosted on the platform.
+- [`mouseion`](https://github.com/justin-hayes/mouseion) — the application the platform is being prepared for.
 
 ## Local validation
 
@@ -65,7 +65,10 @@ release archive after checking SHA-256
 python3 -m pip install pyyaml==6.0.2
 helm version --short
 go install github.com/yannh/kubeconform/cmd/kubeconform@v0.6.7
-gitleaks git . --log-opts=HEAD --redact
+gitleaks_config="$(mktemp)"
+printf '[extend]\nuseDefault = true\n' > "$gitleaks_config"
+gitleaks git . --log-opts="-m HEAD" --redact --config "$gitleaks_config"
+git log --format='%B' HEAD | gitleaks stdin --redact --config "$gitleaks_config"
 python3 scripts/validate_repository.py all
 python3 -m unittest discover -s tests -v --durations 0
 kubectl kustomize clusters/homelab/bootstrap > bootstrap.yaml
@@ -88,17 +91,31 @@ tailnet ranges, and email addresses outside the project's own domains. A
 finding names the file, line and kind without repeating the value. Example
 values are accepted: names under `example.ts.net` and `<tailnet>.ts.net`,
 `100.64.0.0` to `100.64.0.255`, `100.100.100.100`, an address such as
-`fd7a:115c:a1e0::1` with one trailing group, and addresses at
-`justinhayes.me`, `github.com`, `example.com` or ending in `.invalid`.
-A systemd unit such as `postgresql@19-main.service` is not an email address.
+`fd7a:115c:a1e0::1` with one trailing group, and addresses at `justinhayes.me`
+or its subdomains, `example.com` or its subdomains, any domain ending in
+`.invalid`, or the exact Git SSH address `git@github.com`. Other addresses at
+`github.com` or its subdomains are refused. The only exempt systemd unit is the
+explicit `postgresql@19-main.service`; a new systemd unit string must be added
+explicitly to both repositories' constants. The check skips only the validator
+itself (`scripts/validate_repository.py`), `.pyc` files and `.git` metadata,
+and it still scans files under `tests/fixtures`. Files are read with UTF-8
+replacement characters, so ASCII identifiers beside invalid bytes are still
+found. The secret scan applies the same exclusions plus only the two explicit
+known-bad fixture files (`tests/fixtures/policies/committed-token.yaml` and
+`tests/fixtures/policies/tailscale-oauth-secret.yaml`).
 
 The `validate` job checks out the full history and scans every commit reachable
-from the pull request with gitleaks 8.30.1 pinned by SHA-256, so a secret
-removed by a later commit still fails the check. It runs with redacted output,
-so a finding never prints the secret in the log. Gitleaks uses its default
-rules and needs no configuration file in this repository. If a test value ever
-needs an exception, allow that exact value in a gitleaks allowlist, never a
-path.
+from the pull request with gitleaks 8.30.1 pinned by SHA-256, including merge
+commit diffs (`gitleaks git . --log-opts="-m HEAD" --redact`) and commit
+messages (`git log --format='%B' HEAD | gitleaks stdin --redact`). It runs with
+redacted output, so a finding never prints the secret in the log. No
+`.gitleaks.toml` is committed in this repository: the job writes a trusted
+temporary configuration containing `[extend] useDefault = true` and passes it
+with `--config`, so pull-request contents cannot replace the scanner policy.
+Gitleaks' built-in default rule allowlists are the pinned scanner policy, not
+repository test-value allowances. If a test value ever needs an exception,
+allow that exact value (anchored and escaped in the regex), never a path or
+prefix.
 
 Kubeconform uses `-ignore-missing-schemas` so unknown custom resource kinds are
 skipped; `validation/schema-policy.json` requires their exact dotted fields.

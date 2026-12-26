@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -37,30 +38,29 @@ MUTABLE_REFERENCE = re.compile(
 TAILNET_NAME = re.compile(
     r"(?i)(?<![A-Za-z0-9])tail[0-9a-f]{4,}\.ts\.net\b",
 )
-IPV4_TOKEN = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+IPV4_TOKEN = re.compile(
+    r"(?<!\d)(?<!\d\.)(?:\d{1,3}\.){3}\d{1,3}(?!\d)(?!\.\d)"
+)
 TAILNET_IPV4_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 IPV4_TEST_NETWORK = ipaddress.ip_network("100.64.0.0/24")
 TAILSCALE_DNS_IPV4 = ipaddress.ip_address("100.100.100.100")
-TAILNET_IPV6_TOKEN = re.compile(r"(?i)fd7a:115c:a1e0:[0-9a-f:]*")
+TAILNET_IPV6_TOKEN = re.compile(
+    r"(?i)(?<![0-9a-f:])fd7a:115c:a1e0:(?:[0-9a-f:.]*[0-9a-f])?"
+)
 TAILNET_IPV6_ALLOWED = re.compile(
     r"^fd7a:115c:a1e0::[0-9a-f]{1,4}$", re.IGNORECASE
 )
 EMAIL_TOKEN = re.compile(
-    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+    r"[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]{2,}"
 )
-ALLOWED_EMAIL_DOMAINS = ("justinhayes.me", "github.com", "example.com")
-SYSTEMD_UNIT_SUFFIXES = (
-    ".service",
-    ".socket",
-    ".timer",
-    ".target",
-    ".path",
-    ".mount",
-    ".slice",
-    ".scope",
-    ".automount",
-    ".swap",
-    ".device",
+ALLOWED_EMAIL_DOMAINS = ("justinhayes.me", "example.com")
+ALLOWED_EMAIL_ADDRESSES = frozenset({"git@github.com"})
+KNOWN_SYSTEMD_UNITS = frozenset({"postgresql@19-main.service"})
+KNOWN_BAD_SECRET_FIXTURES = frozenset(
+    {
+        "tests/fixtures/policies/committed-token.yaml",
+        "tests/fixtures/policies/tailscale-oauth-secret.yaml",
+    }
 )
 PINNED_ACTION = re.compile(r"uses:\s*[^\s@]+@([0-9a-f]{40})\b")
 DNS_LABEL = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
@@ -137,24 +137,41 @@ def load_documents(path: Path) -> list[dict]:
     return [document for document in documents if document is not None]
 
 
+def _skipped_repository_path(
+    path: Path, root: Path, *, skip_known_bad_secret_fixtures: bool = False
+) -> bool:
+    if path.suffix == ".pyc":
+        return True
+    relative = path.relative_to(root) if path.is_relative_to(root) else path
+    if relative.as_posix() == "scripts/validate_repository.py":
+        return True
+    if (
+        skip_known_bad_secret_fixtures
+        and relative.as_posix() in KNOWN_BAD_SECRET_FIXTURES
+    ):
+        return True
+    return False
+
+
 def check_secrets(root: Path = ROOT) -> list[str]:
     failures: list[str] = []
     for path in files(root):
-        if path.name == "validate_repository.py" or path.suffix == ".pyc":
+        if _skipped_repository_path(
+            path, root, skip_known_bad_secret_fixtures=True
+        ):
             continue
-        relative = path.relative_to(root) if path.is_relative_to(root) else path
-        if relative.parts[:2] == ("tests", "fixtures"):
-            continue
-        text = path.read_text(encoding="utf-8", errors="ignore")
+        text = path.read_text(encoding="utf-8", errors="replace")
         if any(pattern.search(text) for pattern in SECRET_PATTERNS):
             failures.append(report(path, "secret-like material is committed", root))
     return failures
 
 
-def email_address_allowed(domain: str) -> bool:
-    domain = domain.lower()
-    if domain.endswith(SYSTEMD_UNIT_SUFFIXES):
+def email_address_allowed(address: str) -> bool:
+    if address in KNOWN_SYSTEMD_UNITS:
         return True
+    if address.lower() in ALLOWED_EMAIL_ADDRESSES:
+        return True
+    domain = address.rsplit("@", 1)[-1].lower()
     if domain.endswith(".invalid"):
         return True
     return any(
@@ -178,11 +195,10 @@ def identifier_violation_kinds(text: str) -> Iterable[str]:
         ):
             yield "tailnet IPv4 address"
     for match in TAILNET_IPV6_TOKEN.finditer(text):
-        if not TAILNET_IPV6_ALLOWED.match(match.group(0)):
+        if not TAILNET_IPV6_ALLOWED.fullmatch(match.group(0)):
             yield "tailnet IPv6 address"
     for match in EMAIL_TOKEN.finditer(text):
-        domain = match.group(0).split("@", 1)[1]
-        if not email_address_allowed(domain):
+        if not email_address_allowed(match.group(0)):
             yield "email address"
 
 
@@ -199,12 +215,9 @@ def text_violation_kinds(text: str) -> list[str]:
 def check_identifiers(root: Path = ROOT) -> list[str]:
     failures: list[str] = []
     for path in files(root):
-        if path.name == "validate_repository.py" or path.suffix == ".pyc":
+        if _skipped_repository_path(path, root):
             continue
-        relative = path.relative_to(root) if path.is_relative_to(root) else path
-        if relative.parts[:2] == ("tests", "fixtures"):
-            continue
-        text = path.read_text(encoding="utf-8", errors="ignore")
+        text = path.read_text(encoding="utf-8", errors="replace")
         for line_number, line in enumerate(text.splitlines(), 1):
             for kind in identifier_violation_kinds(line):
                 failures.append(
@@ -217,29 +230,57 @@ def check_identifiers(root: Path = ROOT) -> list[str]:
     return failures
 
 
-EVENT_TEXT_OBJECTS = ("issue", "pull_request", "comment", "review")
-EVENT_TEXT_FIELDS = ("title", "body")
+EVENT_TEXT_OBJECT_FIELDS = {
+    "issue": ("title", "body"),
+    "pull_request": ("title", "body"),
+    "comment": ("body",),
+    "review": ("body",),
+}
 
 
-def _walk_event_text(value: object, path: str) -> Iterable[tuple[str, str]]:
-    if isinstance(value, dict):
-        for key, item in value.items():
-            child_path = f"{path}.{key}"
-            if key in EVENT_TEXT_FIELDS and isinstance(item, str):
-                yield child_path, item
-            else:
-                yield from _walk_event_text(item, child_path)
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            yield from _walk_event_text(item, f"{path}.{index}")
+def _event_causing_object(event: dict) -> tuple[str, object] | None:
+    for name in ("comment", "review", "issue", "pull_request"):
+        if name in event:
+            return name, event[name]
+    return None
 
 
 def event_text_fields(event: object) -> Iterable[tuple[str, str]]:
     if not isinstance(event, dict):
         return
-    for name in EVENT_TEXT_OBJECTS:
-        if name in event:
-            yield from _walk_event_text(event[name], name)
+    causing = _event_causing_object(event)
+    if causing is None:
+        return
+    name, value = causing
+    if not isinstance(value, dict):
+        return
+    for field in EVENT_TEXT_OBJECT_FIELDS[name]:
+        item = value.get(field)
+        if isinstance(item, str):
+            yield f"{name}.{field}", item
+
+
+def event_owner_login(event: object) -> str | None:
+    if isinstance(event, dict):
+        repository = event.get("repository")
+        if isinstance(repository, dict):
+            owner = repository.get("owner")
+            if isinstance(owner, dict):
+                login = owner.get("login")
+                if isinstance(login, str) and login:
+                    return login
+    owner = os.environ.get("GITHUB_REPOSITORY_OWNER")
+    return owner or None
+
+
+def event_author_allowed(value: object, owner_login: str | None) -> bool:
+    if not owner_login or not isinstance(value, dict):
+        return True
+    user = value.get("user")
+    author_login = user.get("login") if isinstance(user, dict) else None
+    if not isinstance(author_login, str) or not author_login:
+        return True
+    return author_login.lower() == owner_login.lower()
 
 
 def check_event_text(event_path: Path) -> list[str]:
@@ -248,6 +289,11 @@ def check_event_text(event_path: Path) -> list[str]:
     except (OSError, json.JSONDecodeError) as error:
         return [report(event_path, f"invalid event JSON: {error}")]
     failures: list[str] = []
+    causing = _event_causing_object(event) if isinstance(event, dict) else None
+    if causing is not None and not event_author_allowed(
+        causing[1], event_owner_login(event)
+    ):
+        return failures
     for field_path, text in event_text_fields(event):
         for kind in text_violation_kinds(text):
             failures.append(
