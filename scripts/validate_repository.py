@@ -40,6 +40,7 @@ GATEWAY_ADDRESS = "192.168.0.240"
 GATEWAY_HOSTNAME = "*.apps.justinhayes.me"
 GATEWAY_CERTIFICATE_SECRET = "wildcard-apps-tls"
 GATEWAY_ACCESS_LABEL = {"alexandria.io/gateway-access": "true"}
+CONNECTOR_ALLOWED_ROUTE = f"{GATEWAY_ADDRESS}/32"
 
 
 def report(path: Path, message: str, root: Path = ROOT) -> str:
@@ -377,13 +378,32 @@ def check_certificate_policy(root: Path = ROOT) -> list[str]:
     return failures
 
 
+def _check_connector_routes(spec: dict) -> list[str]:
+    failures: list[str] = []
+    subnet_router = spec.get("subnetRouter")
+    subnet_router = subnet_router if isinstance(subnet_router, dict) else {}
+    routes = subnet_router.get("advertiseRoutes")
+    if (
+        not isinstance(routes, list)
+        or not all(isinstance(route, str) for route in routes)
+        or routes != [CONNECTOR_ALLOWED_ROUTE]
+        or spec.get("appConnector") is not None
+    ):
+        failures.append(
+            f"Tailscale Connector must advertise only {CONNECTOR_ALLOWED_ROUTE}"
+        )
+    if spec.get("exitNode") is True:
+        failures.append("Tailscale Connector must not configure an exit node")
+    return failures
+
+
 def tailscale_document_failures(document: dict) -> list[str]:
     failures: list[str] = []
     kind = document.get("kind")
     if kind == "Connector":
-        failures.append(
-            "Tailscale Connector is forbidden in this package; delivered by issue #13"
-        )
+        spec = document.get("spec")
+        spec = spec if isinstance(spec, dict) else {}
+        failures.extend(_check_connector_routes(spec))
     metadata = document.get("metadata")
     metadata = metadata if isinstance(metadata, dict) else {}
     if kind == "Ingress":
@@ -398,7 +418,11 @@ def tailscale_document_failures(document: dict) -> list[str]:
             for key in list(annotations) + list(labels)
             if isinstance(key, str) and key.startswith("tailscale.com/")
         ]
-        if spec.get("ingressClassName") == "tailscale" or tailscale_annotations:
+        if (
+            spec.get("ingressClassName") == "tailscale"
+            or annotations.get("kubernetes.io/ingress.class") == "tailscale"
+            or tailscale_annotations
+        ):
             failures.append("Tailscale Ingress is forbidden")
     if kind == "Secret":
         keys: set[str] = set()

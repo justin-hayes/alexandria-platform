@@ -707,9 +707,114 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
     def test_tailscale_rendered_policy_passes_for_repository(self) -> None:
         self.assertEqual(self.validator.check_tailscale_policy(ROOT), [])
 
+    def test_tailscale_connector_route_policy_passes(self) -> None:
+        self.assertEqual(
+            self.tailscale_policy_failures("tailscale-connector.yaml"), []
+        )
+
+    def tailscale_policy_failures(self, fixture_name: str) -> list[str]:
+        target = self.tmp / "components/tailnet-route" / "connector.yaml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            (FIXTURES / fixture_name).read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        return self.validator.check_tailscale_policy(self.tmp)
+
+    def test_tailscale_connector_other_routes_are_rejected(self) -> None:
+        for fixture in (
+            "tailscale-connector-wide-route.yaml",
+            "tailscale-connector-multiple-routes.yaml",
+        ):
+            with self.subTest(fixture=fixture):
+                joined = "\n".join(self.tailscale_policy_failures(fixture))
+                self.assertIn(
+                    "Tailscale Connector must advertise only 192.168.0.240/32",
+                    joined,
+                )
+
+    def test_tailscale_connector_without_route_is_rejected(self) -> None:
+        document = self.load_fixture("tailscale-connector.yaml")
+        document["spec"] = {"replicas": 2, "tags": ["tag:alexandria-platform"]}
+        joined = "\n".join(
+            self.validator.check_rendered_documents([document], "fixture")
+        )
+        self.assertIn(
+            "Tailscale Connector must advertise only 192.168.0.240/32", joined
+        )
+
+    def test_tailscale_connector_exit_node_is_rejected(self) -> None:
+        document = self.load_fixture("tailscale-connector.yaml")
+        document["spec"]["exitNode"] = True
+        joined = "\n".join(
+            self.validator.check_rendered_documents([document], "fixture")
+        )
+        self.assertIn(
+            "Tailscale Connector must not configure an exit node", joined
+        )
+
+    def test_validate_repository_all_fails_on_wide_route_fixture(self) -> None:
+        root = self.tmp / "repo"
+        (root / "scripts").mkdir(parents=True)
+        (root / "scripts/validate_repository.py").write_text(
+            SCRIPT.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (root / "validation").mkdir()
+        (root / "validation/schema-policy.json").write_text(
+            (ROOT / "validation/schema-policy.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (root / "validation/catalog.json").write_text(
+            json.dumps(
+                {
+                    "roots": [],
+                    "lifecycle_units": [],
+                    "workload_bindings": [],
+                    "applications": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (root / "validation/ownership.json").write_text(
+            json.dumps(
+                {
+                    "bootstrap": ["test"],
+                    "reconciled": [],
+                    "resource_claims": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        target = root / "components/tailnet-route/connector.yaml"
+        target.parent.mkdir(parents=True)
+        target.write_text(
+            (FIXTURES / "tailscale-connector-wide-route.yaml").read_text(
+                encoding="utf-8"
+            ),
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [sys.executable, str(root / "scripts/validate_repository.py"), "all"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "Tailscale Connector must advertise only 192.168.0.240/32",
+            result.stderr,
+        )
+
     def test_tailscale_forbidden_rendered_resources_are_rejected(self) -> None:
         cases = (
-            ("tailscale-connector.yaml", "Tailscale Connector is forbidden"),
+            (
+                "tailscale-connector-wide-route.yaml",
+                "must advertise only 192.168.0.240/32",
+            ),
+            (
+                "tailscale-connector-multiple-routes.yaml",
+                "must advertise only 192.168.0.240/32",
+            ),
             ("tailscale-ingress.yaml", "Tailscale Ingress is forbidden"),
             (
                 "tailscale-oauth-secret.yaml",
@@ -723,6 +828,21 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     self.validator.check_rendered_documents([document], fixture)
                 )
                 self.assertIn(expected, joined)
+        ingress = self.load_fixture("tailscale-ingress.yaml")
+        ingress["spec"] = {"rules": []}
+        ingress["metadata"]["annotations"] = {
+            "kubernetes.io/ingress.class": "tailscale"
+        }
+        joined = "\n".join(
+            self.validator.check_rendered_documents([ingress], "fixture")
+        )
+        self.assertIn("Tailscale Ingress is forbidden", joined)
+
+    def test_tailscale_connector_is_accepted_when_rendered(self) -> None:
+        document = self.load_fixture("tailscale-connector.yaml")
+        self.assertEqual(
+            self.validator.check_rendered_documents([document], "fixture"), []
+        )
 
     def test_tailscale_crd_is_not_a_connector_resource(self) -> None:
         crd = {
@@ -988,6 +1108,123 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             {"group": "tailscale.com", "kind": "ProxyGroup"},
             project["spec"]["clusterResourceWhitelist"],
         )
+        self.assertIn(
+            {"group": "tailscale.com", "kind": "Connector"},
+            project["spec"]["clusterResourceWhitelist"],
+        )
+        self.assertIn(
+            {"group": "tailscale.com", "kind": "ProxyClass"},
+            project["spec"]["clusterResourceWhitelist"],
+        )
+
+    def test_tailnet_route_package_declares_connector_and_spread(self) -> None:
+        application = yaml.safe_load(
+            (
+                ROOT / "clusters/homelab/applications/tailnet-route.yaml"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(application["metadata"]["name"], "tailnet-route")
+        self.assertEqual(application["metadata"]["namespace"], "argocd")
+        self.assertEqual(
+            application["metadata"]["annotations"],
+            {
+                "argocd.argoproj.io/sync-options": "Prune=confirm",
+                "argocd.argoproj.io/sync-wave": "6",
+            },
+        )
+        self.assertEqual(application["spec"]["project"], "platform")
+        self.assertEqual(
+            application["spec"]["source"],
+            {
+                "repoURL": PLATFORM_REPO_URL,
+                "targetRevision": "main",
+                "path": "components/tailnet-route",
+            },
+        )
+        self.assertNotIn("sources", application["spec"])
+        self.assertEqual(
+            application["spec"]["destination"],
+            {
+                "server": "https://kubernetes.default.svc",
+                "namespace": "tailscale",
+            },
+        )
+
+        connector = yaml.safe_load(
+            (ROOT / "components/tailnet-route/connector.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(connector["apiVersion"], "tailscale.com/v1alpha1")
+        self.assertEqual(connector["kind"], "Connector")
+        self.assertEqual(connector["metadata"], {"name": "gateway-route"})
+        self.assertEqual(
+            connector["spec"],
+            {
+                "replicas": 2,
+                "hostnamePrefix": "gateway-route",
+                "tags": ["tag:alexandria-platform"],
+                "proxyClass": "gateway-route",
+                "subnetRouter": {
+                    "advertiseRoutes": ["192.168.0.240/32"]
+                },
+            },
+        )
+
+        proxy_class = yaml.safe_load(
+            (ROOT / "components/tailnet-route/proxyclass.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(proxy_class["apiVersion"], "tailscale.com/v1alpha1")
+        self.assertEqual(proxy_class["kind"], "ProxyClass")
+        self.assertEqual(proxy_class["metadata"], {"name": "gateway-route"})
+        self.assertEqual(
+            proxy_class["spec"],
+            {
+                "statefulSet": {
+                    "pod": {
+                        "affinity": {
+                            "podAntiAffinity": {
+                                "requiredDuringSchedulingIgnoredDuringExecution": [
+                                    {
+                                        "labelSelector": {
+                                            "matchLabels": {
+                                                "tailscale.com/parent-resource": "gateway-route",
+                                                "tailscale.com/parent-resource-type": "connector",
+                                            }
+                                        },
+                                        "topologyKey": "kubernetes.io/hostname",
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            },
+        )
+
+        result = subprocess.run(
+            ["kubectl", "kustomize", "components/tailnet-route"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        documents = [
+            document
+            for document in yaml.safe_load_all(result.stdout)
+            if document is not None
+        ]
+        self.assertEqual(
+            [(document["kind"], document["metadata"]["name"]) for document in documents],
+            [
+                ("Connector", "gateway-route"),
+                ("ProxyClass", "gateway-route"),
+            ],
+        )
+        self.assertNotIn("Ingress", {document["kind"] for document in documents})
 
     def test_secret_scan_skips_tests_fixtures(self) -> None:
         fixture = self.tmp / "tests/fixtures/policies/leak.txt"

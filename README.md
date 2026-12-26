@@ -71,9 +71,9 @@ Namespace and the `operator-oauth` `ExternalSecret`, which materializes the
 chart's `operator-oauth` Secret keys `client_id` and `client_secret` from
 Bitwarden keys `tailscale.operator-oauth.client_id` and
 `tailscale.operator-oauth.client_secret`. Rendered output checks forbid
-`Connector` resources, Tailscale `Ingress` resources, and OAuth credential
-Secrets or values; the Connector arrives with #13 and private DNS with #4.
-The chart's operator and proxy images use its exact `v1.106.6` appVersion.
+Tailscale `Ingress` resources and OAuth credential Secrets or values, and
+require any `Connector` to advertise only `192.168.0.240/32`; private DNS is
+delivered by the `private-dns` package.
 
 The `private-dns` package is a local Git source in `components/private-dns`. It
 runs two CoreDNS `1.15.0` replicas in `platform-dns`, pinned by image digest
@@ -96,8 +96,22 @@ requesting only address `192.168.0.240`; its one `HTTPS` listener on port 443
 serves `*.apps.justinhayes.me`, terminates TLS with the `wildcard-apps-tls`
 certificate Secret, and allows routes only from namespaces whose
 `alexandria.io/gateway-access` label is `"true"`. It has no HTTP port 80
-listener and declares no route. Its Application requires Argo CD prune
+listener and declares no route. Its Application requires Argo prune
 confirmation.
+
+The `tailnet-route` package is a local Git source in
+`components/tailnet-route`. It declares a cluster-scoped Tailscale `Connector`
+`gateway-route` with two replicas and tag `tag:alexandria-platform`, advertising
+only `192.168.0.240/32` with Tailscale's default subnet-router SNAT, plus a
+cluster-scoped `ProxyClass` `gateway-route` whose required pod anti-affinity
+keeps the two Connector Pods in the `tailscale` namespace on different Nodes.
+Tailscale Operator 1.106.6 declares `Connector` and `ProxyClass` as
+cluster-scoped, so neither carries a namespace; the Application's destination
+remains `tailscale`, where the operator creates the Connector StatefulSet. The
+`platform` AppProject allows both cluster-scoped kinds. Repository checks
+reject any `Connector` that advertises a route other than exactly
+`192.168.0.240/32`, configures an exit node or app connector, and any Tailscale
+`Ingress`.
 
 The catalog deliberately has no ApplicationSet, directory generator, recursive
 hierarchy, speculative environment overlay, or mutable package reference.
