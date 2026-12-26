@@ -3,12 +3,14 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -2225,20 +2227,876 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             [],
         )
 
-    def test_secret_scan_skips_tests_fixtures(self) -> None:
-        fixture = self.tmp / "tests/fixtures/policies/leak.txt"
-        fixture.parent.mkdir(parents=True)
-        fixture.write_text(
-            "token: " + "abcdefghijklmnopqrstuvwxyz123456\n", encoding="utf-8"
-        )
+    def test_secret_scan_skips_only_explicit_known_bad_fixtures(self) -> None:
+        leak_content = "token: " + "abcdefghijklmnopqrstuvwxyz123456\n"
+        for fixture in (
+            "tests/fixtures/policies/committed-token.yaml",
+            "tests/fixtures/policies/tailscale-oauth-secret.yaml",
+        ):
+            self.identifier_file(fixture, leak_content)
         self.assertEqual(self.validator.check_secrets(self.tmp), [])
-        outside = self.tmp / "clusters/leak.txt"
-        outside.parent.mkdir(parents=True)
-        outside.write_text(
-            "token: " + "abcdefghijklmnopqrstuvwxyz123456\n", encoding="utf-8"
-        )
+        self.identifier_file("tests/fixtures/policies/leak.txt", leak_content)
         failures = self.validator.check_secrets(self.tmp)
-        self.assertTrue(any("secret-like material" in item for item in failures))
+        self.assertEqual(len(failures), 1, failures)
+        self.assertTrue(
+            failures[0].startswith("tests/fixtures/policies/leak.txt:"), failures
+        )
+        self.assertNotIn("abcdefghijklmnopqrstuvwxyz123456", failures[0])
+        self.identifier_file("clusters/leak.txt", leak_content)
+        failures = self.validator.check_secrets(self.tmp)
+        self.assertEqual(len(failures), 2, failures)
+        self.assertTrue(
+            any(item.startswith("clusters/leak.txt:") for item in failures),
+            failures,
+        )
+
+    def identifier_file(self, relative: str, content: str) -> Path:
+        target = self.tmp / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        return target
+
+    def refused_identifiers(self) -> dict[str, str]:
+        # Built at runtime so the repository's own scan does not see them.
+        return {
+            "tailnet name": "tail" + "9f3a" + ".ts.net",
+            "tailnet IPv4 address": ".".join(("100", "64", "7", "8")),
+            "tailnet IPv6 address": ":".join(
+                ("fd7a", "115c", "a1e0", "", "1", "2")
+            ),
+            "email address": "neighbor@" + "person.test",
+        }
+
+    def test_refused_identifiers_are_rejected_without_the_value(self) -> None:
+        for kind, value in self.refused_identifiers().items():
+            with self.subTest(kind=kind):
+                target = self.identifier_file(
+                    f"leak-{kind.replace(' ', '-')}.txt",
+                    f"value: {value}\n",
+                )
+                failures = self.validator.check_identifiers(self.tmp)
+                self.assertTrue(
+                    any(
+                        str(target.relative_to(self.tmp)) in item
+                        and "line 1" in item
+                        and kind in item
+                        and value not in item
+                        for item in failures
+                    ),
+                    failures,
+                )
+                target.unlink()
+
+    def test_other_refused_identifier_forms_are_rejected(self) -> None:
+        dotted = ".".join(("192", "168", "1", "1"))
+        prefix = ":".join(("fd7a", "115c", "a1e0"))
+        cases = (
+            "host." + "tail" + "9f3a" + ".ts.net",
+            "TAIL" + "9F3A" + ".TS.NET",
+            "address " + ".".join(("100", "65", "1", "2")) + ".",
+            "(" + ".".join(("100", "65", "1", "2")) + "),",
+            ":".join(
+                (
+                    "fd7a",
+                    "115c",
+                    "a1e0",
+                    "0000",
+                    "0000",
+                    "0000",
+                    "0000",
+                    "0001",
+                )
+            ),
+            prefix + ":",
+            prefix + "::",
+            prefix + "::" + dotted,
+            prefix + ":0:0:0:0:" + dotted,
+            "someone@" + "github.com",
+            "someone@" + "users.noreply.github.com",
+            "other@" + "unit.service",
+            "POSTGRESQL@" + "19-MAIN.SERVICE",
+            "user@" + "host.xn--p1ai",
+            "user@" + "host.hyphen-tld",
+        )
+        for index, value in enumerate(cases):
+            with self.subTest(case=index, value=value):
+                target = self.identifier_file("leak.txt", value + "\n")
+                failures = self.validator.check_identifiers(self.tmp)
+                self.assertTrue(failures, index)
+                self.assertFalse(any(value in item for item in failures))
+                target.unlink()
+
+    def test_embedded_dotted_ipv4_strings_pass(self) -> None:
+        dotted = ".".join(("100", "65", "1", "2"))
+        values = (
+            "version " + "1." + dotted,
+            "build " + dotted + ".3",
+            "numeric " + "1" + dotted,
+        )
+        self.identifier_file("embedded.txt", "\n".join(values) + "\n")
+        self.assertEqual(self.validator.check_identifiers(self.tmp), [])
+
+    def test_allowed_identifiers_pass(self) -> None:
+        allowed = (
+            "example.ts.net",
+            "app.example.ts.net",
+            "<tailnet>.ts.net",
+            "100.64.0.0",
+            "100.64.0.128",
+            "100.64.0.255",
+            "100.100.100.100",
+            "192.168.0.240",
+            "fd7a:115c:a1e0::1",
+            "fd7a:115c:a1e0::ffff",
+            "FD7A:115C:A1E0::a",
+            "user@justinhayes.me",
+            "user@apps.justinhayes.me",
+            "git@github.com",
+            "user@example.com",
+            "user@sub.example.com",
+            "user@xn--bcher-kva.example.com",
+            "user@host.invalid",
+            "user@sub.host.invalid",
+            "postgresql@19-main.service",
+        )
+        self.identifier_file("allowed.txt", "\n".join(allowed) + "\n")
+        self.assertEqual(self.validator.check_identifiers(self.tmp), [])
+
+    def test_identifier_scan_still_scans_fixtures_and_validator_copy(self) -> None:
+        value = self.refused_identifiers()["email address"]
+        self.identifier_file(
+            "tests/fixtures/policies/leak.txt", f"contact {value}\n"
+        )
+        failures = self.validator.check_identifiers(self.tmp)
+        self.assertTrue(
+            any(
+                item.startswith("tests/fixtures/policies/leak.txt:")
+                and "email address" in item
+                for item in failures
+            ),
+            failures,
+        )
+        self.assertFalse(any(value in item for item in failures))
+        self.identifier_file("scripts/validate_repository.py", f"{value}\n")
+        self.identifier_file("components/cache.pyc", f"{value}\n")
+        self.assertEqual(
+            self.validator.check_identifiers(self.tmp),
+            failures,
+        )
+        self.identifier_file("components/validate_repository.py", f"{value}\n")
+        failures = self.validator.check_identifiers(self.tmp)
+        self.assertEqual(len(failures), 2, failures)
+        self.assertTrue(
+            any(
+                item.startswith("components/validate_repository.py:")
+                for item in failures
+            ),
+            failures,
+        )
+
+    def test_invalid_utf8_file_with_identifier_is_refused(self) -> None:
+        value = self.refused_identifiers()["email address"]
+        target = self.tmp / "clusters/invalid-utf8.txt"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"\xff\xfe binary\ncontact " + value.encode() + b"\n")
+        failures = self.validator.check_identifiers(self.tmp)
+        self.assertTrue(any("email address" in item for item in failures), failures)
+        self.assertFalse(any(value in item for item in failures))
+
+    def test_repository_scans_skip_git_metadata(self) -> None:
+        email = self.refused_identifiers()["email address"]
+        content = (
+            f"commit by {email}\n"
+            + "token: "
+            + "abcdefghijklmnopqrstuvwxyz123456\n"
+        )
+        self.identifier_file(".git/logs/HEAD", content)
+        self.identifier_file(".git/logs/refs/heads/main", content)
+        self.assertEqual(self.validator.check_identifiers(self.tmp), [])
+        self.assertEqual(self.validator.check_secrets(self.tmp), [])
+        self.identifier_file(".github/leak.txt", content)
+        for check in (self.validator.check_identifiers, self.validator.check_secrets):
+            failures = check(self.tmp)
+            self.assertEqual(len(failures), 1, failures)
+            self.assertTrue(failures[0].startswith(".github/leak.txt:"), failures)
+
+    def readme_relative_link_failures(self, root: Path) -> list[str]:
+        text = (root / "README.md").read_text(encoding="utf-8")
+        targets: list[str] = []
+        inline = re.compile(
+            r"!?\[[^\]]*\]\(\s*(?:<([^>]+)>|([^\s)]+))"
+            r"(?:\s+[\"'][^)]*[\"'])?\s*\)"
+        )
+        for match in inline.finditer(text):
+            targets.append(match.group(1) or match.group(2))
+        reference = re.compile(
+            r"^\s*\[[^\]]+\]:\s*(?:<([^>]+)>|(\S+))(?:\s+.*)?$",
+            re.MULTILINE,
+        )
+        for match in reference.finditer(text):
+            targets.append(match.group(1) or match.group(2))
+        failures: list[str] = []
+        git_root = (root / ".git").exists()
+        for target in targets:
+            target = target.strip()
+            if not target or target.startswith(
+                ("#", "/", "http://", "https://", "mailto:")
+            ):
+                continue
+            path_part = target.split("#", 1)[0].split("?", 1)[0]
+            if not path_part:
+                continue
+            if not (root / path_part).resolve().exists():
+                failures.append(path_part)
+                continue
+            if git_root:
+                tracked = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(root),
+                        "ls-files",
+                        "--error-unmatch",
+                        "--",
+                        path_part,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if tracked.returncode != 0:
+                    failures.append(path_part)
+        return failures
+
+    def readme_package_table_failures(self, root: Path) -> list[str]:
+        catalog = json.loads(
+            (root / "validation/catalog.json").read_text(encoding="utf-8")
+        )
+        expected = {
+            application["name"]: (
+                application["chart"]["version"]
+                if "chart" in application
+                else "local source",
+                str(application["wave"]),
+            )
+            for application in catalog["applications"]
+        }
+        lines = (root / "README.md").read_text(encoding="utf-8").splitlines()
+        start = next(
+            (
+                index
+                for index, line in enumerate(lines)
+                if line.strip() == "## Packages"
+            ),
+            None,
+        )
+        if start is None:
+            return ["README.md: missing Packages section"]
+        table_lines: list[str] = []
+        seen_table = False
+        for line in lines[start + 1 :]:
+            if line.startswith("## "):
+                break
+            stripped = line.strip()
+            if stripped.startswith("|") and stripped.endswith("|"):
+                table_lines.append(stripped)
+                seen_table = True
+            elif seen_table:
+                break
+        if len(table_lines) < 2:
+            return ["README.md: missing package table"]
+
+        def cells(line: str) -> list[str]:
+            return [cell.strip() for cell in line.strip("|").split("|")]
+
+        header = [cell.strip("`") for cell in cells(table_lines[0])]
+        expected_header = ["Package", "Purpose", "Version", "Sync wave"]
+        if header != expected_header:
+            return [
+                f"README.md: package table columns are {header}, "
+                f"expected {expected_header}"
+            ]
+        separator = cells(table_lines[1])
+        if len(separator) != len(header) or any(
+            not re.fullmatch(r":?-{3,}:?", cell) for cell in separator
+        ):
+            return ["README.md: malformed package table separator"]
+        failures: list[str] = []
+        actual: dict[str, tuple[str, str]] = {}
+        for row_line in table_lines[2:]:
+            row = cells(row_line)
+            if len(row) != len(header):
+                failures.append(f"README.md: malformed package row: {row_line}")
+                continue
+            name = row[0].strip("`")
+            if name in actual:
+                failures.append(f"README.md: duplicate package row: {name}")
+            actual[name] = (row[2].strip("`"), row[3].strip("`"))
+        expected_names = set(expected)
+        actual_names = set(actual)
+        for name in sorted(expected_names - actual_names):
+            failures.append(f"README.md: package table is missing {name}")
+        for name in sorted(actual_names - expected_names):
+            failures.append(f"README.md: package table has unknown package {name}")
+        for name in sorted(expected_names & actual_names):
+            expected_version, expected_wave = expected[name]
+            version, wave = actual[name]
+            if version != expected_version:
+                failures.append(
+                    f"README.md: {name} version is {version}, "
+                    f"catalog requires {expected_version}"
+                )
+            if wave != expected_wave:
+                failures.append(
+                    f"README.md: {name} sync wave is {wave}, "
+                    f"catalog requires {expected_wave}"
+                )
+        return failures
+
+    def test_readme_has_seven_sections_in_order_and_mermaid_diagram(self) -> None:
+        text = (ROOT / "README.md").read_text(encoding="utf-8")
+        headings = re.findall(r"^## (.+)$", text, flags=re.MULTILINE)
+        self.assertEqual(
+            headings,
+            [
+                "Introduction",
+                "How it fits",
+                "Packages",
+                "Design rules",
+                "Repositories",
+                "Local validation",
+                "Licence",
+            ],
+        )
+        sections = re.split(r"^## .+$", text, flags=re.MULTILINE)
+        intro = sections[1].lower()
+        self.assertNotIn("private", intro)
+        how_it_fits = sections[2]
+        self.assertIn("```mermaid", how_it_fits)
+        self.assertIn("Argo CD", how_it_fits)
+        self.assertIn("alexandria-infra", how_it_fits)
+
+    def test_readme_relative_links_resolve(self) -> None:
+        self.assertEqual(self.readme_relative_link_failures(ROOT), [])
+        (self.tmp / "present.md").write_text("present\n", encoding="utf-8")
+        readme = self.tmp / "README.md"
+        readme.write_text(
+            "# Test\n\n[Present](present.md) [External](https://example.com) "
+            "[Anchor](#section)\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.readme_relative_link_failures(self.tmp), [])
+        readme.write_text(
+            "# Test\n\n[Present](present.md) [Missing](missing.md)\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self.readme_relative_link_failures(self.tmp), ["missing.md"]
+        )
+
+    def test_readme_reference_style_links_resolve(self) -> None:
+        (self.tmp / "present.md").write_text("present\n", encoding="utf-8")
+        readme = self.tmp / "README.md"
+        readme.write_text(
+            "# Test\n\n[Reference][docs]\n\n[docs]: present.md\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.readme_relative_link_failures(self.tmp), [])
+        readme.write_text(
+            "# Test\n\n[Reference][docs]\n\n[docs]: missing.md\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self.readme_relative_link_failures(self.tmp), ["missing.md"]
+        )
+
+    def test_readme_relative_links_must_be_tracked(self) -> None:
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        (repo / "README.md").write_text(
+            "# Test\n\n[Tracked](tracked.md) [Untracked](untracked.md)\n",
+            encoding="utf-8",
+        )
+        (repo / "tracked.md").write_text("tracked\n", encoding="utf-8")
+        (repo / "untracked.md").write_text("untracked\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "init", "-q"], cwd=repo, check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "add", "README.md", "tracked.md"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+        self.assertEqual(
+            self.readme_relative_link_failures(repo), ["untracked.md"]
+        )
+
+    def test_readme_package_table_matches_catalog(self) -> None:
+        self.assertEqual(self.readme_package_table_failures(ROOT), [])
+        catalog = self.tmp / "validation/catalog.json"
+        catalog.parent.mkdir(parents=True)
+        catalog.write_text(
+            json.dumps(
+                {
+                    "applications": [
+                        {
+                            "name": "cert-manager",
+                            "wave": 0,
+                            "chart": {"version": "v1.22.0"},
+                        },
+                        {"name": "gateway", "wave": 5},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        readme = self.tmp / "README.md"
+        readme.write_text(
+            "# Test\n\n## Packages\n\n"
+            "| Package | Purpose | Version | Sync wave |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `cert-manager` | Certificates | `v1.22.0` | 0 |\n"
+            "| `gateway` | Shared gateway | local source | 5 |\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.readme_package_table_failures(self.tmp), [])
+        readme.write_text(
+            "# Test\n\n## Packages\n\n"
+            "| Package | Purpose | Version | Sync wave |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `cert-manager` | Certificates | `v9.9.9` | 0 |\n"
+            "| `gateway` | Shared gateway | local source | 5 |\n",
+            encoding="utf-8",
+        )
+        failures = self.readme_package_table_failures(self.tmp)
+        self.assertTrue(
+            any(
+                "cert-manager" in item and "v9.9.9" in item for item in failures
+            ),
+            failures,
+        )
+        readme.write_text(
+            "# Test\n\n## Packages\n\n"
+            "| Package | Purpose | Version | Sync wave |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `cert-manager` | Certificates | `v1.22.0` | 0 |\n"
+            "| `gateway` | Shared gateway | local source | 5 |\n"
+            "| `extra` | Extra | local source | 6 |\n",
+            encoding="utf-8",
+        )
+        failures = self.readme_package_table_failures(self.tmp)
+        self.assertTrue(any("unknown package extra" in item for item in failures), failures)
+        readme.write_text(
+            "# Test\n\n## Packages\n\n"
+            "| Package | Purpose | Version | Sync wave |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `cert-manager` | Certificates | `v1.22.0` | 0 |\n",
+            encoding="utf-8",
+        )
+        failures = self.readme_package_table_failures(self.tmp)
+        self.assertTrue(
+            any("missing gateway" in item for item in failures), failures
+        )
+        readme.write_text(
+            "# Test\n\n## Packages\n\n"
+            "| Package | Purpose | Version | Sync wave |\n"
+            "| --- | broken | --- | --- |\n"
+            "| `cert-manager` | Certificates | `v1.22.0` | 0 |\n"
+            "| `gateway` | Shared gateway | local source | 5 |\n",
+            encoding="utf-8",
+        )
+        failures = self.readme_package_table_failures(self.tmp)
+        self.assertTrue(
+            any("malformed package table separator" in item for item in failures),
+            failures,
+        )
+        readme.write_text(
+            "# Test\n\n## Packages\n\n"
+            "| Package | Purpose | Version | Sync wave |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `cert-manager` | Certificates | `v1.22.0` | 0 |\n"
+            "| `gateway` | Shared gateway | `v1.0.0` | 5 |\n",
+            encoding="utf-8",
+        )
+        failures = self.readme_package_table_failures(self.tmp)
+        self.assertTrue(
+            any(
+                "gateway" in item and "local source" in item for item in failures
+            ),
+            failures,
+        )
+
+    def refused_event_values(self) -> dict[str, str]:
+        # Built at runtime so the repository's own scans do not see them.
+        return {
+            "tailnet name": self.refused_identifiers()["tailnet name"],
+            "secret-like material": "gh" + "p_" + "A1b2C3d4E5f6G7h8J9k0",
+        }
+
+    def fill_event(self, template: object, value: str) -> object:
+        if template == "__VALUE__":
+            return value
+        if isinstance(template, dict):
+            return {
+                key: self.fill_event(item, value)
+                for key, item in template.items()
+            }
+        if isinstance(template, list):
+            return [self.fill_event(item, value) for item in template]
+        return template
+
+    def write_event(self, payload: object, name: str = "event.json") -> Path:
+        target = self.tmp / name
+        target.write_text(json.dumps(payload), encoding="utf-8")
+        return target
+
+    def run_event_text(self, payload: object) -> subprocess.CompletedProcess:
+        target = self.write_event(payload)
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "event-text", str(target)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_event_text_refuses_owner_values_in_causing_fields(self) -> None:
+        owner = "justin-hayes"
+        repository = {"owner": {"login": owner}}
+        user = {"login": owner}
+        cases = (
+            (
+                "issue title",
+                {
+                    "action": "opened",
+                    "repository": repository,
+                    "issue": {
+                        "title": "__VALUE__",
+                        "body": "Safe body",
+                        "user": user,
+                    },
+                },
+                "issue.title",
+            ),
+            (
+                "issue body",
+                {
+                    "action": "opened",
+                    "repository": repository,
+                    "issue": {
+                        "title": "Safe title",
+                        "body": "__VALUE__",
+                        "user": user,
+                    },
+                },
+                "issue.body",
+            ),
+            (
+                "pull request title",
+                {
+                    "action": "opened",
+                    "repository": repository,
+                    "pull_request": {
+                        "title": "__VALUE__",
+                        "body": "Safe body",
+                        "user": user,
+                    },
+                },
+                "pull_request.title",
+            ),
+            (
+                "pull request body",
+                {
+                    "action": "opened",
+                    "repository": repository,
+                    "pull_request": {
+                        "title": "Safe title",
+                        "body": "__VALUE__",
+                        "user": user,
+                    },
+                },
+                "pull_request.body",
+            ),
+            (
+                "issue comment body",
+                {
+                    "action": "created",
+                    "repository": repository,
+                    "issue": {
+                        "title": "Parent",
+                        "body": "Parent",
+                        "user": user,
+                    },
+                    "comment": {"body": "__VALUE__", "user": user},
+                },
+                "comment.body",
+            ),
+            (
+                "pull request review body",
+                {
+                    "action": "submitted",
+                    "repository": repository,
+                    "pull_request": {
+                        "title": "Parent",
+                        "body": "Parent",
+                        "user": user,
+                    },
+                    "review": {"body": "__VALUE__", "user": user},
+                },
+                "review.body",
+            ),
+            (
+                "pull request review comment body",
+                {
+                    "action": "created",
+                    "repository": repository,
+                    "pull_request": {
+                        "title": "Parent",
+                        "body": "Parent",
+                        "user": user,
+                    },
+                    "comment": {"body": "__VALUE__", "user": user},
+                },
+                "comment.body",
+            ),
+        )
+        for case_name, template, field in cases:
+            for kind, value in self.refused_event_values().items():
+                with self.subTest(case=case_name, kind=kind):
+                    target = self.write_event(self.fill_event(template, value))
+                    failures = self.validator.check_event_text(target)
+                    joined = "\n".join(failures)
+                    self.assertIn(field, joined)
+                    self.assertIn(kind, joined)
+                    self.assertNotIn(value, joined)
+
+    def test_event_text_scans_when_author_or_owner_metadata_is_absent(self) -> None:
+        for kind, value in self.refused_event_values().items():
+            with self.subTest(kind=kind):
+                target = self.write_event({"issue": {"title": value}})
+                joined = "\n".join(self.validator.check_event_text(target))
+                self.assertIn("issue.title", joined)
+                self.assertIn(kind, joined)
+                self.assertNotIn(value, joined)
+
+    def test_event_text_skips_other_authors_and_untouched_parents(self) -> None:
+        owner = "justin-hayes"
+        repository = {"owner": {"login": owner}}
+        owner_user = {"login": owner}
+        other_user = {"login": "someone-else"}
+        safe_issue = {"title": "Parent", "body": "Parent", "user": owner_user}
+        safe_request = {"title": "Parent", "body": "Parent", "user": owner_user}
+        templates = (
+            (
+                "issues other author",
+                {
+                    "repository": repository,
+                    "issue": {
+                        "title": "__VALUE__",
+                        "body": "__VALUE__",
+                        "user": other_user,
+                    },
+                },
+            ),
+            (
+                "pull request other author",
+                {
+                    "repository": repository,
+                    "pull_request": {
+                        "title": "__VALUE__",
+                        "body": "__VALUE__",
+                        "user": other_user,
+                    },
+                },
+            ),
+            (
+                "issue comment other author",
+                {
+                    "repository": repository,
+                    "issue": safe_issue,
+                    "comment": {"body": "__VALUE__", "user": other_user},
+                },
+            ),
+            (
+                "review other author",
+                {
+                    "repository": repository,
+                    "pull_request": safe_request,
+                    "review": {"body": "__VALUE__", "user": other_user},
+                },
+            ),
+            (
+                "review comment other author",
+                {
+                    "repository": repository,
+                    "pull_request": safe_request,
+                    "comment": {"body": "__VALUE__", "user": other_user},
+                },
+            ),
+            (
+                "issue comment untouched owner parent",
+                {
+                    "repository": repository,
+                    "issue": {
+                        "title": "__VALUE__",
+                        "body": "__VALUE__",
+                        "user": owner_user,
+                    },
+                    "comment": {"body": "Safe comment", "user": owner_user},
+                },
+            ),
+            (
+                "review untouched owner parent",
+                {
+                    "repository": repository,
+                    "pull_request": {
+                        "title": "__VALUE__",
+                        "body": "__VALUE__",
+                        "user": owner_user,
+                    },
+                    "review": {"body": "Safe review", "user": owner_user},
+                },
+            ),
+            (
+                "review comment untouched owner parent",
+                {
+                    "repository": repository,
+                    "pull_request": {
+                        "title": "__VALUE__",
+                        "body": "__VALUE__",
+                        "user": owner_user,
+                    },
+                    "comment": {"body": "Safe comment", "user": owner_user},
+                },
+            ),
+        )
+        for case_name, template in templates:
+            for kind, value in self.refused_event_values().items():
+                with self.subTest(case=case_name, kind=kind):
+                    target = self.write_event(self.fill_event(template, value))
+                    failures = self.validator.check_event_text(target)
+                    self.assertEqual(failures, [], (case_name, kind))
+
+    def test_event_text_owner_login_falls_back_to_environment(self) -> None:
+        value = self.refused_event_values()["tailnet name"]
+        owner_payload = {
+            "issue": {"title": value, "user": {"login": "justin-hayes"}}
+        }
+        other_payload = {
+            "issue": {"title": value, "user": {"login": "someone-else"}}
+        }
+        target = self.write_event(owner_payload)
+        other_target = self.write_event(other_payload, "event-other.json")
+        with mock.patch.dict(
+            os.environ, {"GITHUB_REPOSITORY_OWNER": "justin-hayes"}
+        ):
+            owner_failures = self.validator.check_event_text(target)
+            other_failures = self.validator.check_event_text(other_target)
+        joined = "\n".join(owner_failures)
+        self.assertIn("issue.title", joined)
+        self.assertIn("tailnet name", joined)
+        self.assertNotIn(value, joined)
+        self.assertEqual(other_failures, [])
+
+    def test_event_text_passes_ordinary_text_and_empty_body(self) -> None:
+        owner = "justin-hayes"
+        repository = {"owner": {"login": owner}}
+        user = {"login": owner}
+        cases = (
+            {
+                "repository": repository,
+                "issue": {
+                    "title": "Explain the gateway",
+                    "body": "The gate passed.",
+                    "user": user,
+                },
+            },
+            {
+                "repository": repository,
+                "issue": {"title": "Empty body", "body": "", "user": user},
+            },
+            {
+                "repository": repository,
+                "issue": {"title": "Absent body", "body": None, "user": user},
+            },
+            {
+                "repository": repository,
+                "pull_request": {
+                    "title": "Update docs",
+                    "body": "Ordinary text.",
+                    "user": user,
+                },
+            },
+            {
+                "repository": repository,
+                "pull_request": {
+                    "title": "Empty body",
+                    "body": "",
+                    "user": user,
+                },
+            },
+            {
+                "repository": repository,
+                "issue": {
+                    "title": "Parent issue",
+                    "body": "Parent",
+                    "user": user,
+                },
+                "comment": {"body": "A comment.", "user": user},
+            },
+            {
+                "repository": repository,
+                "issue": {
+                    "title": "Parent issue",
+                    "body": "Parent",
+                    "user": user,
+                },
+                "comment": {"body": "", "user": user},
+            },
+            {
+                "repository": repository,
+                "pull_request": {
+                    "title": "Review parent",
+                    "body": "Parent",
+                    "user": user,
+                },
+                "review": {"body": "", "user": user},
+            },
+            {
+                "repository": repository,
+                "pull_request": {
+                    "title": "Review comment parent",
+                    "body": "Parent",
+                    "user": user,
+                },
+                "comment": {"body": "Looks good.", "user": user},
+            },
+            {},
+        )
+        for index, payload in enumerate(cases):
+            with self.subTest(case=index):
+                result = self.run_event_text(payload)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+
+    def test_event_text_output_excludes_refused_value(self) -> None:
+        for kind, value in self.refused_event_values().items():
+            with self.subTest(kind=kind):
+                result = self.run_event_text(
+                    {
+                        "repository": {"owner": {"login": "justin-hayes"}},
+                        "issue": {
+                            "title": value,
+                            "body": f"value: {value}",
+                            "user": {"login": "justin-hayes"},
+                        },
+                    }
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("issue.title", result.stderr)
+                self.assertIn(kind, result.stderr)
+                self.assertNotIn(value, result.stderr)
 
 
 if __name__ == "__main__":
