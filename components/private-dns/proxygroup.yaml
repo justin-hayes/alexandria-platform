@@ -7,3 +7,4 @@ spec:
   replicas: 2
   tags:
     - tag:alexandria-platform
+  proxyClass: private-dns

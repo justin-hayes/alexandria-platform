@@ -2,6 +2,9 @@ apiVersion: external-secrets.io/v1
 kind: ClusterSecretStore
 metadata:
   name: bitwarden-mouseion
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=confirm
+    argocd.argoproj.io/sync-wave: "1"
 spec:
   conditions:
     - namespaces:

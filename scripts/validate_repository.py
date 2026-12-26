@@ -72,6 +72,42 @@ SMOKE_LIMIT_RANGE = {
 SMOKE_HOST = "smoke.apps.justinhayes.me"
 SMOKE_SERVICE_ACCOUNT = "platform-smoke"
 PINNED_IMAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
+SYNC_OPTIONS_ANNOTATION = "argocd.argoproj.io/sync-options"
+SYNC_WAVE_ANNOTATION = "argocd.argoproj.io/sync-wave"
+PRUNE_CONFIRM = "Prune=confirm"
+APPLICATION_FINALIZER = "resources-finalizer.argocd.argoproj.io"
+HIGH_BLAST_RESOURCE_KINDS = {
+    "Namespace",
+    "Gateway",
+    "Certificate",
+    "ClusterSecretStore",
+}
+PROTECTED_SECRET_NAMES = {
+    "desec-io-token",
+    "wildcard-apps-tls",
+    "letsencrypt-production-account-key",
+    "operator-oauth",
+    "bitwarden-platform-token",
+    "bitwarden-mouseion-token",
+}
+SMOKE_L7_HTTP_PATHS = {
+    "allow-gateway-to-front": {"^/dial$"},
+    "allow-front-egress-to-back": {"^/hostname$"},
+    "allow-back-ingress-from-front": {"^/hostname$"},
+}
+LOCAL_ONLY_APPLICATIONS = {
+    "private-dns",
+    "gateway",
+    "tailnet-route",
+    "platform-smoke-boundary",
+    "platform-smoke",
+}
+SUPPORTED_HELM_OPTIONS = {"releaseName", "values", "valuesObject"}
+UNSUPPORTED_SOURCE_OPTIONS = ("kustomize", "directory", "plugin", "ref")
+PROXYCLASS_EXPECTATIONS = {
+    "private-dns": ("private-dns", "proxygroup"),
+    "gateway-route": ("gateway-route", "connector"),
+}
 
 
 def report(path: Path, message: str, root: Path = ROOT) -> str:
@@ -102,6 +138,98 @@ def load_documents(path: Path) -> list[dict]:
     except (OSError, yaml.YAMLError) as error:
         raise ValueError(str(error)) from error
     return [document for document in documents if document is not None]
+
+
+def resource_identity(document: dict) -> str:
+    metadata = document.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    return (
+        f"{document.get('apiVersion')}/{document.get('kind')}/"
+        f"{metadata.get('namespace') or ''}/{metadata.get('name')}"
+    )
+
+
+def _kustomization_reachable_files(directory: Path, seen: set[Path]) -> set[Path]:
+    kustomization = directory / "kustomization.yaml"
+    if not kustomization.is_file():
+        return set()
+    resolved_kustomization = kustomization.resolve()
+    if resolved_kustomization in seen:
+        return set()
+    seen.add(resolved_kustomization)
+    try:
+        document = yaml.safe_load(kustomization.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return set()
+    if not isinstance(document, dict):
+        return set()
+    files = {resolved_kustomization}
+    for field in ("resources", "components"):
+        entries = document.get(field)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, str) or entry.startswith("http"):
+                continue
+            target = (directory / entry).resolve()
+            if target.is_dir():
+                files |= _kustomization_reachable_files(target, seen)
+            elif target.is_file():
+                files.add(target)
+    return files
+
+
+def reachable_yaml_files(root: Path, catalog: dict) -> set[Path]:
+    reachable: set[Path] = set()
+    seen: set[Path] = set()
+    for relative in catalog.get("roots", []):
+        if not isinstance(relative, str):
+            continue
+        reachable |= _kustomization_reachable_files(root / relative, seen)
+    return reachable
+
+
+def source_option_failures(
+    source: dict, application_name: str, *, chart: bool
+) -> list[str]:
+    failures: list[str] = []
+    for key in UNSUPPORTED_SOURCE_OPTIONS:
+        if key in source:
+            failures.append(
+                f"{application_name} source option {key} is not supported by the renderer"
+            )
+    if chart:
+        helm = source.get("helm")
+        if helm is not None:
+            if not isinstance(helm, dict):
+                failures.append(f"{application_name} helm options must be a mapping")
+            else:
+                for key in sorted(set(helm) - SUPPORTED_HELM_OPTIONS):
+                    failures.append(
+                        f"{application_name} Helm option {key} is not supported by the renderer"
+                    )
+                if helm.get("values") is not None and not isinstance(
+                    helm.get("values"), str
+                ):
+                    failures.append(f"{application_name} helm.values must be a string")
+                if helm.get("valuesObject") is not None and not isinstance(
+                    helm.get("valuesObject"), dict
+                ):
+                    failures.append(
+                        f"{application_name} helm.valuesObject must be a mapping"
+                    )
+                if (
+                    helm.get("values") is not None
+                    and helm.get("valuesObject") is not None
+                ):
+                    failures.append(
+                        f"{application_name} sets both values and valuesObject"
+                    )
+    elif source.get("helm") is not None:
+        failures.append(
+            f"{application_name} local Git source must not declare helm options"
+        )
+    return failures
 
 
 def check_secrets(root: Path = ROOT) -> list[str]:
@@ -213,77 +341,57 @@ def _valid_remote_key(key: str) -> bool:
     return all(REMOTE_KEY_PART.match(part) for part in parts[1:])
 
 
-def _check_cluster_secret_store(
-    document: dict, path: Path, root: Path
-) -> list[str]:
+def _check_cluster_secret_store(document: dict) -> list[str]:
     failures: list[str] = []
     spec = document.get("spec")
     spec = spec if isinstance(spec, dict) else {}
     conditions = spec.get("conditions")
     if not isinstance(conditions, list) or not conditions:
         failures.append(
-            report(path, "ClusterSecretStore requires explicit namespace allowlist conditions", root)
+            "ClusterSecretStore requires explicit namespace allowlist conditions"
         )
     else:
         for condition in conditions:
             if not isinstance(condition, dict):
-                failures.append(
-                    report(path, "ClusterSecretStore condition must be a mapping", root)
-                )
+                failures.append("ClusterSecretStore condition must be a mapping")
                 continue
             if "namespaceRegexes" in condition:
                 failures.append(
-                    report(path, "ClusterSecretStore namespace regex allowlist is forbidden", root)
+                    "ClusterSecretStore namespace regex allowlist is forbidden"
                 )
                 continue
             if "namespaceSelector" in condition:
                 failures.append(
-                    report(path, "ClusterSecretStore namespace selector allowlist is forbidden", root)
+                    "ClusterSecretStore namespace selector allowlist is forbidden"
                 )
                 continue
             if any(key != "namespaces" for key in condition):
                 failures.append(
-                    report(
-                        path,
-                        "ClusterSecretStore condition must list namespaces by name only",
-                        root,
-                    )
+                    "ClusterSecretStore condition must list namespaces by name only"
                 )
                 continue
             namespaces = condition.get("namespaces")
             if not isinstance(namespaces, list) or not namespaces:
                 failures.append(
-                    report(
-                        path,
-                        "ClusterSecretStore condition requires explicit namespace names",
-                        root,
-                    )
+                    "ClusterSecretStore condition requires explicit namespace names"
                 )
                 continue
             for namespace in namespaces:
                 if not isinstance(namespace, str) or not DNS_LABEL.match(namespace):
                     failures.append(
-                        report(
-                            path,
-                            f"ClusterSecretStore namespace allowlist entry must be an explicit name, got {namespace!r}",
-                            root,
-                        )
+                        f"ClusterSecretStore namespace allowlist entry must be an explicit name, got {namespace!r}"
                     )
     provider = spec.get("provider")
     provider = provider if isinstance(provider, dict) else {}
     bitwarden = provider.get("bitwardensecretsmanager")
     if isinstance(bitwarden, dict) and "caBundle" in bitwarden:
         failures.append(
-            report(
-                path,
-                "ClusterSecretStore inline caBundle is forbidden; reference caProvider",
-                root,
-            )
+            "ClusterSecretStore inline caBundle is forbidden; reference caProvider"
         )
     return failures
 
 
-def _check_external_secret(document: dict, path: Path, root: Path) -> list[str]:
+def _check_external_secret(document: dict) -> list[str]:
     failures: list[str] = []
     spec = document.get("spec")
     spec = spec if isinstance(spec, dict) else {}
@@ -291,66 +399,109 @@ def _check_external_secret(document: dict, path: Path, root: Path) -> list[str]:
     if isinstance(data_from, list) and any(
         isinstance(item, dict) and "find" in item for item in data_from
     ):
-        failures.append(report(path, "ExternalSecret dataFrom.find is forbidden", root))
+        failures.append("ExternalSecret dataFrom.find is forbidden")
     data = spec.get("data")
     if not isinstance(data, list) or not data:
-        failures.append(
-            report(path, "ExternalSecret requires explicit spec.data", root)
-        )
+        failures.append("ExternalSecret requires explicit spec.data")
     else:
         for item in data:
             if not isinstance(item, dict):
-                failures.append(
-                    report(path, "ExternalSecret spec.data entry must be a mapping", root)
-                )
+                failures.append("ExternalSecret spec.data entry must be a mapping")
                 continue
             if not _non_empty_string(item.get("secretKey")):
-                failures.append(
-                    report(path, "ExternalSecret spec.data secretKey must be set", root)
-                )
+                failures.append("ExternalSecret spec.data secretKey must be set")
             remote_ref = item.get("remoteRef")
             key = remote_ref.get("key") if isinstance(remote_ref, dict) else None
             if not _non_empty_string(key):
-                failures.append(
-                    report(path, "ExternalSecret spec.data remoteRef.key must be set", root)
-                )
+                failures.append("ExternalSecret spec.data remoteRef.key must be set")
             elif not _valid_remote_key(key):
                 failures.append(
-                    report(
-                        path,
-                        f"ExternalSecret remote key must be <scope>.<secret>.<key>, got {key!r}",
-                        root,
-                    )
+                    f"ExternalSecret remote key must be <scope>.<secret>.<key>, got {key!r}"
                 )
     if spec.get("refreshInterval") != "1h0m0s":
-        failures.append(
-            report(path, "ExternalSecret refreshInterval must be 1h0m0s", root)
-        )
+        failures.append("ExternalSecret refreshInterval must be 1h0m0s")
     if spec.get("refreshPolicy") != "Periodic":
-        failures.append(
-            report(path, "ExternalSecret refreshPolicy must be Periodic", root)
-        )
+        failures.append("ExternalSecret refreshPolicy must be Periodic")
     target = spec.get("target")
     target = target if isinstance(target, dict) else {}
     if target.get("creationPolicy") != "Owner":
-        failures.append(
-            report(path, "ExternalSecret must set target creationPolicy: Owner", root)
-        )
+        failures.append("ExternalSecret must set target creationPolicy: Owner")
     if target.get("deletionPolicy") != "Retain":
-        failures.append(
-            report(path, "ExternalSecret must set target deletionPolicy: Retain", root)
-        )
+        failures.append("ExternalSecret must set target deletionPolicy: Retain")
     store_ref = spec.get("secretStoreRef")
     store_ref = store_ref if isinstance(store_ref, dict) else {}
     if store_ref.get("kind") != "ClusterSecretStore":
-        failures.append(
-            report(path, "ExternalSecret must reference a ClusterSecretStore", root)
-        )
+        failures.append("ExternalSecret must reference a ClusterSecretStore")
     if not _non_empty_string(store_ref.get("name")):
-        failures.append(
-            report(path, "ExternalSecret secretStoreRef.name must be set", root)
-        )
+        failures.append("ExternalSecret secretStoreRef.name must be set")
     return failures
+
+
+def secret_rbac_failures(document: dict) -> list[str]:
+    failures: list[str] = []
+    if document.get("kind") != "Role":
+        return failures
+    metadata = document.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    namespace = metadata.get("namespace")
+    rules = document.get("rules")
+    if not isinstance(rules, list):
+        return failures
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        resources = rule.get("resources")
+        if not isinstance(resources, list) or "secrets" not in resources:
+            continue
+        verbs = rule.get("verbs")
+        verbs = verbs if isinstance(verbs, list) else []
+        resource_names = rule.get("resourceNames")
+        if not isinstance(resource_names, list) or not resource_names:
+            read_verbs = {
+                "get",
+                "list",
+                "watch",
+                "update",
+                "patch",
+                "delete",
+                "*",
+            }
+            # The pinned Tailscale Operator chart grants its operator Role
+            # read access to Secrets in its own namespace for operator-oauth.
+            if namespace != "tailscale" and any(
+                verb in read_verbs for verb in verbs
+            ):
+                failures.append(
+                    "Role reading secrets must name explicit resourceNames"
+                )
+            continue
+        if any(
+            not isinstance(name, str) or not name.strip() for name in resource_names
+        ):
+            failures.append(
+                "Role secret resourceNames must be non-empty strings"
+            )
+            continue
+        if namespace != "platform-gateway":
+            protected = sorted(set(resource_names) & PROTECTED_SECRET_NAMES)
+            if protected:
+                failures.append(
+                    f"Role outside platform-gateway must not grant access to platform Secret {protected[0]}"
+                )
+    return failures
+
+
+def secret_policy_document_failures(document: dict) -> list[str]:
+    kind = document.get("kind")
+    if kind == "PushSecret":
+        return ["PushSecret is forbidden"]
+    if kind == "ClusterSecretStore":
+        return _check_cluster_secret_store(document)
+    if kind == "ExternalSecret":
+        return _check_external_secret(document)
+    if kind == "Role":
+        return secret_rbac_failures(document)
+    return []
 
 
 def check_secret_policy(root: Path = ROOT) -> list[str]:
@@ -361,13 +512,28 @@ def check_secret_policy(root: Path = ROOT) -> list[str]:
         for document in load_documents(path):
             if not isinstance(document, dict):
                 continue
-            kind = document.get("kind")
-            if kind == "PushSecret":
-                failures.append(report(path, "PushSecret is forbidden", root))
-            elif kind == "ClusterSecretStore":
-                failures.extend(_check_cluster_secret_store(document, path, root))
-            elif kind == "ExternalSecret":
-                failures.extend(_check_external_secret(document, path, root))
+            for message in secret_policy_document_failures(document):
+                failures.append(report(path, message, root))
+    return failures
+
+
+def certificate_policy_document_failures(document: dict) -> list[str]:
+    failures: list[str] = []
+    kind = document.get("kind")
+    if kind == "ClusterIssuer":
+        failures.append("ClusterIssuer is forbidden; use a namespaced Issuer")
+    if kind not in {"Issuer", "ClusterIssuer"}:
+        return failures
+    spec = document.get("spec")
+    spec = spec if isinstance(spec, dict) else {}
+    acme = spec.get("acme")
+    acme = acme if isinstance(acme, dict) else {}
+    solvers = acme.get("solvers")
+    if not isinstance(solvers, list):
+        return failures
+    for solver in solvers:
+        if isinstance(solver, dict) and "http01" in solver:
+            failures.append("HTTP-01 solver is forbidden; use DNS-01")
     return failures
 
 
@@ -379,33 +545,8 @@ def check_certificate_policy(root: Path = ROOT) -> list[str]:
         for document in load_documents(path):
             if not isinstance(document, dict):
                 continue
-            kind = document.get("kind")
-            if kind == "ClusterIssuer":
-                failures.append(
-                    report(
-                        path,
-                        "ClusterIssuer is forbidden; use a namespaced Issuer",
-                        root,
-                    )
-                )
-            if kind not in {"Issuer", "ClusterIssuer"}:
-                continue
-            spec = document.get("spec")
-            spec = spec if isinstance(spec, dict) else {}
-            acme = spec.get("acme")
-            acme = acme if isinstance(acme, dict) else {}
-            solvers = acme.get("solvers")
-            if not isinstance(solvers, list):
-                continue
-            for solver in solvers:
-                if isinstance(solver, dict) and "http01" in solver:
-                    failures.append(
-                        report(
-                            path,
-                            "HTTP-01 solver is forbidden; use DNS-01",
-                            root,
-                        )
-                    )
+            for message in certificate_policy_document_failures(document):
+                failures.append(report(path, message, root))
     return failures
 
 
@@ -431,12 +572,72 @@ def _check_connector_routes(spec: dict) -> list[str]:
 def tailscale_document_failures(document: dict) -> list[str]:
     failures: list[str] = []
     kind = document.get("kind")
+    metadata = document.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
     if kind == "Connector":
         spec = document.get("spec")
         spec = spec if isinstance(spec, dict) else {}
         failures.extend(_check_connector_routes(spec))
-    metadata = document.get("metadata")
-    metadata = metadata if isinstance(metadata, dict) else {}
+    if kind == "ProxyGroup":
+        name = metadata.get("name")
+        spec = document.get("spec")
+        spec = spec if isinstance(spec, dict) else {}
+        if name == "private-dns":
+            if (
+                spec.get("type") != "ingress"
+                or spec.get("replicas") != 2
+                or spec.get("tags") != ["tag:alexandria-platform"]
+                or spec.get("proxyClass") != "private-dns"
+            ):
+                failures.append(
+                    "Tailscale ProxyGroup private-dns must be a two-replica ingress group tagged tag:alexandria-platform using ProxyClass private-dns"
+                )
+    if kind == "ProxyClass":
+        name = metadata.get("name")
+        spec = document.get("spec")
+        spec = spec if isinstance(spec, dict) else {}
+        stateful_set = spec.get("statefulSet")
+        pod = stateful_set.get("pod") if isinstance(stateful_set, dict) else None
+        affinity = pod.get("affinity") if isinstance(pod, dict) else None
+        anti_affinity = (
+            affinity.get("podAntiAffinity") if isinstance(affinity, dict) else None
+        )
+        required = (
+            anti_affinity.get("requiredDuringSchedulingIgnoredDuringExecution")
+            if isinstance(anti_affinity, dict)
+            else None
+        )
+        expected = PROXYCLASS_EXPECTATIONS.get(name)
+        spreads = False
+        if isinstance(required, list):
+            for term in required:
+                if not isinstance(term, dict):
+                    continue
+                selector = term.get("labelSelector")
+                labels = (
+                    selector.get("matchLabels")
+                    if isinstance(selector, dict)
+                    else {}
+                )
+                if not isinstance(labels, dict):
+                    continue
+                if term.get("topologyKey") != "kubernetes.io/hostname":
+                    continue
+                if expected is None:
+                    if (
+                        "tailscale.com/parent-resource" in labels
+                        and "tailscale.com/parent-resource-type" in labels
+                    ):
+                        spreads = True
+                elif (
+                    labels.get("tailscale.com/parent-resource") == expected[0]
+                    and labels.get("tailscale.com/parent-resource-type") == expected[1]
+                ):
+                    spreads = True
+        if not spreads:
+            failures.append(
+                f"Tailscale ProxyClass {name} must require parent Pods spread across Nodes"
+            )
     if kind == "Ingress":
         spec = document.get("spec")
         spec = spec if isinstance(spec, dict) else {}
@@ -468,6 +669,48 @@ def tailscale_document_failures(document: dict) -> list[str]:
             failures.append(
                 "Tailscale OAuth Secret or values must not be rendered"
             )
+    return failures
+
+
+def service_policy_document_failures(document: dict) -> list[str]:
+    failures: list[str] = []
+    if document.get("kind") != "Service":
+        return failures
+    metadata = document.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    spec = document.get("spec")
+    spec = spec if isinstance(spec, dict) else {}
+    if spec.get("loadBalancerClass") == "tailscale" and spec.get(
+        "allocateLoadBalancerNodePorts"
+    ) is not False:
+        failures.append(
+            "Tailscale LoadBalancer Service must set allocateLoadBalancerNodePorts: false"
+        )
+    if metadata.get("namespace") == "platform-dns" and metadata.get("name") == "private-dns":
+        annotations = metadata.get("annotations")
+        annotations = annotations if isinstance(annotations, dict) else {}
+        if spec.get("type") != "LoadBalancer":
+            failures.append("private-dns Service must be type LoadBalancer")
+        if spec.get("loadBalancerClass") != "tailscale":
+            failures.append("private-dns Service must use loadBalancerClass tailscale")
+        if annotations.get("tailscale.com/hostname") != "private-dns":
+            failures.append("private-dns Service must set tailscale.com/hostname private-dns")
+        if annotations.get("tailscale.com/proxy-group") != "private-dns":
+            failures.append(
+                "private-dns Service must set tailscale.com/proxy-group private-dns"
+            )
+        if annotations.get("tailscale.com/tags") != "tag:alexandria-platform":
+            failures.append(
+                "private-dns Service must set tailscale.com/tags tag:alexandria-platform"
+            )
+        ports = spec.get("ports")
+        port_set = {
+            (port.get("port"), port.get("protocol"))
+            for port in ports
+            if isinstance(port, dict)
+        } if isinstance(ports, list) else set()
+        if port_set != {(53, "UDP"), (53, "TCP")}:
+            failures.append("private-dns Service must expose only DNS TCP and UDP port 53")
     return failures
 
 
@@ -548,17 +791,149 @@ def gateway_document_failures(document: dict) -> list[str]:
     return failures
 
 
+def application_policy_document_failures(document: dict) -> list[str]:
+    if document.get("kind") != "Application":
+        return []
+    failures: list[str] = []
+    metadata = document.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    spec = document.get("spec")
+    spec = spec if isinstance(spec, dict) else {}
+    name = metadata.get("name")
+    sync_policy = spec.get("syncPolicy")
+    sync_policy = sync_policy if isinstance(sync_policy, dict) else {}
+    automated = sync_policy.get("automated")
+    automated = automated if isinstance(automated, dict) else {}
+    if (
+        automated.get("allowEmpty") is not False
+        or not automated.get("prune")
+        or not automated.get("selfHeal")
+    ):
+        failures.append(f"{name} must enable safe automated sync")
+    annotations = metadata.get("annotations")
+    annotations = annotations if isinstance(annotations, dict) else {}
+    if annotations.get(SYNC_OPTIONS_ANNOTATION) != PRUNE_CONFIRM:
+        failures.append(f"{name} must require prune confirmation")
+    sync_options = sync_policy.get("syncOptions")
+    if not isinstance(sync_options, list) or PRUNE_CONFIRM not in sync_options:
+        failures.append(
+            f"{name} must set {PRUNE_CONFIRM} in spec.syncPolicy.syncOptions"
+        )
+    finalizers = metadata.get("finalizers")
+    if not isinstance(finalizers, list) or APPLICATION_FINALIZER not in finalizers:
+        failures.append(
+            f"{name} must declare the {APPLICATION_FINALIZER} finalizer"
+        )
+    return failures
+
+
+def prune_confirmation_document_failures(document: dict) -> list[str]:
+    kind = document.get("kind")
+    if kind not in HIGH_BLAST_RESOURCE_KINDS:
+        return []
+    metadata = document.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    annotations = metadata.get("annotations")
+    annotations = annotations if isinstance(annotations, dict) else {}
+    if annotations.get(SYNC_OPTIONS_ANNOTATION) != PRUNE_CONFIRM:
+        name = metadata.get("name")
+        return [
+            f"high-blast resource {kind} {name} must set annotation "
+            f"{SYNC_OPTIONS_ANNOTATION}: {PRUNE_CONFIRM}"
+        ]
+    return []
+
+
 def check_rendered_documents(
-    documents: Iterable[object], source: str = "rendered"
+    documents: Iterable[object],
+    source: str = "rendered",
+    *,
+    require_prune: bool = True,
 ) -> list[str]:
     failures: list[str] = []
     for document in documents:
         if not isinstance(document, dict):
             continue
-        for message in tailscale_document_failures(document):
+        messages: list[str] = []
+        messages.extend(tailscale_document_failures(document))
+        messages.extend(gateway_document_failures(document))
+        messages.extend(service_policy_document_failures(document))
+        messages.extend(secret_policy_document_failures(document))
+        messages.extend(certificate_policy_document_failures(document))
+        messages.extend(application_policy_document_failures(document))
+        if require_prune:
+            messages.extend(prune_confirmation_document_failures(document))
+        messages.extend(workload_document_failures(document))
+        for message in messages:
             failures.append(f"{source}: {message}")
-        for message in gateway_document_failures(document):
-            failures.append(f"{source}: {message}")
+    return failures
+
+
+def check_rendered_set(
+    documents: Iterable[object],
+    source: str = "rendered",
+    *,
+    require_prune: bool = True,
+    require_gateway: bool = False,
+) -> list[str]:
+    document_list = [document for document in documents if isinstance(document, dict)]
+    failures = check_rendered_documents(
+        document_list, source, require_prune=require_prune
+    )
+    seen: dict[str, int] = {}
+    gateways = 0
+    for document in document_list:
+        if document.get("kind") == "Kustomization":
+            continue
+        identity = resource_identity(document)
+        seen[identity] = seen.get(identity, 0) + 1
+        if seen[identity] == 2:
+            failures.append(f"{source}: duplicate resource identity {identity}")
+        if document.get("kind") == "Gateway":
+            gateways += 1
+    if gateways > 1:
+        failures.append(f"{source}: only one shared Gateway is permitted")
+    if require_gateway and gateways == 0:
+        failures.append(f"{source}: shared Gateway is missing")
+    failures.extend(
+        _workload_cross_document_failures(
+            [(Path(source), document) for document in document_list], ROOT
+        )
+    )
+    return failures
+
+
+def check_rendered_ownership(
+    documents: Iterable[object], root: Path = ROOT
+) -> list[str]:
+    policy_path = root / "validation/ownership.json"
+    try:
+        policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return [report(policy_path, f"invalid ownership policy: {error}", root)]
+    rendered = {
+        resource_identity(document)
+        for document in documents
+        if isinstance(document, dict) and document.get("kind") != "Kustomization"
+    }
+    claims = policy.get("resource_claims", {})
+    claimed = set(claims.get("bootstrap", [])) | set(claims.get("reconciled", []))
+    return [
+        report(policy_path, f"claimed resource is not rendered: {resource}", root)
+        for resource in sorted(claimed - rendered)
+    ]
+
+
+def check_prune_confirmation(root: Path = ROOT) -> list[str]:
+    failures: list[str] = []
+    for path in yaml_files(root):
+        if path.name == "kustomization.yaml":
+            continue
+        for document in load_documents(path):
+            if not isinstance(document, dict):
+                continue
+            for message in prune_confirmation_document_failures(document):
+                failures.append(report(path, message, root))
     return failures
 
 
@@ -571,6 +946,19 @@ def check_tailscale_policy(root: Path = ROOT) -> list[str]:
             if not isinstance(document, dict):
                 continue
             for message in tailscale_document_failures(document):
+                failures.append(report(path, message, root))
+    return failures
+
+
+def check_service_policy(root: Path = ROOT) -> list[str]:
+    failures: list[str] = []
+    for path in yaml_files(root):
+        if path.name == "kustomization.yaml":
+            continue
+        for document in load_documents(path):
+            if not isinstance(document, dict):
+                continue
+            for message in service_policy_document_failures(document):
                 failures.append(report(path, message, root))
     return failures
 
@@ -631,6 +1019,10 @@ def _check_smoke_deployment(
     if spec.get("replicas") != 1:
         failures.append(
             report(path, f"Deployment {name} must run exactly one replica", root)
+        )
+    if spec.get("strategy") != {"type": "Recreate"}:
+        failures.append(
+            report(path, f"Deployment {name} must use strategy type Recreate", root)
         )
     pod_spec = _workload_pod_spec(document)
     if pod_spec is None:
@@ -891,6 +1283,69 @@ def _check_smoke_policy(
                 root=root,
                 failures=failures,
             )
+    expected_paths = SMOKE_L7_HTTP_PATHS.get(name)
+    if expected_paths is None:
+        return
+    found_http_rule = False
+    for direction in ("ingress", "egress"):
+        rules = spec.get(direction)
+        if not isinstance(rules, list):
+            continue
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            to_ports = rule.get("toPorts")
+            if not isinstance(to_ports, list):
+                continue
+            for port_rule in to_ports:
+                if not isinstance(port_rule, dict):
+                    continue
+                ports = port_rule.get("ports")
+                selects_8080 = isinstance(ports, list) and any(
+                    isinstance(port, dict)
+                    and str(port.get("port")) == "8080"
+                    and port.get("protocol") == "TCP"
+                    for port in ports
+                )
+                if not selects_8080:
+                    continue
+                found_http_rule = True
+                rules_field = port_rule.get("rules")
+                http = (
+                    rules_field.get("http")
+                    if isinstance(rules_field, dict)
+                    else None
+                )
+                if not isinstance(http, list) or len(http) != 1 or not isinstance(http[0], dict):
+                    failures.append(
+                        report(
+                            path,
+                            f"CiliumNetworkPolicy {name} must restrict port 8080 to one exact HTTP rule",
+                            root,
+                        )
+                    )
+                    continue
+                http_rule = http[0]
+                if (
+                    http_rule.get("method") not in {"GET", "^GET$"}
+                    or http_rule.get("path") not in expected_paths
+                    or set(http_rule) - {"method", "path"}
+                ):
+                    failures.append(
+                        report(
+                            path,
+                            f"CiliumNetworkPolicy {name} may allow only the exact proof HTTP rule",
+                            root,
+                        )
+                    )
+    if not found_http_rule:
+        failures.append(
+            report(
+                path,
+                f"CiliumNetworkPolicy {name} must allow port 8080 only with an HTTP rule",
+                root,
+            )
+        )
 
 
 def _check_smoke_route(
@@ -926,10 +1381,15 @@ def _check_smoke_route(
         )
     rules = spec.get("rules")
     backends: list[object] = []
+    matches: list[object] = []
     if isinstance(rules, list):
         for rule in rules:
-            if isinstance(rule, dict) and isinstance(rule.get("backendRefs"), list):
+            if not isinstance(rule, dict):
+                continue
+            if isinstance(rule.get("backendRefs"), list):
                 backends.extend(rule["backendRefs"])
+            if isinstance(rule.get("matches"), list):
+                matches.extend(rule["matches"])
     if backends != [
         {"group": "", "kind": "Service", "name": "front", "port": 8080}
     ]:
@@ -940,30 +1400,88 @@ def _check_smoke_route(
                 root,
             )
         )
+    expected_matches = [
+        {
+            "method": "GET",
+            "path": {"type": "Exact", "value": "/dial"},
+        }
+    ]
+    if (
+        not isinstance(rules, list)
+        or len(rules) != 1
+        or matches != expected_matches
+    ):
+        failures.append(
+            report(
+                path,
+                "HTTPRoute must match only GET /dial exactly",
+                root,
+            )
+        )
 
 
-def check_workload_policy(root: Path = ROOT) -> list[str]:
+def _smoke_relevant(document: dict) -> bool:
+    return _workload_metadata(document).get("namespace") == SMOKE_NAMESPACE or (
+        document.get("kind") == "Namespace"
+        and _workload_metadata(document).get("name") == SMOKE_NAMESPACE
+    )
+
+
+def _raw_report_messages(callback) -> list[str]:
+    collected: list[str] = []
+    callback(collected)
+    return [
+        message[3:] if message.startswith(".: ") else message
+        for message in collected
+    ]
+
+
+def workload_document_failures(document: dict) -> list[str]:
+    if not _smoke_relevant(document):
+        return []
+    kind = document.get("kind")
+    name = _workload_metadata(document).get("name")
+    if kind == "PersistentVolumeClaim":
+        return [f"PersistentVolumeClaims are forbidden in {SMOKE_NAMESPACE}"]
+    if kind in {
+        "Pod",
+        "Deployment",
+        "StatefulSet",
+        "DaemonSet",
+        "ReplicaSet",
+        "Job",
+        "CronJob",
+    } and kind != "Deployment":
+        return [f"{kind} workloads are forbidden in {SMOKE_NAMESPACE}"]
+    if kind == "Deployment":
+        return _raw_report_messages(
+            lambda failures: _check_smoke_deployment(
+                document, Path("."), Path("."), failures
+            )
+        )
+    if kind == "CiliumNetworkPolicy":
+        return _raw_report_messages(
+            lambda failures: _check_smoke_policy(
+                document, Path("."), Path("."), failures
+            )
+        )
+    if kind == "HTTPRoute":
+        return _raw_report_messages(
+            lambda failures: _check_smoke_route(
+                document, Path("."), Path("."), failures
+            )
+        )
+    return []
+
+
+def _workload_cross_document_failures(
+    documents: list[tuple[Path, dict]], root: Path = ROOT
+) -> list[str]:
     failures: list[str] = []
-    documents: list[tuple[Path, dict]] = []
-    for path in yaml_files(root):
-        if path.name == "kustomization.yaml":
-            continue
-        try:
-            loaded = load_documents(path)
-        except ValueError as error:
-            failures.append(report(path, f"invalid YAML: {error}", root))
-            continue
-        for document in loaded:
-            if isinstance(document, dict):
-                documents.append((path, document))
     relevant = [
         (path, document)
         for path, document in documents
-        if _workload_metadata(document).get("namespace") == SMOKE_NAMESPACE
-        or (
-            document.get("kind") == "Namespace"
-            and _workload_metadata(document).get("name") == SMOKE_NAMESPACE
-        )
+        if _smoke_relevant(document)
     ]
     if not relevant:
         return failures
@@ -1088,9 +1606,6 @@ def check_workload_policy(root: Path = ROOT) -> list[str]:
         failures.append(
             report(root, f"Deployment set in {SMOKE_NAMESPACE} must be front and back", root)
         )
-    for name, (path, document) in deployments.items():
-        if name in {"front", "back"}:
-            _check_smoke_deployment(document, path, root, failures)
     services = {
         _workload_metadata(document).get("name")
         for path, document in relevant
@@ -1109,8 +1624,6 @@ def check_workload_policy(root: Path = ROOT) -> list[str]:
         failures.append(
             report(root, f"HTTPRoute in {SMOKE_NAMESPACE} must be declared once", root)
         )
-    else:
-        _check_smoke_route(http_routes[0][1], http_routes[0][0], root, failures)
     default_deny = [
         (path, document)
         for path, document in relevant
@@ -1140,34 +1653,27 @@ def check_workload_policy(root: Path = ROOT) -> list[str]:
                     root,
                 )
             )
-    for path, document in relevant:
-        kind = document.get("kind")
-        if kind == "PersistentVolumeClaim":
-            failures.append(
-                report(
-                    path,
-                    f"PersistentVolumeClaims are forbidden in {SMOKE_NAMESPACE}",
-                    root,
-                )
-            )
-        elif kind in {
-            "Pod",
-            "Deployment",
-            "StatefulSet",
-            "DaemonSet",
-            "ReplicaSet",
-            "Job",
-            "CronJob",
-        } and kind != "Deployment":
-            failures.append(
-                report(
-                    path,
-                    f"{kind} workloads are forbidden in {SMOKE_NAMESPACE}",
-                    root,
-                )
-            )
-        elif kind == "CiliumNetworkPolicy":
-            _check_smoke_policy(document, path, root, failures)
+    return failures
+
+
+def check_workload_policy(root: Path = ROOT) -> list[str]:
+    failures: list[str] = []
+    documents: list[tuple[Path, dict]] = []
+    for path in yaml_files(root):
+        if path.name == "kustomization.yaml":
+            continue
+        try:
+            loaded = load_documents(path)
+        except ValueError as error:
+            failures.append(report(path, f"invalid YAML: {error}", root))
+            continue
+        for document in loaded:
+            if isinstance(document, dict):
+                documents.append((path, document))
+    for path, document in documents:
+        for message in workload_document_failures(document):
+            failures.append(report(path, message, root))
+    failures.extend(_workload_cross_document_failures(documents, root))
     return failures
 
 
@@ -1215,12 +1721,31 @@ def check_ownership(root: Path = ROOT) -> list[str]:
         policy = json.loads(policy_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         return [report(policy_path, f"invalid ownership policy: {error}", root)]
+    failures: list[str] = []
+    for domain in ("bootstrap", "reconciled"):
+        values = policy.get(domain, [])
+        if not isinstance(values, list):
+            failures.append(
+                report(policy_path, f"{domain} ownership domain must be a list", root)
+            )
+            continue
+        seen: set[object] = set()
+        for value in values:
+            if value in seen:
+                failures.append(
+                    report(
+                        policy_path,
+                        f"duplicate {domain} ownership entry: {value}",
+                        root,
+                    )
+                )
+            seen.add(value)
     bootstrap = set(policy.get("bootstrap", []))
     reconciled = set(policy.get("reconciled", []))
-    failures = [
+    failures.extend(
         report(policy_path, f"ownership overlaps for {resource}", root)
         for resource in sorted(bootstrap & reconciled)
-    ]
+    )
     if not bootstrap:
         failures.append(
             report(
@@ -1230,6 +1755,26 @@ def check_ownership(root: Path = ROOT) -> list[str]:
             )
         )
     claims = policy.get("resource_claims", {})
+    if not isinstance(claims, dict):
+        claims = {}
+    for domain in ("bootstrap", "reconciled"):
+        values = claims.get(domain, [])
+        if not isinstance(values, list):
+            failures.append(
+                report(policy_path, f"{domain} resource claims must be a list", root)
+            )
+            continue
+        seen_claims: set[object] = set()
+        for value in values:
+            if value in seen_claims:
+                failures.append(
+                    report(
+                        policy_path,
+                        f"duplicate {domain} resource claim: {value}",
+                        root,
+                    )
+                )
+            seen_claims.add(value)
     bootstrap_claims = set(claims.get("bootstrap", []))
     reconciled_claims = set(claims.get("reconciled", []))
     for resource in sorted(bootstrap_claims & reconciled_claims):
@@ -1241,12 +1786,7 @@ def check_ownership(root: Path = ROOT) -> list[str]:
         for document in load_documents(path):
             if not isinstance(document, dict) or document.get("kind") == "Kustomization":
                 continue
-            metadata = document.get("metadata", {})
-            metadata = metadata if isinstance(metadata, dict) else {}
-            actual_resources.add(
-                f"{document.get('apiVersion')}/{document.get('kind')}/"
-                f"{metadata.get('namespace') or ''}/{metadata.get('name')}"
-            )
+            actual_resources.add(resource_identity(document))
     for resource in sorted((bootstrap_claims | reconciled_claims) - actual_resources):
         failures.append(
             report(policy_path, f"claimed resource is not declared: {resource}", root)
@@ -1295,6 +1835,8 @@ def _check_local_source(
             report(path, f"{application_name} local Git source is malformed", root)
         )
         return
+    for message in source_option_failures(source, application_name, chart=False):
+        failures.append(report(path, message, root))
     if source.get("repoURL") != PLATFORM_REPO_URL:
         failures.append(
             report(path, f"{application_name} has an unexpected source", root)
@@ -1358,6 +1900,8 @@ def _check_chart_source(
             report(path, f"{application_name} chart source is malformed", root)
         )
         return
+    for message in source_option_failures(source, application_name, chart=True):
+        failures.append(report(path, message, root))
     repo_url = source.get("repoURL")
     chart = source.get("chart")
     revision = source.get("targetRevision")
@@ -1439,11 +1983,44 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
     except (OSError, json.JSONDecodeError) as error:
         return [report(catalog_path, f"invalid catalog policy: {error}", root)]
     expected = {item["name"]: item for item in catalog["applications"]}
+    for name, entry in expected.items():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("chart") is None and name not in LOCAL_ONLY_APPLICATIONS:
+            failures.append(
+                report(
+                    catalog_path,
+                    f"catalog application {name} is not a declared local-only unit; chart-backed packages require two sources",
+                    root,
+                )
+            )
+        if entry.get("chart") is not None and name in LOCAL_ONLY_APPLICATIONS:
+            failures.append(
+                report(
+                    catalog_path,
+                    f"catalog local-only unit {name} must not declare a chart",
+                    root,
+                )
+            )
+    reachable = reachable_yaml_files(root, catalog)
     applications = []
     for path in yaml_files(root):
+        resolved = path.resolve()
         for document in load_documents(path):
-            if isinstance(document, dict) and document.get("kind") == "Application":
+            if not isinstance(document, dict) or document.get("kind") != "Application":
+                continue
+            if resolved in reachable:
                 applications.append((path, document))
+            else:
+                metadata = document.get("metadata")
+                metadata = metadata if isinstance(metadata, dict) else {}
+                failures.append(
+                    report(
+                        path,
+                        f"Application {metadata.get('name')} is not reachable from the root Kustomization",
+                        root,
+                    )
+                )
     actual_names = {
         (
             document.get("metadata", {}).get("name")
@@ -1457,6 +2034,14 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
             report(
                 catalog_path,
                 "catalog: explicit Applications do not match validation/catalog.json",
+                root,
+            )
+        )
+    for name in sorted(set(expected) - actual_names):
+        failures.append(
+            report(
+                catalog_path,
+                f"catalog Application {name} is not reachable from the root Kustomization",
                 root,
             )
         )
@@ -1494,12 +2079,28 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
         expected_chart = expected_application.get("chart")
         has_source = "source" in spec
         has_sources = "sources" in spec
+        if expected_chart is None and name not in LOCAL_ONLY_APPLICATIONS:
+            failures.append(
+                report(
+                    path,
+                    f"{name} is not a declared local-only catalog unit; chart-backed packages require two sources",
+                    root,
+                )
+            )
+        if expected_chart is not None and name in LOCAL_ONLY_APPLICATIONS:
+            failures.append(
+                report(
+                    path,
+                    f"{name} is a local-only catalog unit and must not declare a chart",
+                    root,
+                )
+            )
         if expected_chart is None:
             if not has_source or has_sources:
                 failures.append(
                     report(
                         path,
-                        f"{name} must use a single local Git source",
+                        f"{name} is a local-only catalog unit and must use a single local Git source without a chart source",
                         root,
                     )
                 )
@@ -1592,12 +2193,36 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
         annotations = metadata.get("annotations")
         if not isinstance(annotations, dict):
             annotations = {}
-        if annotations.get("argocd.argoproj.io/sync-options") != "Prune=confirm":
+        if annotations.get(SYNC_OPTIONS_ANNOTATION) != PRUNE_CONFIRM:
             failures.append(
                 report(path, f"{name} must require prune confirmation", root)
             )
+        sync_options = sync_policy.get("syncOptions")
+        if (
+            not isinstance(sync_options, list)
+            or PRUNE_CONFIRM not in sync_options
+        ):
+            failures.append(
+                report(
+                    path,
+                    f"{name} must set {PRUNE_CONFIRM} in spec.syncPolicy.syncOptions",
+                    root,
+                )
+            )
+        finalizers = metadata.get("finalizers")
+        if (
+            not isinstance(finalizers, list)
+            or APPLICATION_FINALIZER not in finalizers
+        ):
+            failures.append(
+                report(
+                    path,
+                    f"{name} must declare the {APPLICATION_FINALIZER} finalizer",
+                    root,
+                )
+            )
         try:
-            wave = int(annotations.get("argocd.argoproj.io/sync-wave", "-1"))
+            wave = int(annotations.get(SYNC_WAVE_ANNOTATION, "-1"))
             waves[name] = wave
             if wave != expected_application.get("wave"):
                 failures.append(
@@ -1605,6 +2230,53 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
                 )
         except (TypeError, ValueError):
             failures.append(report(path, f"{name} has an invalid sync wave", root))
+        if expected_chart is not None:
+            local_path = expected_application.get("path")
+            if isinstance(local_path, str):
+                local_directory = root / local_path
+                if local_directory.is_dir():
+                    for resource_path in yaml_files(local_directory):
+                        if resource_path.name == "kustomization.yaml":
+                            continue
+                        for resource in load_documents(resource_path):
+                            if not isinstance(resource, dict):
+                                continue
+                            resource_metadata = resource.get("metadata")
+                            resource_metadata = (
+                                resource_metadata
+                                if isinstance(resource_metadata, dict)
+                                else {}
+                            )
+                            resource_annotations = resource_metadata.get("annotations")
+                            resource_annotations = (
+                                resource_annotations
+                                if isinstance(resource_annotations, dict)
+                                else {}
+                            )
+                            resource_wave = resource_annotations.get(
+                                SYNC_WAVE_ANNOTATION
+                            )
+                            try:
+                                parsed_resource_wave = int(resource_wave)
+                            except (TypeError, ValueError):
+                                failures.append(
+                                    report(
+                                        resource_path,
+                                        f"{name} local resource {resource.get('kind')} "
+                                        f"{resource_metadata.get('name')} must declare an integer resource sync-wave",
+                                        root,
+                                    )
+                                )
+                                continue
+                            if parsed_resource_wave == 0:
+                                failures.append(
+                                    report(
+                                        resource_path,
+                                        f"{name} local resource {resource.get('kind')} "
+                                        f"{resource_metadata.get('name')} sync-wave must not be 0 so it orders against chart resources",
+                                        root,
+                                    )
+                                )
     ordered_waves = [
         waves[item["name"]]
         for item in catalog["applications"]
@@ -1699,11 +2371,13 @@ def main() -> int:
             + check_secret_policy()
             + check_certificate_policy()
             + check_tailscale_policy()
+            + check_service_policy()
             + check_gateway_policy()
             + check_workload_policy()
             + check_catalog_paths()
             + check_ownership()
             + check_kustomizations()
+            + check_prune_confirmation()
             + check_argo_graph()
         )
     else:
@@ -1715,11 +2389,13 @@ def main() -> int:
             + check_secret_policy()
             + check_certificate_policy()
             + check_tailscale_policy()
+            + check_service_policy()
             + check_gateway_policy()
             + check_workload_policy()
             + check_catalog_paths()
             + check_ownership()
             + check_kustomizations()
+            + check_prune_confirmation()
             + check_argo_graph()
         )
     for failure in failures:

@@ -11,14 +11,21 @@ owned by `alexandria-infra`; this repository starts at the handoff boundary.
 - `clusters/homelab/` is the complete, explicit catalog for the homelab. It
   starts with only the projects; each Application and its component catalog are
   added by the ticket that builds them (ADR 0008 §6).
-- `components/` holds the local Kubernetes resources for each package. A package
-  Application uses either two sources (an upstream Helm chart pinned to an exact
-  version plus its local `components/` folder) or a single local Git source.
+- `components/` holds the local Kubernetes resources for each lifecycle unit.
+  A chart-backed package Application uses two sources: an upstream Helm chart
+  pinned to an exact version plus its local `components/` folder. A local-only
+  catalog unit is not a chart package and uses a single local Git source in
+  `components/`: `private-dns`, `gateway`, `tailnet-route`,
+  `platform-smoke-boundary`, and `platform-smoke`.
 - `validation/` records ownership, catalog, and schema policy used by pull
   requests.
 - `scripts/validate_repository.py` performs credential-free policy checks.
-- `scripts/render_sources.py` renders catalog Helm chart sources with `helm
-  template` and local component Kustomize sources for schema validation.
+- `scripts/render_sources.py` renders the catalog roots, catalog Helm chart
+  sources with `helm template`, and local component Kustomize sources for
+  schema and rendered-policy validation, and extracts chart CRD schemas.
+- `scripts/crd_schemas.py` derives kubeconform schemas from pinned CRD
+  openAPIV3Schema definitions and verifies the committed Gateway API and
+  Cilium schemas against their pinned source digests.
 
 The `external-secrets` package installs External Secrets chart `3.0.0` from
 `ghcr.io/external-secrets/charts` with the Bitwarden SDK server enabled and
@@ -48,7 +55,11 @@ covering `*.apps.justinhayes.me` into Secret `wildcard-apps-tls` with
 private-key rotation on renewal; and Role/RoleBinding
 `desec-webhook:secret-reader` giving the webhook ServiceAccount
 `desec-webhook-cert-manager-desec-webhook` get access only to Secret
-`desec-io-token` in `platform-gateway`. The `platform` AppProject also permits
+`desec-io-token` in `platform-gateway`. Chart `2.0.2` unconditionally renders a
+`<fullname>:secret-reader` Role/RoleBinding in the release namespace and has no
+value to disable it, so the Application points its `secretName` value at the
+unused name `desec-webhook-unused-token`; the only grant on `desec-io-token` is
+the intended `platform-gateway` Role/RoleBinding. The `platform` AppProject also permits
 the `kube-system` destination and the `APIService` kind solely because the chart
 renders its authentication-reader RoleBinding in `kube-system` and its
 `APIService` is cluster-scoped. The Gateway later consumes `wildcard-apps-tls`.
@@ -75,22 +86,30 @@ Tailscale `Ingress` resources and OAuth credential Secrets or values, and
 require any `Connector` to advertise only `192.168.0.240/32`; private DNS is
 delivered by the `private-dns` package.
 
-The `private-dns` package is a local Git source in `components/private-dns`. It
+The `private-dns` package is a local-only catalog unit (not a chart package)
+using the single local Git source `components/private-dns`. It
 runs two CoreDNS `1.15.0` replicas in `platform-dns`, pinned by image digest
 `registry.k8s.io/coredns/coredns:v1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26`
 with required pod anti-affinity so the replicas run on different Nodes. Its
 Corefile loads an authoritative, non-recursive zone for `apps.justinhayes.me`
 with no forwarder: `*.apps.justinhayes.me` answers A `192.168.0.240` with TTL
 300, AAAA is NODATA, and every other name is refused. A `LoadBalancer`
-`Service` with `loadBalancerClass: tailscale`, hostname `private-dns` and
+`Service` with `loadBalancerClass: tailscale`,
+`allocateLoadBalancerNodePorts: false`, hostname `private-dns` and
 `tailscale.com/proxy-group: private-dns` exposes it as Tailscale Service
 `svc:private-dns` on TCP and UDP 53 through the two-replica ingress
-`ProxyGroup` `private-dns`. Both the Service annotation
+`ProxyGroup` `private-dns`. The cluster-scoped `ProxyClass` `private-dns`
+requires `private-dns` ProxyGroup Pods to run on different Nodes using
+`statefulSet.pod.affinity.podAntiAffinity` selecting
+`tailscale.com/parent-resource: private-dns` and
+`tailscale.com/parent-resource-type: proxygroup` on topology key
+`kubernetes.io/hostname`; `ProxyGroup.spec.proxyClass` names it. Both the Service annotation
 `tailscale.com/tags: tag:alexandria-platform` and `ProxyGroup.spec.tags` set
 the tag the #60 policy auto-approves for `svc:private-dns`. Split DNS is not
 part of this package.
 
-The `gateway` package is a local Git source in `components/gateway`. It creates
+The `gateway` package is a local-only catalog unit (not a chart package) using
+the single local Git source `components/gateway`. It creates
 the single shared `Gateway` `shared` in `platform-gateway` with class `cilium`,
 requesting only address `192.168.0.240`; its one `HTTPS` listener on port 443
 serves `*.apps.justinhayes.me`, terminates TLS with the `wildcard-apps-tls`
@@ -99,8 +118,9 @@ certificate Secret, and allows routes only from namespaces whose
 listener and declares no route. Its Application requires Argo prune
 confirmation.
 
-The `tailnet-route` package is a local Git source in
-`components/tailnet-route`. It declares a cluster-scoped Tailscale `Connector`
+The `tailnet-route` package is a local-only catalog unit (not a chart package)
+using the single local Git source `components/tailnet-route`. It declares a
+cluster-scoped Tailscale `Connector`
 `gateway-route` with two replicas and tag `tag:alexandria-platform`, advertising
 only `192.168.0.240/32` with Tailscale's default subnet-router SNAT, plus a
 cluster-scoped `ProxyClass` `gateway-route` whose required pod anti-affinity
@@ -126,15 +146,19 @@ aggregate requests 250m CPU and 256Mi memory, aggregate limits 500m CPU and
 default/max limits 250m/256Mi per container, a tokenless `platform-smoke`
 `ServiceAccount` (`automountServiceAccountToken: false`), and default-deny
 `CiliumNetworkPolicy` resources. The only policy allowances are the Cilium
-Gateway Envoy (`fromEntities: [ingress]`) to front Pods on TCP 8080, front Pods
-to back Pods on TCP 8080, and DNS to `kube-system` `kube-dns` on TCP and UDP 53;
-Internet egress, undeclared ports, and all other traffic remain denied.
+Gateway Envoy (`fromEntities: [ingress]`) to front Pods on TCP 8080, with an L7
+HTTP rule allowing only `GET` on `^/dial$`, front Pods to back Pods on TCP 8080
+with an L7 HTTP rule allowing only `GET` on `^/hostname$`, and DNS to
+`kube-system` `kube-dns` on TCP and UDP 53; Internet egress, undeclared ports,
+`netexec` handlers such as `/shell` and `/shutdown`, and all other traffic
+remain denied.
 
 The restricted `platform-smoke` Workload Application (`components/platform-smoke`)
 owns only the application resources: two Deployments (`front` and `back`), their
 two Services, and `HTTPRoute` `smoke` for host `smoke.apps.justinhayes.me`
-attached to Gateway `platform-gateway/shared` with a `/dial` path prefix routed
-to Service `front` port `8080`. Both Deployments run `agnhost` `2.53` from
+attached to Gateway `platform-gateway/shared` matching only `GET` on exact path
+`/dial` routed to Service `front` port `8080`. Both Deployments use strategy
+`Recreate` (no surge) to fit the WORKLOAD-08 quota and run `agnhost` `2.53` from
 `registry.k8s.io/e2e-test-images/agnhost:2.53` pinned by manifest-list digest
 `sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85` as
 `/agnhost netexec --http-port=8080 --udp-port=8081`, with `/readyz` readiness
@@ -145,15 +169,26 @@ on `alexandria.io/workload: platform-smoke` with topology key
 `kubernetes.io/hostname` places the front and back Pods on different Nodes.
 Front `/dial?host=back&port=8080&request=hostname` reaches the back Pod through
 Service `back` and returns its hostname in the agnhost JSON `responses` array;
-`netexec` also listens on UDP 8081, an undeclared port that the default-deny
-policy rejects, and no PersistentVolumeClaims or privileged containers are
-declared.
+the controlled denied-traffic checks still reach the front Pod and prove that
+Internet `1.1.1.1:443`, UDP `8081`, and port 80 are refused. `netexec` also
+listens on UDP 8081, an undeclared port that the default-deny policy rejects,
+and no PersistentVolumeClaims or privileged containers are declared.
 
 The catalog deliberately has no ApplicationSet, directory generator, recursive
 hierarchy, speculative environment overlay, or mutable package reference.
-Applications join the catalog only when built, and sync waves express their
-lifecycle order. High-blast-radius resources opt into explicit Argo prune
-confirmation at the resource boundary.
+Applications join the catalog only when built, and unique ascending sync waves
+express their lifecycle order: cert-manager, external-secrets,
+cert-manager-desec-webhook, tailscale-operator, private-dns, gateway,
+tailnet-route, platform-smoke-boundary, platform-smoke. Local resources in
+chart-backed packages carry resource-level `argocd.argoproj.io/sync-wave`
+annotations so they apply after their chart's CRDs and controllers. Every child
+Application sets `Prune=confirm` in both its `argocd.argoproj.io/sync-options`
+annotation and `spec.syncPolicy.syncOptions`, and carries the
+`resources-finalizer.argocd.argoproj.io` finalizer so deletion cascades.
+Locally declared high-blast-radius resources (Namespaces, Gateway,
+Certificates, and ClusterSecretStores) also carry the resource-level
+`argocd.argoproj.io/sync-options: Prune=confirm` annotation. Chart-internal
+webhook TLS Certificates are chart-managed and cannot carry local annotations.
 
 ## Local validation
 
@@ -165,23 +200,35 @@ Kustomize support:
 python3 -m pip install pyyaml==6.0.2
 helm version --short
 go install github.com/yannh/kubeconform/cmd/kubeconform@v0.6.7
+python3 scripts/crd_schemas.py --verify
 python3 scripts/validate_repository.py all
 python3 -m unittest discover -s tests -v --durations 0
 kubectl kustomize clusters/homelab/bootstrap > bootstrap.yaml
 kubectl kustomize clusters/homelab > platform.yaml
 python3 scripts/render_sources.py --output rendered
-kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.36.0 \
-  -schema-location default \
-  -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/master/{{.NormalizedKubernetesVersion}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
+kubeconform -strict -summary -kubernetes-version 1.36.0 \
+  -schema-location 'rendered/crd-schemas/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
+  -schema-location 'validation/schemas/crd/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
   -schema-location 'validation/schemas/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
-  bootstrap.yaml platform.yaml rendered/helm/*.yaml rendered/kustomize/*.yaml
+  -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/d1c4696e4196b30341bd6831f1eaead0585ce936/{{ .NormalizedKubernetesVersion }}-standalone{{ .StrictSuffix }}/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
+  -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/d1c4696e4196b30341bd6831f1eaead0585ce936/{{ .NormalizedKubernetesVersion }}/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
+  bootstrap.yaml platform.yaml rendered/catalog/*.yaml \
+  rendered/helm/*.yaml rendered/kustomize/*.yaml
 ```
 
 Pull-request checks fetch only public Helm charts from public chart
 repositories without credentials. They never contact a cluster, LAN service,
 secret manager, private registry, or private package source.
 
-Kubeconform uses `-ignore-missing-schemas` so unknown custom resource kinds are
-skipped; `validation/schema-policy.json` requires their exact dotted fields.
-The non-standalone Kubernetes schema location supplies the standard
-`CustomResourceDefinition` schema, which the standalone-strict bundle omits.
+`render_sources.py` renders the catalog roots and each Application's actual
+sources (rejecting unsupported Argo source options such as Helm `parameters`,
+`valueFiles`, or source-specific Kustomize options), checks rendered policy and
+duplicate identities, and extracts kubeconform JSON schemas from the pinned
+chart CRDs into `rendered/crd-schemas/`. Gateway API `v1.6.3` and Cilium
+`v1.20.6` CRD schemas are committed under `validation/schemas/crd/` and
+verified against their pinned source URLs and SHA-256 digests by
+`scripts/crd_schemas.py --verify`. Kubeconform runs without
+`-ignore-missing-schemas`; every rendered kind must match a pinned schema. The
+pinned Kubernetes schema commit supplies the standard `CustomResourceDefinition`
+schema, which the standalone-strict bundle omits. `validation/schema-policy.json`
+continues to require exact dotted fields for raw repository YAML.

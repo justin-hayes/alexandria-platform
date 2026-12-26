@@ -3,6 +3,9 @@ kind: Certificate
 metadata:
   name: wildcard-apps
   namespace: platform-gateway
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=confirm
+    argocd.argoproj.io/sync-wave: "2"
 spec:
   commonName: "*.apps.justinhayes.me"
   dnsNames:
