@@ -21,6 +21,18 @@
       "spec.replicas",
       "spec.tags"
     ],
+    "tailscale.com/v1alpha1/Connector": [
+      "metadata.name",
+      "spec.replicas",
+      "spec.hostnamePrefix",
+      "spec.tags",
+      "spec.proxyClass",
+      "spec.subnetRouter.advertiseRoutes"
+    ],
+    "tailscale.com/v1alpha1/ProxyClass": [
+      "metadata.name",
+      "spec.statefulSet.pod.affinity.podAntiAffinity"
+    ],
     "gateway.networking.k8s.io/v1/Gateway": [
       "metadata.name",
       "metadata.namespace",

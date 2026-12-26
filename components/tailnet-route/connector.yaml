@@ -1,0 +1,13 @@
+apiVersion: tailscale.com/v1alpha1
+kind: Connector
+metadata:
+  name: gateway-route
+spec:
+  replicas: 2
+  hostnamePrefix: gateway-route
+  tags:
+    - tag:alexandria-platform
+  proxyClass: gateway-route
+  subnetRouter:
+    advertiseRoutes:
+      - 192.168.0.240/32
