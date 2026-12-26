@@ -91,7 +91,7 @@ PROTECTED_SECRET_NAMES = {
     "bitwarden-mouseion-token",
 }
 SMOKE_L7_HTTP_PATHS = {
-    "allow-gateway-to-front": {"^/dial$"},
+    "allow-gateway-to-front": {r"^/dial(\?[^#]*)?$"},
     "allow-front-egress-to-back": {"^/hostname$"},
     "allow-back-ingress-from-front": {"^/hostname$"},
 }

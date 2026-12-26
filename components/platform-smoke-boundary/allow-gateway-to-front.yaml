@@ -17,4 +17,4 @@ spec:
           rules:
             http:
               - method: "^GET$"
-                path: "^/dial$"
+                path: "^/dial(\\?[^#]*)?$"

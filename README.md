@@ -147,7 +147,8 @@ default/max limits 250m/256Mi per container, a tokenless `platform-smoke`
 `ServiceAccount` (`automountServiceAccountToken: false`), and default-deny
 `CiliumNetworkPolicy` resources. The only policy allowances are the Cilium
 Gateway Envoy (`fromEntities: [ingress]`) to front Pods on TCP 8080, with an L7
-HTTP rule allowing only `GET` on `^/dial$`, front Pods to back Pods on TCP 8080
+HTTP rule allowing only `GET` on `^/dial(\?[^#]*)?$` (exact path `/dial` with an
+optional query string), front Pods to back Pods on TCP 8080
 with an L7 HTTP rule allowing only `GET` on `^/hostname$`, and DNS to
 `kube-system` `kube-dns` on TCP and UDP 53; Internet egress, undeclared ports,
 `netexec` handlers such as `/shell` and `/shutdown`, and all other traffic
