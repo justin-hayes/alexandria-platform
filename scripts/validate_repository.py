@@ -688,7 +688,7 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
                 root,
             )
         )
-    waves = []
+    waves: dict[object, int] = {}
     for path, application in applications:
         metadata = application.get("metadata")
         if not isinstance(metadata, dict):
@@ -826,14 +826,19 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
             )
         try:
             wave = int(annotations.get("argocd.argoproj.io/sync-wave", "-1"))
-            waves.append(wave)
+            waves[name] = wave
             if wave != expected_application.get("wave"):
                 failures.append(
                     report(path, f"{name} has an unexpected sync wave", root)
                 )
         except (TypeError, ValueError):
             failures.append(report(path, f"{name} has an invalid sync wave", root))
-    if waves != sorted(waves) or len(set(waves)) != len(waves):
+    ordered_waves = [
+        waves[item["name"]]
+        for item in catalog["applications"]
+        if isinstance(item, dict) and item.get("name") in waves
+    ]
+    if ordered_waves != sorted(ordered_waves) or len(set(waves.values())) != len(waves):
         failures.append(
             report(
                 catalog_path,

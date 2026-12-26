@@ -2,6 +2,29 @@
   "schemas": {
     "v1/ConfigMap": ["metadata.name", "metadata.namespace"],
     "v1/Namespace": ["metadata.name"],
+    "v1/Service": [
+      "metadata.name",
+      "metadata.namespace",
+      "metadata.annotations",
+      "spec.type",
+      "spec.loadBalancerClass",
+      "spec.selector",
+      "spec.ports"
+    ],
+    "apps/v1/Deployment": [
+      "metadata.name",
+      "metadata.namespace",
+      "spec.replicas",
+      "spec.selector.matchLabels",
+      "spec.template.metadata.labels",
+      "spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution",
+      "spec.template.spec.containers"
+    ],
+    "tailscale.com/v1alpha1/ProxyGroup": [
+      "metadata.name",
+      "spec.type",
+      "spec.replicas"
+    ],
     "cert-manager.io/v1/Issuer": [
       "metadata.name",
       "metadata.namespace",

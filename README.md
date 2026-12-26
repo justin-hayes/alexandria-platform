@@ -47,6 +47,19 @@ Bitwarden keys `tailscale.operator-oauth.client_id` and
 Secrets or values; the Connector arrives with #13 and private DNS with #4.
 The chart's operator and proxy images use its exact `v1.106.6` appVersion.
 
+The `private-dns` package is a local Git source in `components/private-dns`. It
+runs two CoreDNS `1.15.0` replicas in `platform-dns`, pinned by image digest
+`registry.k8s.io/coredns/coredns:v1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26`
+with required pod anti-affinity so the replicas run on different Nodes. Its
+Corefile loads an authoritative, non-recursive zone for `apps.justinhayes.me`
+with no forwarder: `*.apps.justinhayes.me` answers A `192.168.0.240` with TTL
+300, AAAA is NODATA, and every other name is refused. A `LoadBalancer`
+`Service` with `loadBalancerClass: tailscale`, hostname `private-dns` and
+`tailscale.com/proxy-group: private-dns` exposes it as Tailscale Service
+`svc:private-dns` on TCP and UDP 53 through the two-replica ingress
+`ProxyGroup` `private-dns`. Split DNS and the shared Gateway are not part of
+this package.
+
 The catalog deliberately has no ApplicationSet, directory generator, recursive
 hierarchy, speculative environment overlay, or mutable package reference.
 Applications join the catalog only when built, and sync waves express their

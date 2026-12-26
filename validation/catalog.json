@@ -6,7 +6,8 @@
   "lifecycle_units": [
     "certificates",
     "external-secrets",
-    "tailscale"
+    "tailscale",
+    "private-dns"
   ],
   "workload_bindings": [],
   "applications": [
@@ -45,6 +46,13 @@
         "chart": "tailscale-operator",
         "version": "1.106.6"
       }
+    },
+    {
+      "name": "private-dns",
+      "path": "components/private-dns",
+      "project": "platform",
+      "namespace": "platform-dns",
+      "wave": 3
     }
   ]
 }

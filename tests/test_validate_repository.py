@@ -546,6 +546,130 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             self.validator.check_rendered_documents([crd], "rendered"), []
         )
 
+    def test_private_dns_package_declares_coredns_and_tailscale_service(self) -> None:
+        application = yaml.safe_load(
+            (ROOT / "clusters/homelab/applications/private-dns.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(application["metadata"]["name"], "private-dns")
+        self.assertEqual(
+            application["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"],
+            "3",
+        )
+        self.assertEqual(
+            application["spec"]["source"],
+            {
+                "repoURL": PLATFORM_REPO_URL,
+                "targetRevision": "main",
+                "path": "components/private-dns",
+            },
+        )
+        self.assertEqual(
+            application["spec"]["destination"]["namespace"], "platform-dns"
+        )
+
+        namespace = yaml.safe_load(
+            (ROOT / "components/private-dns/namespace.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(namespace["metadata"]["name"], "platform-dns")
+
+        config = yaml.safe_load(
+            (ROOT / "components/private-dns/configmap.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(config["metadata"]["namespace"], "platform-dns")
+        corefile = config["data"]["Corefile"]
+        self.assertIn("file /etc/coredns/apps.justinhayes.me.zone apps.justinhayes.me", corefile)
+        self.assertNotIn("forward", corefile)
+        self.assertNotIn("proxy", corefile)
+        self.assertNotIn("loop", corefile)
+        zone = config["data"]["apps.justinhayes.me.zone"]
+        self.assertIn("$TTL 300", zone)
+        self.assertIn("*.apps.justinhayes.me. 300 IN A 192.168.0.240", zone)
+        self.assertNotIn("AAAA", zone)
+
+        deployment = yaml.safe_load(
+            (ROOT / "components/private-dns/deployment.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(deployment["spec"]["replicas"], 2)
+        template = deployment["spec"]["template"]["spec"]
+        anti_affinity = template["affinity"]["podAntiAffinity"][
+            "requiredDuringSchedulingIgnoredDuringExecution"
+        ]
+        self.assertEqual(anti_affinity[0]["topologyKey"], "kubernetes.io/hostname")
+        container = template["containers"][0]
+        self.assertEqual(
+            container["image"],
+            "registry.k8s.io/coredns/coredns:v1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26",
+        )
+        self.assertEqual(
+            {(port["containerPort"], port["protocol"]) for port in container["ports"]},
+            {(53, "UDP"), (53, "TCP")},
+        )
+
+        service = yaml.safe_load(
+            (ROOT / "components/private-dns/service.yaml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(service["metadata"]["namespace"], "platform-dns")
+        self.assertEqual(service["metadata"]["annotations"]["tailscale.com/hostname"], "private-dns")
+        self.assertEqual(
+            service["metadata"]["annotations"]["tailscale.com/proxy-group"],
+            "private-dns",
+        )
+        self.assertEqual(
+            service["metadata"]["annotations"]["tailscale.com/tags"],
+            "tag:alexandria-platform",
+        )
+        self.assertEqual(service["spec"]["type"], "LoadBalancer")
+        self.assertEqual(service["spec"]["loadBalancerClass"], "tailscale")
+        self.assertEqual(
+            {(port["port"], port["protocol"]) for port in service["spec"]["ports"]},
+            {(53, "UDP"), (53, "TCP")},
+        )
+
+        proxy_group = yaml.safe_load(
+            (ROOT / "components/private-dns/proxygroup.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(proxy_group["apiVersion"], "tailscale.com/v1alpha1")
+        self.assertEqual(proxy_group["kind"], "ProxyGroup")
+        self.assertEqual(proxy_group["metadata"]["name"], "private-dns")
+        self.assertNotIn("namespace", proxy_group["metadata"])
+        self.assertEqual(
+            proxy_group["spec"],
+            {
+                "type": "ingress",
+                "replicas": 2,
+                "tags": ["tag:alexandria-platform"],
+            },
+        )
+
+    def test_platform_project_allows_private_dns_destination_and_proxy_group(self) -> None:
+        project = next(
+            document
+            for document in yaml.safe_load_all(
+                (
+                    ROOT / "clusters/homelab/bootstrap/projects.yaml"
+                ).read_text(encoding="utf-8")
+            )
+            if isinstance(document, dict) and document["metadata"]["name"] == "platform"
+        )
+        self.assertIn(
+            {"namespace": "platform-dns", "server": "https://kubernetes.default.svc"},
+            project["spec"]["destinations"],
+        )
+        self.assertIn(
+            {"group": "tailscale.com", "kind": "ProxyGroup"},
+            project["spec"]["clusterResourceWhitelist"],
+        )
+
     def test_secret_scan_skips_tests_fixtures(self) -> None:
         fixture = self.tmp / "tests/fixtures/policies/leak.txt"
         fixture.parent.mkdir(parents=True)
