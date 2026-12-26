@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import re
 import sys
@@ -32,6 +33,34 @@ MUTABLE_REFERENCE = re.compile(
     r"(?:version|ref|revision|tag)\s*:\s*[\"']?"
     r"(?:latest|stable|master|HEAD|\*|[~^><])(?:[\"']|\s|$)",
     re.IGNORECASE,
+)
+TAILNET_NAME = re.compile(
+    r"(?i)(?<![A-Za-z0-9])tail[0-9a-f]{4,}\.ts\.net\b",
+)
+IPV4_TOKEN = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+TAILNET_IPV4_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+IPV4_TEST_NETWORK = ipaddress.ip_network("100.64.0.0/24")
+TAILSCALE_DNS_IPV4 = ipaddress.ip_address("100.100.100.100")
+TAILNET_IPV6_TOKEN = re.compile(r"(?i)fd7a:115c:a1e0:[0-9a-f:]*")
+TAILNET_IPV6_ALLOWED = re.compile(
+    r"^fd7a:115c:a1e0::[0-9a-f]{1,4}$", re.IGNORECASE
+)
+EMAIL_TOKEN = re.compile(
+    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+)
+ALLOWED_EMAIL_DOMAINS = ("justinhayes.me", "github.com", "example.com")
+SYSTEMD_UNIT_SUFFIXES = (
+    ".service",
+    ".socket",
+    ".timer",
+    ".target",
+    ".path",
+    ".mount",
+    ".slice",
+    ".scope",
+    ".automount",
+    ".swap",
+    ".device",
 )
 PINNED_ACTION = re.compile(r"uses:\s*[^\s@]+@([0-9a-f]{40})\b")
 DNS_LABEL = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
@@ -83,6 +112,76 @@ def check_secrets(root: Path = ROOT) -> list[str]:
         text = path.read_text(encoding="utf-8", errors="ignore")
         if any(pattern.search(text) for pattern in SECRET_PATTERNS):
             failures.append(report(path, "secret-like material is committed", root))
+    return failures
+
+
+def email_address_allowed(domain: str) -> bool:
+    domain = domain.lower()
+    if domain.endswith(SYSTEMD_UNIT_SUFFIXES):
+        return True
+    if domain.endswith(".invalid"):
+        return True
+    return any(
+        domain == allowed or domain.endswith(f".{allowed}")
+        for allowed in ALLOWED_EMAIL_DOMAINS
+    )
+
+
+def check_identifiers(root: Path = ROOT) -> list[str]:
+    failures: list[str] = []
+    for path in files(root):
+        if path.name == "validate_repository.py" or path.suffix == ".pyc":
+            continue
+        relative = path.relative_to(root) if path.is_relative_to(root) else path
+        if relative.parts[:2] == ("tests", "fixtures"):
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for line_number, line in enumerate(text.splitlines(), 1):
+            for _ in TAILNET_NAME.finditer(line):
+                failures.append(
+                    report(
+                        path,
+                        f"line {line_number}: tailnet name is not allowed",
+                        root,
+                    )
+                )
+            for match in IPV4_TOKEN.finditer(line):
+                try:
+                    address = ipaddress.ip_address(match.group(0))
+                except ValueError:
+                    continue
+                if (
+                    address in TAILNET_IPV4_NETWORK
+                    and address not in IPV4_TEST_NETWORK
+                    and address != TAILSCALE_DNS_IPV4
+                ):
+                    failures.append(
+                        report(
+                            path,
+                            f"line {line_number}: tailnet IPv4 address is not allowed",
+                            root,
+                        )
+                    )
+            for match in TAILNET_IPV6_TOKEN.finditer(line):
+                if not TAILNET_IPV6_ALLOWED.match(match.group(0)):
+                    failures.append(
+                        report(
+                            path,
+                            f"line {line_number}: tailnet IPv6 address is not allowed",
+                            root,
+                        )
+                    )
+            for match in EMAIL_TOKEN.finditer(line):
+                domain = match.group(0).split("@", 1)[1]
+                if email_address_allowed(domain):
+                    continue
+                failures.append(
+                    report(
+                        path,
+                        f"line {line_number}: email address is not allowed",
+                        root,
+                    )
+                )
     return failures
 
 
@@ -1054,10 +1153,15 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("check", choices=("all", "secrets", "immutable", "catalog"))
+    parser.add_argument(
+        "check",
+        choices=("all", "secrets", "identifiers", "immutable", "catalog"),
+    )
     args = parser.parse_args()
     if args.check == "secrets":
         failures = check_secrets()
+    elif args.check == "identifiers":
+        failures = check_identifiers()
     elif args.check == "immutable":
         failures = check_immutable_references()
     elif args.check == "catalog":
@@ -1076,6 +1180,7 @@ def main() -> int:
     else:
         failures = (
             check_secrets()
+            + check_identifiers()
             + check_immutable_references()
             + check_yaml_documents()
             + check_schema_policy()

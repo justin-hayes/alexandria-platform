@@ -131,6 +131,16 @@ Pull-request checks fetch only public Helm charts from public chart
 repositories without credentials. They never contact a cluster, LAN service,
 secret manager, private registry, or private package source.
 
+The `identifiers` check, also run by `all`, refuses private identifiers in the
+repository's files: generated tailnet names, IPv4 and IPv6 addresses in the
+tailnet ranges, and email addresses outside the project's own domains. A
+finding names the file, line and kind without repeating the value. Example
+values are accepted: names under `example.ts.net` and `<tailnet>.ts.net`,
+`100.64.0.0` to `100.64.0.255`, `100.100.100.100`, an address such as
+`fd7a:115c:a1e0::1` with one trailing group, and addresses at
+`justinhayes.me`, `github.com`, `example.com` or ending in `.invalid`.
+A systemd unit such as `postgresql@19-main.service` is not an email address.
+
 Kubeconform uses `-ignore-missing-schemas` so unknown custom resource kinds are
 skipped; `validation/schema-policy.json` requires their exact dotted fields.
 The non-standalone Kubernetes schema location supplies the standard
