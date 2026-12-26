@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -1103,6 +1104,212 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         failures = self.validator.check_identifiers(self.tmp)
         self.assertTrue(
             any("email address" in item for item in failures), failures
+        )
+
+    def readme_relative_link_failures(self, root: Path) -> list[str]:
+        text = (root / "README.md").read_text(encoding="utf-8")
+        failures: list[str] = []
+        for target in re.findall(r"!?\[[^\]]*\]\(([^)]+)\)", text):
+            target = target.strip()
+            if target.startswith("<") and target.endswith(">"):
+                target = target[1:-1]
+            if target.split():
+                target = target.split()[0]
+            if not target or target.startswith(
+                ("#", "/", "http://", "https://", "mailto:")
+            ):
+                continue
+            path_part = target.split("#", 1)[0].split("?", 1)[0]
+            if path_part and not (root / path_part).resolve().exists():
+                failures.append(path_part)
+        return failures
+
+    def readme_package_table_failures(self, root: Path) -> list[str]:
+        catalog = json.loads(
+            (root / "validation/catalog.json").read_text(encoding="utf-8")
+        )
+        expected = {
+            application["name"]: (
+                application["chart"]["version"]
+                if "chart" in application
+                else "local source",
+                str(application["wave"]),
+            )
+            for application in catalog["applications"]
+        }
+        lines = (root / "README.md").read_text(encoding="utf-8").splitlines()
+        start = next(
+            (
+                index
+                for index, line in enumerate(lines)
+                if line.strip() == "## Packages"
+            ),
+            None,
+        )
+        if start is None:
+            return ["README.md: missing Packages section"]
+        table_lines: list[str] = []
+        seen_table = False
+        for line in lines[start + 1 :]:
+            if line.startswith("## "):
+                break
+            stripped = line.strip()
+            if stripped.startswith("|") and stripped.endswith("|"):
+                table_lines.append(stripped)
+                seen_table = True
+            elif seen_table:
+                break
+        if len(table_lines) < 3:
+            return ["README.md: missing package table"]
+
+        def cells(line: str) -> list[str]:
+            return [cell.strip() for cell in line.strip("|").split("|")]
+
+        header = [cell.strip("`") for cell in cells(table_lines[0])]
+        expected_header = ["Package", "Purpose", "Version", "Sync wave"]
+        if header != expected_header:
+            return [
+                f"README.md: package table columns are {header}, "
+                f"expected {expected_header}"
+            ]
+        failures: list[str] = []
+        actual: dict[str, tuple[str, str]] = {}
+        for row_line in table_lines[2:]:
+            row = cells(row_line)
+            if len(row) != len(header):
+                failures.append(f"README.md: malformed package row: {row_line}")
+                continue
+            name = row[0].strip("`")
+            if name in actual:
+                failures.append(f"README.md: duplicate package row: {name}")
+            actual[name] = (row[2].strip("`"), row[3].strip("`"))
+        expected_names = set(expected)
+        actual_names = set(actual)
+        for name in sorted(expected_names - actual_names):
+            failures.append(f"README.md: package table is missing {name}")
+        for name in sorted(actual_names - expected_names):
+            failures.append(f"README.md: package table has unknown package {name}")
+        for name in sorted(expected_names & actual_names):
+            expected_version, expected_wave = expected[name]
+            version, wave = actual[name]
+            if version != expected_version:
+                failures.append(
+                    f"README.md: {name} version is {version}, "
+                    f"catalog requires {expected_version}"
+                )
+            if wave != expected_wave:
+                failures.append(
+                    f"README.md: {name} sync wave is {wave}, "
+                    f"catalog requires {expected_wave}"
+                )
+        return failures
+
+    def test_readme_has_seven_sections_in_order_and_mermaid_diagram(self) -> None:
+        text = (ROOT / "README.md").read_text(encoding="utf-8")
+        headings = re.findall(r"^## (.+)$", text, flags=re.MULTILINE)
+        self.assertEqual(
+            headings,
+            [
+                "Introduction",
+                "How it fits",
+                "Packages",
+                "Design rules",
+                "Repositories",
+                "Local validation",
+                "Licence",
+            ],
+        )
+        sections = re.split(r"^## .+$", text, flags=re.MULTILINE)
+        intro = sections[1].lower()
+        self.assertNotIn("private", intro)
+        how_it_fits = sections[2]
+        self.assertIn("```mermaid", how_it_fits)
+        self.assertIn("Argo CD", how_it_fits)
+        self.assertIn("alexandria-infra", how_it_fits)
+
+    def test_readme_relative_links_resolve(self) -> None:
+        self.assertEqual(self.readme_relative_link_failures(ROOT), [])
+        (self.tmp / "present.md").write_text("present\n", encoding="utf-8")
+        readme = self.tmp / "README.md"
+        readme.write_text(
+            "# Test\n\n[Present](present.md) [External](https://example.com) "
+            "[Anchor](#section)\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.readme_relative_link_failures(self.tmp), [])
+        readme.write_text(
+            "# Test\n\n[Present](present.md) [Missing](missing.md)\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self.readme_relative_link_failures(self.tmp), ["missing.md"]
+        )
+
+    def test_readme_package_table_matches_catalog(self) -> None:
+        self.assertEqual(self.readme_package_table_failures(ROOT), [])
+        catalog = self.tmp / "validation/catalog.json"
+        catalog.parent.mkdir(parents=True)
+        catalog.write_text(
+            json.dumps(
+                {
+                    "applications": [
+                        {
+                            "name": "cert-manager",
+                            "wave": 0,
+                            "chart": {"version": "v1.22.0"},
+                        },
+                        {"name": "gateway", "wave": 5},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        readme = self.tmp / "README.md"
+        readme.write_text(
+            "# Test\n\n## Packages\n\n"
+            "| Package | Purpose | Version | Sync wave |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `cert-manager` | Certificates | `v1.22.0` | 0 |\n"
+            "| `gateway` | Shared gateway | local source | 5 |\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.readme_package_table_failures(self.tmp), [])
+        readme.write_text(
+            "# Test\n\n## Packages\n\n"
+            "| Package | Purpose | Version | Sync wave |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `cert-manager` | Certificates | `v9.9.9` | 0 |\n"
+            "| `gateway` | Shared gateway | local source | 5 |\n",
+            encoding="utf-8",
+        )
+        failures = self.readme_package_table_failures(self.tmp)
+        self.assertTrue(
+            any(
+                "cert-manager" in item and "v9.9.9" in item for item in failures
+            ),
+            failures,
+        )
+        readme.write_text(
+            "# Test\n\n## Packages\n\n"
+            "| Package | Purpose | Version | Sync wave |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `cert-manager` | Certificates | `v1.22.0` | 0 |\n"
+            "| `gateway` | Shared gateway | local source | 5 |\n"
+            "| `extra` | Extra | local source | 6 |\n",
+            encoding="utf-8",
+        )
+        failures = self.readme_package_table_failures(self.tmp)
+        self.assertTrue(any("unknown package extra" in item for item in failures), failures)
+        readme.write_text(
+            "# Test\n\n## Packages\n\n"
+            "| Package | Purpose | Version | Sync wave |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `cert-manager` | Certificates | `v1.22.0` | 0 |\n",
+            encoding="utf-8",
+        )
+        failures = self.readme_package_table_failures(self.tmp)
+        self.assertTrue(
+            any("missing gateway" in item for item in failures), failures
         )
 
     def refused_event_values(self) -> dict[str, str]:
