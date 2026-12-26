@@ -72,6 +72,29 @@ SMOKE_LIMIT_RANGE = {
 SMOKE_HOST = "smoke.apps.justinhayes.me"
 SMOKE_SERVICE_ACCOUNT = "platform-smoke"
 PINNED_IMAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
+SYNC_OPTIONS_ANNOTATION = "argocd.argoproj.io/sync-options"
+SYNC_WAVE_ANNOTATION = "argocd.argoproj.io/sync-wave"
+PRUNE_CONFIRM = "Prune=confirm"
+APPLICATION_FINALIZER = "resources-finalizer.argocd.argoproj.io"
+HIGH_BLAST_RESOURCE_KINDS = {
+    "Namespace",
+    "Gateway",
+    "Certificate",
+    "ClusterSecretStore",
+}
+PROTECTED_SECRET_NAMES = {
+    "desec-io-token",
+    "wildcard-apps-tls",
+    "letsencrypt-production-account-key",
+    "operator-oauth",
+    "bitwarden-platform-token",
+    "bitwarden-mouseion-token",
+}
+SMOKE_L7_HTTP_PATHS = {
+    "allow-gateway-to-front": {"^/dial$"},
+    "allow-front-egress-to-back": {"^/hostname$"},
+    "allow-back-ingress-from-front": {"^/hostname$"},
+}
 
 
 def report(path: Path, message: str, root: Path = ROOT) -> str:
@@ -353,6 +376,60 @@ def _check_external_secret(document: dict, path: Path, root: Path) -> list[str]:
     return failures
 
 
+def secret_rbac_failures(document: dict) -> list[str]:
+    failures: list[str] = []
+    if document.get("kind") != "Role":
+        return failures
+    metadata = document.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    namespace = metadata.get("namespace")
+    rules = document.get("rules")
+    if not isinstance(rules, list):
+        return failures
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        resources = rule.get("resources")
+        if not isinstance(resources, list) or "secrets" not in resources:
+            continue
+        verbs = rule.get("verbs")
+        verbs = verbs if isinstance(verbs, list) else []
+        resource_names = rule.get("resourceNames")
+        if not isinstance(resource_names, list) or not resource_names:
+            read_verbs = {
+                "get",
+                "list",
+                "watch",
+                "update",
+                "patch",
+                "delete",
+                "*",
+            }
+            # The pinned Tailscale Operator chart grants its operator Role
+            # read access to Secrets in its own namespace for operator-oauth.
+            if namespace != "tailscale" and any(
+                verb in read_verbs for verb in verbs
+            ):
+                failures.append(
+                    "Role reading secrets must name explicit resourceNames"
+                )
+            continue
+        if any(
+            not isinstance(name, str) or not name.strip() for name in resource_names
+        ):
+            failures.append(
+                "Role secret resourceNames must be non-empty strings"
+            )
+            continue
+        if namespace != "platform-gateway":
+            protected = sorted(set(resource_names) & PROTECTED_SECRET_NAMES)
+            if protected:
+                failures.append(
+                    f"Role outside platform-gateway must not grant access to platform Secret {protected[0]}"
+                )
+    return failures
+
+
 def check_secret_policy(root: Path = ROOT) -> list[str]:
     failures: list[str] = []
     for path in yaml_files(root):
@@ -368,6 +445,9 @@ def check_secret_policy(root: Path = ROOT) -> list[str]:
                 failures.extend(_check_cluster_secret_store(document, path, root))
             elif kind == "ExternalSecret":
                 failures.extend(_check_external_secret(document, path, root))
+            elif kind == "Role":
+                for message in secret_rbac_failures(document):
+                    failures.append(report(path, message, root))
     return failures
 
 
@@ -559,6 +639,36 @@ def check_rendered_documents(
             failures.append(f"{source}: {message}")
         for message in gateway_document_failures(document):
             failures.append(f"{source}: {message}")
+        for message in secret_rbac_failures(document):
+            failures.append(f"{source}: {message}")
+    return failures
+
+
+def check_prune_confirmation(root: Path = ROOT) -> list[str]:
+    failures: list[str] = []
+    for path in yaml_files(root):
+        if path.name == "kustomization.yaml":
+            continue
+        for document in load_documents(path):
+            if not isinstance(document, dict):
+                continue
+            kind = document.get("kind")
+            if kind not in HIGH_BLAST_RESOURCE_KINDS:
+                continue
+            metadata = document.get("metadata")
+            metadata = metadata if isinstance(metadata, dict) else {}
+            annotations = metadata.get("annotations")
+            annotations = annotations if isinstance(annotations, dict) else {}
+            if annotations.get(SYNC_OPTIONS_ANNOTATION) != PRUNE_CONFIRM:
+                name = metadata.get("name")
+                failures.append(
+                    report(
+                        path,
+                        f"high-blast resource {kind} {name} must set annotation "
+                        f"{SYNC_OPTIONS_ANNOTATION}: {PRUNE_CONFIRM}",
+                        root,
+                    )
+                )
     return failures
 
 
@@ -631,6 +741,10 @@ def _check_smoke_deployment(
     if spec.get("replicas") != 1:
         failures.append(
             report(path, f"Deployment {name} must run exactly one replica", root)
+        )
+    if spec.get("strategy") != {"type": "Recreate"}:
+        failures.append(
+            report(path, f"Deployment {name} must use strategy type Recreate", root)
         )
     pod_spec = _workload_pod_spec(document)
     if pod_spec is None:
@@ -891,6 +1005,69 @@ def _check_smoke_policy(
                 root=root,
                 failures=failures,
             )
+    expected_paths = SMOKE_L7_HTTP_PATHS.get(name)
+    if expected_paths is None:
+        return
+    found_http_rule = False
+    for direction in ("ingress", "egress"):
+        rules = spec.get(direction)
+        if not isinstance(rules, list):
+            continue
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            to_ports = rule.get("toPorts")
+            if not isinstance(to_ports, list):
+                continue
+            for port_rule in to_ports:
+                if not isinstance(port_rule, dict):
+                    continue
+                ports = port_rule.get("ports")
+                selects_8080 = isinstance(ports, list) and any(
+                    isinstance(port, dict)
+                    and str(port.get("port")) == "8080"
+                    and port.get("protocol") == "TCP"
+                    for port in ports
+                )
+                if not selects_8080:
+                    continue
+                found_http_rule = True
+                rules_field = port_rule.get("rules")
+                http = (
+                    rules_field.get("http")
+                    if isinstance(rules_field, dict)
+                    else None
+                )
+                if not isinstance(http, list) or len(http) != 1 or not isinstance(http[0], dict):
+                    failures.append(
+                        report(
+                            path,
+                            f"CiliumNetworkPolicy {name} must restrict port 8080 to one exact HTTP rule",
+                            root,
+                        )
+                    )
+                    continue
+                http_rule = http[0]
+                if (
+                    http_rule.get("method") not in {"GET", "^GET$"}
+                    or http_rule.get("path") not in expected_paths
+                    or set(http_rule) - {"method", "path"}
+                ):
+                    failures.append(
+                        report(
+                            path,
+                            f"CiliumNetworkPolicy {name} may allow only the exact proof HTTP rule",
+                            root,
+                        )
+                    )
+    if not found_http_rule:
+        failures.append(
+            report(
+                path,
+                f"CiliumNetworkPolicy {name} must allow port 8080 only with an HTTP rule",
+                root,
+            )
+        )
 
 
 def _check_smoke_route(
@@ -926,10 +1103,15 @@ def _check_smoke_route(
         )
     rules = spec.get("rules")
     backends: list[object] = []
+    matches: list[object] = []
     if isinstance(rules, list):
         for rule in rules:
-            if isinstance(rule, dict) and isinstance(rule.get("backendRefs"), list):
+            if not isinstance(rule, dict):
+                continue
+            if isinstance(rule.get("backendRefs"), list):
                 backends.extend(rule["backendRefs"])
+            if isinstance(rule.get("matches"), list):
+                matches.extend(rule["matches"])
     if backends != [
         {"group": "", "kind": "Service", "name": "front", "port": 8080}
     ]:
@@ -937,6 +1119,24 @@ def _check_smoke_route(
             report(
                 path,
                 "HTTPRoute must route only to Service platform-smoke/front port 8080",
+                root,
+            )
+        )
+    expected_matches = [
+        {
+            "method": "GET",
+            "path": {"type": "Exact", "value": "/dial"},
+        }
+    ]
+    if (
+        not isinstance(rules, list)
+        or len(rules) != 1
+        or matches != expected_matches
+    ):
+        failures.append(
+            report(
+                path,
+                "HTTPRoute must match only GET /dial exactly",
                 root,
             )
         )
@@ -1499,7 +1699,7 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
                 failures.append(
                     report(
                         path,
-                        f"{name} must use a single local Git source",
+                        f"{name} is a local-only catalog unit and must use a single local Git source without a chart source",
                         root,
                     )
                 )
@@ -1592,12 +1792,36 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
         annotations = metadata.get("annotations")
         if not isinstance(annotations, dict):
             annotations = {}
-        if annotations.get("argocd.argoproj.io/sync-options") != "Prune=confirm":
+        if annotations.get(SYNC_OPTIONS_ANNOTATION) != PRUNE_CONFIRM:
             failures.append(
                 report(path, f"{name} must require prune confirmation", root)
             )
+        sync_options = sync_policy.get("syncOptions")
+        if (
+            not isinstance(sync_options, list)
+            or PRUNE_CONFIRM not in sync_options
+        ):
+            failures.append(
+                report(
+                    path,
+                    f"{name} must set {PRUNE_CONFIRM} in spec.syncPolicy.syncOptions",
+                    root,
+                )
+            )
+        finalizers = metadata.get("finalizers")
+        if (
+            not isinstance(finalizers, list)
+            or APPLICATION_FINALIZER not in finalizers
+        ):
+            failures.append(
+                report(
+                    path,
+                    f"{name} must declare the {APPLICATION_FINALIZER} finalizer",
+                    root,
+                )
+            )
         try:
-            wave = int(annotations.get("argocd.argoproj.io/sync-wave", "-1"))
+            wave = int(annotations.get(SYNC_WAVE_ANNOTATION, "-1"))
             waves[name] = wave
             if wave != expected_application.get("wave"):
                 failures.append(
@@ -1605,6 +1829,53 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
                 )
         except (TypeError, ValueError):
             failures.append(report(path, f"{name} has an invalid sync wave", root))
+        if expected_chart is not None:
+            local_path = expected_application.get("path")
+            if isinstance(local_path, str):
+                local_directory = root / local_path
+                if local_directory.is_dir():
+                    for resource_path in yaml_files(local_directory):
+                        if resource_path.name == "kustomization.yaml":
+                            continue
+                        for resource in load_documents(resource_path):
+                            if not isinstance(resource, dict):
+                                continue
+                            resource_metadata = resource.get("metadata")
+                            resource_metadata = (
+                                resource_metadata
+                                if isinstance(resource_metadata, dict)
+                                else {}
+                            )
+                            resource_annotations = resource_metadata.get("annotations")
+                            resource_annotations = (
+                                resource_annotations
+                                if isinstance(resource_annotations, dict)
+                                else {}
+                            )
+                            resource_wave = resource_annotations.get(
+                                SYNC_WAVE_ANNOTATION
+                            )
+                            try:
+                                parsed_resource_wave = int(resource_wave)
+                            except (TypeError, ValueError):
+                                failures.append(
+                                    report(
+                                        resource_path,
+                                        f"{name} local resource {resource.get('kind')} "
+                                        f"{resource_metadata.get('name')} must declare an integer resource sync-wave",
+                                        root,
+                                    )
+                                )
+                                continue
+                            if parsed_resource_wave == 0:
+                                failures.append(
+                                    report(
+                                        resource_path,
+                                        f"{name} local resource {resource.get('kind')} "
+                                        f"{resource_metadata.get('name')} sync-wave must not be 0 so it orders against chart resources",
+                                        root,
+                                    )
+                                )
     ordered_waves = [
         waves[item["name"]]
         for item in catalog["applications"]
@@ -1704,6 +1975,7 @@ def main() -> int:
             + check_catalog_paths()
             + check_ownership()
             + check_kustomizations()
+            + check_prune_confirmation()
             + check_argo_graph()
         )
     else:
@@ -1720,6 +1992,7 @@ def main() -> int:
             + check_catalog_paths()
             + check_ownership()
             + check_kustomizations()
+            + check_prune_confirmation()
             + check_argo_graph()
         )
     for failure in failures:

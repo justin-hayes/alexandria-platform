@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import subprocess
 import sys
 import tempfile
@@ -16,35 +15,21 @@ import yaml
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
-from validate_repository import check_rendered_documents
-
-
-ROOT = Path(__file__).resolve().parents[1]
-EXACT_CHART_VERSION = re.compile(
-    r"^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
+from validate_repository import (
+    EXACT_CHART_VERSION,
+    check_rendered_documents,
+    load_documents,
+    yaml_files,
 )
 
 
-def yaml_files(root: Path) -> list[Path]:
-    return sorted(
-        path
-        for path in root.rglob("*")
-        if path.is_file()
-        and path.suffix in {".yaml", ".yml"}
-        and "tests" not in path.parts
-        and ".github/workflows" not in path.as_posix()
-    )
-
-
-def load_documents(path: Path) -> list[dict]:
-    documents = list(yaml.safe_load_all(path.read_text(encoding="utf-8")))
-    return [document for document in documents if document is not None]
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def validate_rendered(path: Path) -> int:
     try:
         documents = load_documents(path)
-    except (OSError, yaml.YAMLError) as error:
+    except (OSError, ValueError, yaml.YAMLError) as error:
         print(f"ERROR: rendered output {path} is invalid YAML: {error}", file=sys.stderr)
         return 2
     failures = check_rendered_documents(documents, str(path))

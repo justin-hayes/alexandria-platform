@@ -32,6 +32,7 @@
       "gateway.networking.k8s.io/v1/Gateway/platform-gateway/shared",
       "tailscale.com/v1alpha1/Connector//gateway-route",
       "tailscale.com/v1alpha1/ProxyClass//gateway-route",
+      "tailscale.com/v1alpha1/ProxyClass//private-dns",
       "v1/ConfigMap/platform-dns/private-dns",
       "v1/Namespace//cert-manager",
       "v1/Namespace//platform-dns",

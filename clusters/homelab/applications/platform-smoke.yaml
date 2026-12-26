@@ -3,6 +3,8 @@ kind: Application
 metadata:
   name: platform-smoke
   namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
   annotations:
     argocd.argoproj.io/sync-options: Prune=confirm
     argocd.argoproj.io/sync-wave: "8"
@@ -20,3 +22,5 @@ spec:
       allowEmpty: false
       prune: true
       selfHeal: true
+    syncOptions:
+      - Prune=confirm
