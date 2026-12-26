@@ -36,6 +36,10 @@ MUTABLE_REFERENCE = re.compile(
 PINNED_ACTION = re.compile(r"uses:\s*[^\s@]+@([0-9a-f]{40})\b")
 DNS_LABEL = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
 REMOTE_KEY_PART = re.compile(r"^[A-Za-z0-9_-]+$")
+GATEWAY_ADDRESS = "192.168.0.240"
+GATEWAY_HOSTNAME = "*.apps.justinhayes.me"
+GATEWAY_CERTIFICATE_SECRET = "wildcard-apps-tls"
+GATEWAY_ACCESS_LABEL = {"alexandria.io/gateway-access": "true"}
 
 
 def report(path: Path, message: str, root: Path = ROOT) -> str:
@@ -412,6 +416,83 @@ def tailscale_document_failures(document: dict) -> list[str]:
     return failures
 
 
+def gateway_document_failures(document: dict) -> list[str]:
+    failures: list[str] = []
+    if document.get("kind") != "Gateway":
+        return failures
+    metadata = document.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    if metadata.get("name") != "shared" or metadata.get("namespace") != "platform-gateway":
+        failures.append("Gateway must be platform-gateway/shared")
+    spec = document.get("spec")
+    spec = spec if isinstance(spec, dict) else {}
+    if spec.get("gatewayClassName") != "cilium":
+        failures.append("Gateway must use gatewayClassName cilium")
+    addresses = spec.get("addresses")
+    expected_address = {"type": "IPAddress", "value": GATEWAY_ADDRESS}
+    if (
+        not isinstance(addresses, list)
+        or len(addresses) != 1
+        or addresses[0] != expected_address
+    ):
+        failures.append(
+            f"Gateway must request only address {GATEWAY_ADDRESS} with type IPAddress"
+        )
+    listeners = spec.get("listeners")
+    if not isinstance(listeners, list) or len(listeners) != 1:
+        failures.append(
+            "Gateway must have exactly one HTTPS listener on port 443 and no other listeners"
+        )
+    else:
+        listener = listeners[0]
+        if not isinstance(listener, dict):
+            failures.append("Gateway listener must be a mapping")
+        else:
+            if listener.get("protocol") != "HTTPS" or listener.get("port") != 443:
+                failures.append(
+                    "Gateway listener must use HTTPS on port 443; port 80 and HTTP are forbidden"
+                )
+            if listener.get("hostname") != GATEWAY_HOSTNAME:
+                failures.append(
+                    f"Gateway listener hostname must be {GATEWAY_HOSTNAME}"
+                )
+            tls = listener.get("tls")
+            tls = tls if isinstance(tls, dict) else {}
+            if tls.get("mode") != "Terminate":
+                failures.append("Gateway listener must terminate TLS")
+            refs = tls.get("certificateRefs")
+            if not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], dict):
+                failures.append(
+                    f"Gateway listener must reference certificate Secret {GATEWAY_CERTIFICATE_SECRET}"
+                )
+            else:
+                ref = refs[0]
+                if (
+                    ref.get("name") != GATEWAY_CERTIFICATE_SECRET
+                    or ref.get("kind", "Secret") != "Secret"
+                    or ref.get("group", "") != ""
+                    or ref.get("namespace", "platform-gateway") != "platform-gateway"
+                ):
+                    failures.append(
+                        f"Gateway listener must reference certificate Secret {GATEWAY_CERTIFICATE_SECRET} in platform-gateway"
+                    )
+            allowed = listener.get("allowedRoutes")
+            allowed = allowed if isinstance(allowed, dict) else {}
+            namespaces = allowed.get("namespaces")
+            namespaces = namespaces if isinstance(namespaces, dict) else {}
+            selector = namespaces.get("selector")
+            selector = selector if isinstance(selector, dict) else {}
+            if (
+                namespaces.get("from") != "Selector"
+                or selector.get("matchLabels") != GATEWAY_ACCESS_LABEL
+                or selector.get("matchExpressions") not in (None, [])
+            ):
+                failures.append(
+                    "Gateway must allow routes only from namespaces with label alexandria.io/gateway-access=true"
+                )
+    return failures
+
+
 def check_rendered_documents(
     documents: Iterable[object], source: str = "rendered"
 ) -> list[str]:
@@ -420,6 +501,8 @@ def check_rendered_documents(
         if not isinstance(document, dict):
             continue
         for message in tailscale_document_failures(document):
+            failures.append(f"{source}: {message}")
+        for message in gateway_document_failures(document):
             failures.append(f"{source}: {message}")
     return failures
 
@@ -434,6 +517,25 @@ def check_tailscale_policy(root: Path = ROOT) -> list[str]:
                 continue
             for message in tailscale_document_failures(document):
                 failures.append(report(path, message, root))
+    return failures
+
+
+def check_gateway_policy(root: Path = ROOT) -> list[str]:
+    failures: list[str] = []
+    gateway_paths: list[Path] = []
+    for path in yaml_files(root):
+        if path.name == "kustomization.yaml":
+            continue
+        for document in load_documents(path):
+            if not isinstance(document, dict) or document.get("kind") != "Gateway":
+                continue
+            gateway_paths.append(path)
+            for message in gateway_document_failures(document):
+                failures.append(report(path, message, root))
+    if len(gateway_paths) > 1:
+        failures.append(
+            report(gateway_paths[1], "only one shared Gateway is permitted", root)
+        )
     return failures
 
 
@@ -965,6 +1067,7 @@ def main() -> int:
             + check_secret_policy()
             + check_certificate_policy()
             + check_tailscale_policy()
+            + check_gateway_policy()
             + check_catalog_paths()
             + check_ownership()
             + check_kustomizations()
@@ -979,6 +1082,7 @@ def main() -> int:
             + check_secret_policy()
             + check_certificate_policy()
             + check_tailscale_policy()
+            + check_gateway_policy()
             + check_catalog_paths()
             + check_ownership()
             + check_kustomizations()
