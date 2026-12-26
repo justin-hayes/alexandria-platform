@@ -9,7 +9,10 @@
     "platform-gateway",
     "tailscale",
     "private-dns",
-    "gateway"
+    "gateway",
+    "tailnet-route",
+    "platform-smoke-boundary",
+    "platform-smoke"
   ],
   "resource_claims": {
     "bootstrap": [
@@ -21,15 +24,23 @@
       "argoproj.io/v1alpha1/Application/argocd/cert-manager-desec-webhook",
       "argoproj.io/v1alpha1/Application/argocd/external-secrets",
       "argoproj.io/v1alpha1/Application/argocd/gateway",
+      "argoproj.io/v1alpha1/Application/argocd/platform-smoke",
+      "argoproj.io/v1alpha1/Application/argocd/platform-smoke-boundary",
       "argoproj.io/v1alpha1/Application/argocd/private-dns",
       "argoproj.io/v1alpha1/Application/argocd/tailscale-operator",
+      "argoproj.io/v1alpha1/Application/argocd/tailnet-route",
       "gateway.networking.k8s.io/v1/Gateway/platform-gateway/shared",
+      "tailscale.com/v1alpha1/Connector//gateway-route",
+      "tailscale.com/v1alpha1/ProxyClass//gateway-route",
       "v1/ConfigMap/platform-dns/private-dns",
       "v1/Namespace//cert-manager",
       "v1/Namespace//platform-dns",
       "v1/Namespace//platform-gateway",
+      "v1/Namespace//platform-smoke",
       "v1/Namespace//tailscale",
-      "v1/Service/platform-dns/private-dns"
+      "v1/Service/platform-dns/private-dns",
+      "v1/Service/platform-smoke/back",
+      "v1/Service/platform-smoke/front"
     ]
   }
 }

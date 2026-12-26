@@ -708,9 +708,114 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
     def test_tailscale_rendered_policy_passes_for_repository(self) -> None:
         self.assertEqual(self.validator.check_tailscale_policy(ROOT), [])
 
+    def test_tailscale_connector_route_policy_passes(self) -> None:
+        self.assertEqual(
+            self.tailscale_policy_failures("tailscale-connector.yaml"), []
+        )
+
+    def tailscale_policy_failures(self, fixture_name: str) -> list[str]:
+        target = self.tmp / "components/tailnet-route" / "connector.yaml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            (FIXTURES / fixture_name).read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        return self.validator.check_tailscale_policy(self.tmp)
+
+    def test_tailscale_connector_other_routes_are_rejected(self) -> None:
+        for fixture in (
+            "tailscale-connector-wide-route.yaml",
+            "tailscale-connector-multiple-routes.yaml",
+        ):
+            with self.subTest(fixture=fixture):
+                joined = "\n".join(self.tailscale_policy_failures(fixture))
+                self.assertIn(
+                    "Tailscale Connector must advertise only 192.168.0.240/32",
+                    joined,
+                )
+
+    def test_tailscale_connector_without_route_is_rejected(self) -> None:
+        document = self.load_fixture("tailscale-connector.yaml")
+        document["spec"] = {"replicas": 2, "tags": ["tag:alexandria-platform"]}
+        joined = "\n".join(
+            self.validator.check_rendered_documents([document], "fixture")
+        )
+        self.assertIn(
+            "Tailscale Connector must advertise only 192.168.0.240/32", joined
+        )
+
+    def test_tailscale_connector_exit_node_is_rejected(self) -> None:
+        document = self.load_fixture("tailscale-connector.yaml")
+        document["spec"]["exitNode"] = True
+        joined = "\n".join(
+            self.validator.check_rendered_documents([document], "fixture")
+        )
+        self.assertIn(
+            "Tailscale Connector must not configure an exit node", joined
+        )
+
+    def test_validate_repository_all_fails_on_wide_route_fixture(self) -> None:
+        root = self.tmp / "repo"
+        (root / "scripts").mkdir(parents=True)
+        (root / "scripts/validate_repository.py").write_text(
+            SCRIPT.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (root / "validation").mkdir()
+        (root / "validation/schema-policy.json").write_text(
+            (ROOT / "validation/schema-policy.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (root / "validation/catalog.json").write_text(
+            json.dumps(
+                {
+                    "roots": [],
+                    "lifecycle_units": [],
+                    "workload_bindings": [],
+                    "applications": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (root / "validation/ownership.json").write_text(
+            json.dumps(
+                {
+                    "bootstrap": ["test"],
+                    "reconciled": [],
+                    "resource_claims": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        target = root / "components/tailnet-route/connector.yaml"
+        target.parent.mkdir(parents=True)
+        target.write_text(
+            (FIXTURES / "tailscale-connector-wide-route.yaml").read_text(
+                encoding="utf-8"
+            ),
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [sys.executable, str(root / "scripts/validate_repository.py"), "all"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "Tailscale Connector must advertise only 192.168.0.240/32",
+            result.stderr,
+        )
+
     def test_tailscale_forbidden_rendered_resources_are_rejected(self) -> None:
         cases = (
-            ("tailscale-connector.yaml", "Tailscale Connector is forbidden"),
+            (
+                "tailscale-connector-wide-route.yaml",
+                "must advertise only 192.168.0.240/32",
+            ),
+            (
+                "tailscale-connector-multiple-routes.yaml",
+                "must advertise only 192.168.0.240/32",
+            ),
             ("tailscale-ingress.yaml", "Tailscale Ingress is forbidden"),
             (
                 "tailscale-oauth-secret.yaml",
@@ -724,6 +829,21 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     self.validator.check_rendered_documents([document], fixture)
                 )
                 self.assertIn(expected, joined)
+        ingress = self.load_fixture("tailscale-ingress.yaml")
+        ingress["spec"] = {"rules": []}
+        ingress["metadata"]["annotations"] = {
+            "kubernetes.io/ingress.class": "tailscale"
+        }
+        joined = "\n".join(
+            self.validator.check_rendered_documents([ingress], "fixture")
+        )
+        self.assertIn("Tailscale Ingress is forbidden", joined)
+
+    def test_tailscale_connector_is_accepted_when_rendered(self) -> None:
+        document = self.load_fixture("tailscale-connector.yaml")
+        self.assertEqual(
+            self.validator.check_rendered_documents([document], "fixture"), []
+        )
 
     def test_tailscale_crd_is_not_a_connector_resource(self) -> None:
         crd = {
@@ -989,6 +1109,575 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             {"group": "tailscale.com", "kind": "ProxyGroup"},
             project["spec"]["clusterResourceWhitelist"],
         )
+        self.assertIn(
+            {"group": "tailscale.com", "kind": "Connector"},
+            project["spec"]["clusterResourceWhitelist"],
+        )
+        self.assertIn(
+            {"group": "tailscale.com", "kind": "ProxyClass"},
+            project["spec"]["clusterResourceWhitelist"],
+        )
+
+    def test_tailnet_route_package_declares_connector_and_spread(self) -> None:
+        application = yaml.safe_load(
+            (
+                ROOT / "clusters/homelab/applications/tailnet-route.yaml"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(application["metadata"]["name"], "tailnet-route")
+        self.assertEqual(application["metadata"]["namespace"], "argocd")
+        self.assertEqual(
+            application["metadata"]["annotations"],
+            {
+                "argocd.argoproj.io/sync-options": "Prune=confirm",
+                "argocd.argoproj.io/sync-wave": "6",
+            },
+        )
+        self.assertEqual(application["spec"]["project"], "platform")
+        self.assertEqual(
+            application["spec"]["source"],
+            {
+                "repoURL": PLATFORM_REPO_URL,
+                "targetRevision": "main",
+                "path": "components/tailnet-route",
+            },
+        )
+        self.assertNotIn("sources", application["spec"])
+        self.assertEqual(
+            application["spec"]["destination"],
+            {
+                "server": "https://kubernetes.default.svc",
+                "namespace": "tailscale",
+            },
+        )
+
+        connector = yaml.safe_load(
+            (ROOT / "components/tailnet-route/connector.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(connector["apiVersion"], "tailscale.com/v1alpha1")
+        self.assertEqual(connector["kind"], "Connector")
+        self.assertEqual(connector["metadata"], {"name": "gateway-route"})
+        self.assertEqual(
+            connector["spec"],
+            {
+                "replicas": 2,
+                "hostnamePrefix": "gateway-route",
+                "tags": ["tag:alexandria-platform"],
+                "proxyClass": "gateway-route",
+                "subnetRouter": {
+                    "advertiseRoutes": ["192.168.0.240/32"]
+                },
+            },
+        )
+
+        proxy_class = yaml.safe_load(
+            (ROOT / "components/tailnet-route/proxyclass.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(proxy_class["apiVersion"], "tailscale.com/v1alpha1")
+        self.assertEqual(proxy_class["kind"], "ProxyClass")
+        self.assertEqual(proxy_class["metadata"], {"name": "gateway-route"})
+        self.assertEqual(
+            proxy_class["spec"],
+            {
+                "statefulSet": {
+                    "pod": {
+                        "affinity": {
+                            "podAntiAffinity": {
+                                "requiredDuringSchedulingIgnoredDuringExecution": [
+                                    {
+                                        "labelSelector": {
+                                            "matchLabels": {
+                                                "tailscale.com/parent-resource": "gateway-route",
+                                                "tailscale.com/parent-resource-type": "connector",
+                                            }
+                                        },
+                                        "topologyKey": "kubernetes.io/hostname",
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            },
+        )
+
+        result = subprocess.run(
+            ["kubectl", "kustomize", "components/tailnet-route"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        documents = [
+            document
+            for document in yaml.safe_load_all(result.stdout)
+            if document is not None
+        ]
+        self.assertEqual(
+            [(document["kind"], document["metadata"]["name"]) for document in documents],
+            [
+                ("Connector", "gateway-route"),
+                ("ProxyClass", "gateway-route"),
+            ],
+        )
+        self.assertNotIn("Ingress", {document["kind"] for document in documents})
+
+    def test_platform_smoke_workload_policy_passes_for_repository(self) -> None:
+        self.assertEqual(self.validator.check_workload_policy(ROOT), [])
+
+    def render_component(self, path: str) -> list[dict]:
+        result = subprocess.run(
+            ["kubectl", "kustomize", path],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return [
+            document
+            for document in yaml.safe_load_all(result.stdout)
+            if document is not None
+        ]
+
+    def test_platform_smoke_boundary_package_declares_exact_guardrails(self) -> None:
+        documents = self.render_component("components/platform-smoke-boundary")
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        self.assertEqual(
+            {(kind, name) for kind, name in by_kind_name},
+            {
+                ("Namespace", "platform-smoke"),
+                ("ResourceQuota", "platform-smoke"),
+                ("LimitRange", "platform-smoke"),
+                ("ServiceAccount", "platform-smoke"),
+                ("CiliumNetworkPolicy", "default-deny"),
+                ("CiliumNetworkPolicy", "allow-gateway-to-front"),
+                ("CiliumNetworkPolicy", "allow-front-egress-to-back"),
+                ("CiliumNetworkPolicy", "allow-back-ingress-from-front"),
+                ("CiliumNetworkPolicy", "allow-dns-egress"),
+            },
+        )
+        namespace = by_kind_name[("Namespace", "platform-smoke")]
+        self.assertEqual(
+            namespace["metadata"]["labels"],
+            {
+                "alexandria.io/tenancy": "platform",
+                "alexandria.io/workload": "platform-smoke",
+                "alexandria.io/lifecycle": "active",
+                "alexandria.io/gateway-access": "true",
+                "pod-security.kubernetes.io/enforce": "restricted",
+                "pod-security.kubernetes.io/enforce-version": "v1.36",
+                "pod-security.kubernetes.io/audit": "restricted",
+                "pod-security.kubernetes.io/audit-version": "v1.36",
+                "pod-security.kubernetes.io/warn": "restricted",
+                "pod-security.kubernetes.io/warn-version": "v1.36",
+            },
+        )
+        quota = by_kind_name[("ResourceQuota", "platform-smoke")]
+        self.assertEqual(quota["metadata"]["namespace"], "platform-smoke")
+        self.assertEqual(
+            quota["spec"]["hard"],
+            {
+                "pods": "3",
+                "services": "2",
+                "persistentvolumeclaims": "0",
+                "requests.cpu": "250m",
+                "requests.memory": "256Mi",
+                "limits.cpu": "500m",
+                "limits.memory": "512Mi",
+            },
+        )
+        limit_range = by_kind_name[("LimitRange", "platform-smoke")]
+        self.assertEqual(limit_range["metadata"]["namespace"], "platform-smoke")
+        self.assertEqual(
+            limit_range["spec"]["limits"],
+            [
+                {
+                    "type": "Container",
+                    "defaultRequest": {"cpu": "125m", "memory": "128Mi"},
+                    "default": {"cpu": "250m", "memory": "256Mi"},
+                    "max": {"cpu": "250m", "memory": "256Mi"},
+                }
+            ],
+        )
+        service_account = by_kind_name[("ServiceAccount", "platform-smoke")]
+        self.assertEqual(service_account["metadata"]["namespace"], "platform-smoke")
+        self.assertIs(service_account["automountServiceAccountToken"], False)
+        self.assertEqual(
+            by_kind_name[("CiliumNetworkPolicy", "default-deny")]["spec"],
+            {"endpointSelector": {}, "ingress": [{}], "egress": [{}]},
+        )
+        self.assertEqual(
+            by_kind_name[("CiliumNetworkPolicy", "allow-gateway-to-front")]["spec"],
+            {
+                "endpointSelector": {
+                    "matchLabels": {"app.kubernetes.io/component": "front"}
+                },
+                "ingress": [
+                    {
+                        "fromEntities": ["ingress"],
+                        "toPorts": [
+                            {"ports": [{"port": "8080", "protocol": "TCP"}]}
+                        ],
+                    }
+                ],
+            },
+        )
+        self.assertEqual(
+            by_kind_name[("CiliumNetworkPolicy", "allow-front-egress-to-back")][
+                "spec"
+            ],
+            {
+                "endpointSelector": {
+                    "matchLabels": {"app.kubernetes.io/component": "front"}
+                },
+                "egress": [
+                    {
+                        "toEndpoints": [
+                            {
+                                "matchLabels": {
+                                    "app.kubernetes.io/component": "back"
+                                }
+                            }
+                        ],
+                        "toPorts": [
+                            {"ports": [{"port": "8080", "protocol": "TCP"}]}
+                        ],
+                    }
+                ],
+            },
+        )
+        self.assertEqual(
+            by_kind_name[("CiliumNetworkPolicy", "allow-back-ingress-from-front")][
+                "spec"
+            ],
+            {
+                "endpointSelector": {
+                    "matchLabels": {"app.kubernetes.io/component": "back"}
+                },
+                "ingress": [
+                    {
+                        "fromEndpoints": [
+                            {
+                                "matchLabels": {
+                                    "app.kubernetes.io/component": "front"
+                                }
+                            }
+                        ],
+                        "toPorts": [
+                            {"ports": [{"port": "8080", "protocol": "TCP"}]}
+                        ],
+                    }
+                ],
+            },
+        )
+        self.assertEqual(
+            by_kind_name[("CiliumNetworkPolicy", "allow-dns-egress")]["spec"],
+            {
+                "endpointSelector": {},
+                "egress": [
+                    {
+                        "toEndpoints": [
+                            {
+                                "matchLabels": {
+                                    "k8s:io.kubernetes.pod.namespace": "kube-system",
+                                    "k8s-app": "kube-dns",
+                                }
+                            }
+                        ],
+                        "toPorts": [
+                            {
+                                "ports": [
+                                    {"port": "53", "protocol": "UDP"},
+                                    {"port": "53", "protocol": "TCP"},
+                                ]
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+        self.assertNotIn("NetworkPolicy", {document["kind"] for document in documents})
+        self.assertNotIn(
+            "PersistentVolumeClaim", {document["kind"] for document in documents}
+        )
+
+    def test_platform_smoke_workload_package_declares_pinned_agnhost_spread_and_route(
+        self,
+    ) -> None:
+        documents = self.render_component("components/platform-smoke")
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        self.assertEqual(
+            set(by_kind_name),
+            {
+                ("Deployment", "front"),
+                ("Deployment", "back"),
+                ("Service", "front"),
+                ("Service", "back"),
+                ("HTTPRoute", "smoke"),
+            },
+        )
+        expected_image = (
+            "registry.k8s.io/e2e-test-images/agnhost:2.53@"
+            "sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85"
+        )
+        for component in ("front", "back"):
+            deployment = by_kind_name[("Deployment", component)]
+            self.assertEqual(deployment["metadata"]["namespace"], "platform-smoke")
+            self.assertEqual(deployment["spec"]["replicas"], 1)
+            template = deployment["spec"]["template"]
+            self.assertEqual(
+                template["metadata"]["labels"],
+                {
+                    "app.kubernetes.io/name": "platform-smoke",
+                    "app.kubernetes.io/component": component,
+                    "alexandria.io/workload": "platform-smoke",
+                },
+            )
+            pod_spec = template["spec"]
+            self.assertEqual(pod_spec["serviceAccountName"], "platform-smoke")
+            self.assertIs(pod_spec["automountServiceAccountToken"], False)
+            self.assertNotIn("hostNetwork", pod_spec)
+            pod_security = pod_spec["securityContext"]
+            self.assertIs(pod_security["runAsNonRoot"], True)
+            self.assertEqual(
+                pod_security["seccompProfile"], {"type": "RuntimeDefault"}
+            )
+            affinity = pod_spec["affinity"]["podAntiAffinity"][
+                "requiredDuringSchedulingIgnoredDuringExecution"
+            ]
+            self.assertEqual(
+                affinity,
+                [
+                    {
+                        "labelSelector": {
+                            "matchLabels": {
+                                "alexandria.io/workload": "platform-smoke"
+                            }
+                        },
+                        "topologyKey": "kubernetes.io/hostname",
+                    }
+                ],
+            )
+            containers = pod_spec["containers"]
+            self.assertEqual(len(containers), 1)
+            container = containers[0]
+            self.assertEqual(container["image"], expected_image)
+            self.assertEqual(container["command"], ["/agnhost"])
+            self.assertEqual(
+                container["args"],
+                ["netexec", "--http-port=8080", "--udp-port=8081"],
+            )
+            self.assertEqual(
+                container["ports"],
+                [{"name": "http", "containerPort": 8080, "protocol": "TCP"}],
+            )
+            self.assertEqual(
+                container["readinessProbe"]["httpGet"],
+                {"path": "/readyz", "port": "http"},
+            )
+            self.assertEqual(
+                container["livenessProbe"]["httpGet"],
+                {"path": "/healthz", "port": "http"},
+            )
+            self.assertEqual(
+                container["resources"],
+                {
+                    "requests": {"cpu": "125m", "memory": "128Mi"},
+                    "limits": {"cpu": "250m", "memory": "256Mi"},
+                },
+            )
+            security = container["securityContext"]
+            self.assertNotIn("privileged", security)
+            self.assertIs(security["allowPrivilegeEscalation"], False)
+            self.assertEqual(security["capabilities"], {"drop": ["ALL"]})
+            service = by_kind_name[("Service", component)]
+            self.assertEqual(service["metadata"]["namespace"], "platform-smoke")
+            self.assertEqual(
+                service["spec"]["selector"],
+                {
+                    "app.kubernetes.io/name": "platform-smoke",
+                    "app.kubernetes.io/component": component,
+                },
+            )
+            self.assertEqual(
+                service["spec"]["ports"],
+                [
+                    {
+                        "name": "http",
+                        "port": 8080,
+                        "targetPort": "http",
+                        "protocol": "TCP",
+                    }
+                ],
+            )
+        route = by_kind_name[("HTTPRoute", "smoke")]
+        self.assertEqual(route["metadata"]["namespace"], "platform-smoke")
+        self.assertEqual(
+            route["spec"],
+            {
+                "parentRefs": [
+                    {
+                        "group": "gateway.networking.k8s.io",
+                        "kind": "Gateway",
+                        "name": "shared",
+                        "namespace": "platform-gateway",
+                    }
+                ],
+                "hostnames": ["smoke.apps.justinhayes.me"],
+                "rules": [
+                    {
+                        "matches": [
+                            {
+                                "path": {
+                                    "type": "PathPrefix",
+                                    "value": "/dial",
+                                }
+                            }
+                        ],
+                        "backendRefs": [
+                            {
+                                "group": "",
+                                "kind": "Service",
+                                "name": "front",
+                                "port": 8080,
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+        self.assertNotIn(
+            "PersistentVolumeClaim", {document["kind"] for document in documents}
+        )
+
+    def test_platform_smoke_applications_are_ordered_after_catalog(self) -> None:
+        expected = {
+            "platform-smoke-boundary": (
+                "7",
+                "components/platform-smoke-boundary",
+            ),
+            "platform-smoke": ("8", "components/platform-smoke"),
+        }
+        for name, (wave, path) in expected.items():
+            application = yaml.safe_load(
+                (
+                    ROOT / f"clusters/homelab/applications/{name}.yaml"
+                ).read_text(encoding="utf-8")
+            )
+            self.assertEqual(application["metadata"]["name"], name)
+            self.assertEqual(application["metadata"]["namespace"], "argocd")
+            self.assertEqual(
+                application["metadata"]["annotations"],
+                {
+                    "argocd.argoproj.io/sync-options": "Prune=confirm",
+                    "argocd.argoproj.io/sync-wave": wave,
+                },
+            )
+            self.assertEqual(application["spec"]["project"], "platform")
+            self.assertEqual(
+                application["spec"]["source"],
+                {
+                    "repoURL": PLATFORM_REPO_URL,
+                    "targetRevision": "main",
+                    "path": path,
+                },
+            )
+            self.assertEqual(
+                application["spec"]["destination"],
+                {
+                    "server": "https://kubernetes.default.svc",
+                    "namespace": "platform-smoke",
+                },
+            )
+            self.assertEqual(
+                application["spec"]["syncPolicy"]["automated"],
+                {"allowEmpty": False, "prune": True, "selfHeal": True},
+            )
+
+    def test_platform_project_allows_platform_smoke_destination_and_kinds(
+        self,
+    ) -> None:
+        project = next(
+            document
+            for document in yaml.safe_load_all(
+                (
+                    ROOT / "clusters/homelab/bootstrap/projects.yaml"
+                ).read_text(encoding="utf-8")
+            )
+            if isinstance(document, dict)
+            and document["metadata"]["name"] == "platform"
+        )
+        self.assertIn(
+            {"namespace": "platform-smoke", "server": "https://kubernetes.default.svc"},
+            project["spec"]["destinations"],
+        )
+        kinds = project["spec"]["namespaceResourceWhitelist"]
+        for expected in (
+            {"group": "", "kind": "ResourceQuota"},
+            {"group": "", "kind": "LimitRange"},
+            {"group": "", "kind": "ServiceAccount"},
+            {"group": "", "kind": "Service"},
+            {"group": "apps", "kind": "Deployment"},
+            {"group": "cilium.io", "kind": "CiliumNetworkPolicy"},
+            {"group": "gateway.networking.k8s.io", "kind": "HTTPRoute"},
+        ):
+            self.assertIn(expected, kinds)
+        self.assertNotIn({"group": "", "kind": "PersistentVolumeClaim"}, kinds)
+
+    def test_platform_smoke_negative_fixtures_are_rejected(self) -> None:
+        cases = (
+            (
+                "platform-smoke-privileged.yaml",
+                "must not run privileged",
+            ),
+            (
+                "platform-smoke-pvc.yaml",
+                "PersistentVolumeClaims are forbidden in platform-smoke",
+            ),
+            (
+                "platform-smoke-wrong-labels.yaml",
+                "labels must match WORKLOAD-02 exactly",
+            ),
+            (
+                "platform-smoke-quota.yaml",
+                "ResourceQuota platform-smoke hard limits differ: persistentvolumeclaims",
+            ),
+            (
+                "platform-smoke-policy-broad.yaml",
+                "must not allow any outbound entity",
+            ),
+            (
+                "platform-smoke-policy-egress.yaml",
+                "toEndpoints may select only kube-system, platform-smoke pods",
+            ),
+            (
+                "platform-smoke-wrong-route.yaml",
+                "HTTPRoute must serve only smoke.apps.justinhayes.me",
+            ),
+        )
+        for fixture, expected in cases:
+            with self.subTest(fixture=fixture):
+                root = self.tmp / fixture.replace(".yaml", "")
+                target = root / "components/platform-smoke" / fixture
+                target.parent.mkdir(parents=True)
+                target.write_text(
+                    (FIXTURES / fixture).read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+                joined = "\n".join(self.validator.check_workload_policy(root))
+                self.assertIn(expected, joined)
 
     def test_secret_scan_skips_tests_fixtures(self) -> None:
         fixture = self.tmp / "tests/fixtures/policies/leak.txt"

@@ -2,10 +2,37 @@
   "schemas": {
     "v1/ConfigMap": ["metadata.name", "metadata.namespace"],
     "v1/Namespace": ["metadata.name"],
+    "v1/ServiceAccount": [
+      "metadata.name",
+      "metadata.namespace",
+      "automountServiceAccountToken"
+    ],
+    "v1/ResourceQuota": [
+      "metadata.name",
+      "metadata.namespace",
+      "spec.hard"
+    ],
+    "v1/LimitRange": [
+      "metadata.name",
+      "metadata.namespace",
+      "spec.limits"
+    ],
     "v1/Service": [
       "metadata.name",
       "metadata.namespace",
       "spec.ports"
+    ],
+    "gateway.networking.k8s.io/v1/HTTPRoute": [
+      "metadata.name",
+      "metadata.namespace",
+      "spec.parentRefs",
+      "spec.hostnames",
+      "spec.rules"
+    ],
+    "cilium.io/v2/CiliumNetworkPolicy": [
+      "metadata.name",
+      "metadata.namespace",
+      "spec.endpointSelector"
     ],
     "apps/v1/Deployment": [
       "metadata.name",
@@ -20,6 +47,18 @@
       "spec.type",
       "spec.replicas",
       "spec.tags"
+    ],
+    "tailscale.com/v1alpha1/Connector": [
+      "metadata.name",
+      "spec.replicas",
+      "spec.hostnamePrefix",
+      "spec.tags",
+      "spec.proxyClass",
+      "spec.subnetRouter.advertiseRoutes"
+    ],
+    "tailscale.com/v1alpha1/ProxyClass": [
+      "metadata.name",
+      "spec.statefulSet.pod.affinity.podAntiAffinity"
     ],
     "gateway.networking.k8s.io/v1/Gateway": [
       "metadata.name",

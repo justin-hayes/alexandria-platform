@@ -1,0 +1,22 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: platform-smoke-boundary
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=confirm
+    argocd.argoproj.io/sync-wave: "7"
+spec:
+  project: platform
+  source:
+    repoURL: https://github.com/justin-hayes/alexandria-platform.git
+    targetRevision: main
+    path: components/platform-smoke-boundary
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: platform-smoke
+  syncPolicy:
+    automated:
+      allowEmpty: false
+      prune: true
+      selfHeal: true

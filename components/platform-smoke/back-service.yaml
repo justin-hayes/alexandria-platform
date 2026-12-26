@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: back
+  namespace: platform-smoke
+  labels:
+    app.kubernetes.io/name: platform-smoke
+    app.kubernetes.io/component: back
+    alexandria.io/workload: platform-smoke
+spec:
+  selector:
+    app.kubernetes.io/name: platform-smoke
+    app.kubernetes.io/component: back
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP

@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: platform-smoke
+  namespace: platform-smoke
+spec:
+  hard:
+    pods: "3"
+    services: "2"
+    persistentvolumeclaims: "0"
+    requests.cpu: "250m"
+    requests.memory: "256Mi"
+    limits.cpu: "500m"
+    limits.memory: "512Mi"

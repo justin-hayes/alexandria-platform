@@ -9,7 +9,10 @@
     "tailscale",
     "platform-gateway",
     "private-dns",
-    "gateway"
+    "gateway",
+    "tailnet-route",
+    "platform-smoke-boundary",
+    "platform-smoke"
   ],
   "workload_bindings": [],
   "applications": [
@@ -74,6 +77,27 @@
       "project": "platform",
       "namespace": "platform-gateway",
       "wave": 5
+    },
+    {
+      "name": "tailnet-route",
+      "path": "components/tailnet-route",
+      "project": "platform",
+      "namespace": "tailscale",
+      "wave": 6
+    },
+    {
+      "name": "platform-smoke-boundary",
+      "path": "components/platform-smoke-boundary",
+      "project": "platform",
+      "namespace": "platform-smoke",
+      "wave": 7
+    },
+    {
+      "name": "platform-smoke",
+      "path": "components/platform-smoke",
+      "project": "platform",
+      "namespace": "platform-smoke",
+      "wave": 8
     }
   ]
 }
