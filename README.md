@@ -109,7 +109,9 @@ confirmation at the resource boundary.
 
 The pull-request gate requires Python 3.13, PyYAML 6.0.2, Helm 3.18.4, Go
 1.26.6 for the pinned Kubeconform validator, gitleaks 8.30.1, and a `kubectl`
-client with Kustomize support:
+client with Kustomize support. Install gitleaks from its Linux x64 GitHub
+release archive after checking SHA-256
+`551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb`:
 
 ```bash
 python3 -m pip install pyyaml==6.0.2
