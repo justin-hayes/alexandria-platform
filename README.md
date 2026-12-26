@@ -110,7 +110,8 @@ cluster-scoped, so neither carries a namespace; the Application's destination
 remains `tailscale`, where the operator creates the Connector StatefulSet. The
 `platform` AppProject allows both cluster-scoped kinds. Repository checks
 reject any `Connector` that advertises a route other than exactly
-`192.168.0.240/32`, and any Tailscale `Ingress`.
+`192.168.0.240/32`, configures an exit node or app connector, and any Tailscale
+`Ingress`.
 
 The catalog deliberately has no ApplicationSet, directory generator, recursive
 hierarchy, speculative environment overlay, or mutable package reference.

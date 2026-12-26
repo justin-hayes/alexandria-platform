@@ -742,6 +742,69 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "Tailscale Connector must advertise only 192.168.0.240/32", joined
         )
 
+    def test_tailscale_connector_exit_node_is_rejected(self) -> None:
+        document = self.load_fixture("tailscale-connector.yaml")
+        document["spec"]["exitNode"] = True
+        joined = "\n".join(
+            self.validator.check_rendered_documents([document], "fixture")
+        )
+        self.assertIn(
+            "Tailscale Connector must not configure an exit node", joined
+        )
+
+    def test_validate_repository_all_fails_on_wide_route_fixture(self) -> None:
+        root = self.tmp / "repo"
+        (root / "scripts").mkdir(parents=True)
+        (root / "scripts/validate_repository.py").write_text(
+            SCRIPT.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (root / "validation").mkdir()
+        (root / "validation/schema-policy.json").write_text(
+            (ROOT / "validation/schema-policy.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (root / "validation/catalog.json").write_text(
+            json.dumps(
+                {
+                    "roots": [],
+                    "lifecycle_units": [],
+                    "workload_bindings": [],
+                    "applications": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (root / "validation/ownership.json").write_text(
+            json.dumps(
+                {
+                    "bootstrap": ["test"],
+                    "reconciled": [],
+                    "resource_claims": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        target = root / "components/tailnet-route/connector.yaml"
+        target.parent.mkdir(parents=True)
+        target.write_text(
+            (FIXTURES / "tailscale-connector-wide-route.yaml").read_text(
+                encoding="utf-8"
+            ),
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [sys.executable, str(root / "scripts/validate_repository.py"), "all"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "Tailscale Connector must advertise only 192.168.0.240/32",
+            result.stderr,
+        )
+
     def test_tailscale_forbidden_rendered_resources_are_rejected(self) -> None:
         cases = (
             (

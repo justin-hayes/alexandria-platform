@@ -379,6 +379,7 @@ def check_certificate_policy(root: Path = ROOT) -> list[str]:
 
 
 def _check_connector_routes(spec: dict) -> list[str]:
+    failures: list[str] = []
     subnet_router = spec.get("subnetRouter")
     subnet_router = subnet_router if isinstance(subnet_router, dict) else {}
     routes = subnet_router.get("advertiseRoutes")
@@ -388,10 +389,12 @@ def _check_connector_routes(spec: dict) -> list[str]:
         or routes != [CONNECTOR_ALLOWED_ROUTE]
         or spec.get("appConnector") is not None
     ):
-        return [
+        failures.append(
             f"Tailscale Connector must advertise only {CONNECTOR_ALLOWED_ROUTE}"
-        ]
-    return []
+        )
+    if spec.get("exitNode") is True:
+        failures.append("Tailscale Connector must not configure an exit node")
+    return failures
 
 
 def tailscale_document_failures(document: dict) -> list[str]:
