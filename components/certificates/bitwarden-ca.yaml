@@ -3,6 +3,8 @@ kind: Issuer
 metadata:
   name: bitwarden-selfsigned
   namespace: external-secrets
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
 spec:
   selfSigned: {}
 ---
@@ -11,6 +13,9 @@ kind: Certificate
 metadata:
   name: bitwarden-ca
   namespace: external-secrets
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=confirm
+    argocd.argoproj.io/sync-wave: "1"
 spec:
   isCA: true
   commonName: bitwarden-ca
@@ -29,6 +34,8 @@ kind: Issuer
 metadata:
   name: bitwarden-ca
   namespace: external-secrets
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
 spec:
   ca:
     secretName: bitwarden-ca

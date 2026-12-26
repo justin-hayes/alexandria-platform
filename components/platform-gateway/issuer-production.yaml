@@ -3,6 +3,8 @@ kind: Issuer
 metadata:
   name: letsencrypt-production
   namespace: platform-gateway
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
 spec:
   acme:
     server: https://acme-v02.api.letsencrypt.org/directory

@@ -16,8 +16,9 @@ spec:
     - smoke.apps.justinhayes.me
   rules:
     - matches:
-        - path:
-            type: PathPrefix
+        - method: GET
+          path:
+            type: Exact
             value: /dial
       backendRefs:
         - group: ""

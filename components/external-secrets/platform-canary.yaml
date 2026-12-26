@@ -3,6 +3,8 @@ kind: ExternalSecret
 metadata:
   name: platform-canary
   namespace: external-secrets
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
 spec:
   refreshInterval: 1h0m0s
   refreshPolicy: Periodic

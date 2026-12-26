@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Render every catalog Helm chart and local Kustomize source for schema checks."""
+"""Render catalog roots, Helm charts and local Kustomize sources for schema checks."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import re
 import subprocess
 import sys
 import tempfile
@@ -16,46 +15,45 @@ import yaml
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
-from validate_repository import check_rendered_documents
-
-
-ROOT = Path(__file__).resolve().parents[1]
-EXACT_CHART_VERSION = re.compile(
-    r"^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
+from crd_schemas import extract_crd_schemas, write_schemas
+from validate_repository import (
+    EXACT_CHART_VERSION,
+    check_argo_graph,
+    check_rendered_documents,
+    check_rendered_ownership,
+    check_rendered_set,
+    load_documents,
+    reachable_yaml_files,
+    source_option_failures,
+    yaml_files,
 )
 
 
-def yaml_files(root: Path) -> list[Path]:
-    return sorted(
-        path
-        for path in root.rglob("*")
-        if path.is_file()
-        and path.suffix in {".yaml", ".yml"}
-        and "tests" not in path.parts
-        and ".github/workflows" not in path.as_posix()
-    )
+ROOT = Path(__file__).resolve().parents[1]
 
 
-def load_documents(path: Path) -> list[dict]:
-    documents = list(yaml.safe_load_all(path.read_text(encoding="utf-8")))
-    return [document for document in documents if document is not None]
-
-
-def validate_rendered(path: Path) -> int:
+def validate_rendered(
+    path: Path, *, require_prune: bool = True
+) -> tuple[int, list[dict]]:
     try:
         documents = load_documents(path)
-    except (OSError, yaml.YAMLError) as error:
+    except (OSError, ValueError, yaml.YAMLError) as error:
         print(f"ERROR: rendered output {path} is invalid YAML: {error}", file=sys.stderr)
-        return 2
-    failures = check_rendered_documents(documents, str(path))
+        return 2, []
+    failures = check_rendered_documents(
+        documents, str(path), require_prune=require_prune
+    )
     for failure in failures:
         print(f"ERROR: {failure}", file=sys.stderr)
-    return 2 if failures else 0
+    return (2 if failures else 0), documents
 
 
-def applications(root: Path) -> dict[str, dict]:
+def applications(root: Path, catalog: dict) -> dict[str, dict]:
+    reachable = reachable_yaml_files(root, catalog)
     found: dict[str, dict] = {}
     for path in yaml_files(root):
+        if path.resolve() not in reachable:
+            continue
         for document in load_documents(path):
             if not isinstance(document, dict) or document.get("kind") != "Application":
                 continue
@@ -70,13 +68,74 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     output = args.output.resolve()
+    catalog_output = output / "catalog"
     helm_output = output / "helm"
     kustomize_output = output / "kustomize"
-    helm_output.mkdir(parents=True, exist_ok=True)
-    kustomize_output.mkdir(parents=True, exist_ok=True)
+    schema_output = output / "crd-schemas"
+    for directory in (catalog_output, helm_output, kustomize_output, schema_output):
+        directory.mkdir(parents=True, exist_ok=True)
+    graph_failures = check_argo_graph(ROOT)
+    if graph_failures:
+        for failure in graph_failures:
+            print(f"ERROR: {failure}", file=sys.stderr)
+        return 2
     catalog = json.loads((ROOT / "validation/catalog.json").read_text(encoding="utf-8"))
-    documents = applications(ROOT)
+    documents = applications(ROOT, catalog)
     rendered: list[Path] = []
+    all_catalog_docs: list[dict] = []
+    all_child_docs: list[dict] = []
+    crd_schemas: dict[str, dict] = {}
+
+    for relative in catalog.get("roots", []):
+        if not isinstance(relative, str):
+            print(f"ERROR: catalog root {relative!r} is malformed", file=sys.stderr)
+            return 2
+        result = subprocess.run(
+            ["kubectl", "kustomize", relative],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            print(
+                f"ERROR: kubectl kustomize failed for root {relative!r}: {result.stderr.strip()}",
+                file=sys.stderr,
+            )
+            return 2
+        target = catalog_output / f"{Path(relative).name}.yaml"
+        target.write_text(result.stdout, encoding="utf-8")
+        status, docs = validate_rendered(target, require_prune=True)
+        if status != 0:
+            return 2
+        failures = check_rendered_set(docs, str(target), require_prune=True)
+        for failure in failures:
+            print(f"ERROR: {failure}", file=sys.stderr)
+        if failures:
+            return 2
+        all_catalog_docs.extend(docs)
+        rendered.append(target)
+        print(target)
+
+    rendered_catalog_apps = {
+        document.get("metadata", {}).get("name")
+        for document in all_catalog_docs
+        if isinstance(document, dict)
+        and document.get("kind") == "Application"
+        and isinstance(document.get("metadata"), dict)
+    }
+    expected_names = {
+        entry["name"]
+        for entry in catalog.get("applications", [])
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+    }
+    if rendered_catalog_apps != expected_names:
+        print(
+            "ERROR: rendered catalog Applications do not match validation/catalog.json",
+            file=sys.stderr,
+        )
+        return 2
+
     for entry in catalog.get("applications", []):
         if not isinstance(entry, dict):
             continue
@@ -84,6 +143,59 @@ def main() -> int:
         local_path = entry.get("path")
         if not isinstance(name, str) or not isinstance(local_path, str):
             print(f"ERROR: catalog application {entry!r} is malformed", file=sys.stderr)
+            return 2
+        application = documents.get(name)
+        if not isinstance(application, dict):
+            print(f"ERROR: Application {name!r} is missing or unreachable", file=sys.stderr)
+            return 2
+        spec = application.get("spec")
+        if not isinstance(spec, dict):
+            print(f"ERROR: Application {name!r} spec is malformed", file=sys.stderr)
+            return 2
+        chart_source: dict | None = None
+        local_source: object
+        if "sources" in spec:
+            sources = spec.get("sources")
+            if not isinstance(sources, list):
+                print(f"ERROR: Application {name!r} sources are malformed", file=sys.stderr)
+                return 2
+            chart_sources = [
+                source
+                for source in sources
+                if isinstance(source, dict) and "chart" in source
+            ]
+            local_sources = [
+                source
+                for source in sources
+                if isinstance(source, dict) and "chart" not in source
+            ]
+            if len(chart_sources) != 1 or len(local_sources) != 1:
+                print(
+                    f"ERROR: Application {name!r} must have exactly one chart source and one local source",
+                    file=sys.stderr,
+                )
+                return 2
+            chart_source = chart_sources[0]
+            local_source = local_sources[0]
+        elif "source" in spec:
+            local_source = spec.get("source")
+        else:
+            print(f"ERROR: Application {name!r} has no source", file=sys.stderr)
+            return 2
+        for source, is_chart in ((local_source, False), (chart_source, True)):
+            if source is None:
+                continue
+            if not isinstance(source, dict):
+                print(f"ERROR: Application {name!r} source is malformed", file=sys.stderr)
+                return 2
+            for message in source_option_failures(source, name, chart=is_chart):
+                print(f"ERROR: {message}", file=sys.stderr)
+                return 2
+        if not isinstance(local_source, dict) or local_source.get("path") != local_path:
+            print(
+                f"ERROR: Application {name!r} local source path does not match the catalog",
+                file=sys.stderr,
+            )
             return 2
         local_result = subprocess.run(
             ["kubectl", "kustomize", local_path],
@@ -100,36 +212,24 @@ def main() -> int:
             return 2
         local_target = kustomize_output / f"{name}.yaml"
         local_target.write_text(local_result.stdout, encoding="utf-8")
-        if validate_rendered(local_target) != 0:
+        status, local_docs = validate_rendered(local_target, require_prune=True)
+        if status != 0:
             return 2
-        rendered.append(local_target)
-        print(local_target)
-        if "chart" not in entry:
-            continue
-        expected = entry.get("chart")
-        application = documents.get(name)
-        if not isinstance(application, dict):
-            print(f"ERROR: Application {name!r} is missing", file=sys.stderr)
-            return 2
-        spec = application.get("spec")
-        if not isinstance(spec, dict):
-            print(f"ERROR: Application {name!r} spec is malformed", file=sys.stderr)
-            return 2
-        sources = [
-            source
-            for source in spec.get("sources", [])
-            if isinstance(source, dict) and "chart" in source
-        ]
-        if len(sources) != 1:
+        if not local_docs:
             print(
-                f"ERROR: Application {name!r} must have exactly one chart source",
+                f"ERROR: Application {name!r} local source rendered no resources",
                 file=sys.stderr,
             )
             return 2
-        source = sources[0]
-        repo_url = source.get("repoURL")
-        chart = source.get("chart")
-        revision = source.get("targetRevision")
+        all_child_docs.extend(local_docs)
+        rendered.append(local_target)
+        print(local_target)
+        if chart_source is None:
+            continue
+        expected = entry.get("chart")
+        repo_url = chart_source.get("repoURL")
+        chart = chart_source.get("chart")
+        revision = chart_source.get("targetRevision")
         if (
             not isinstance(repo_url, str)
             or not repo_url
@@ -153,15 +253,9 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 2
-        helm = source.get("helm")
+        helm = chart_source.get("helm")
         helm = helm if isinstance(helm, dict) else {}
         release = helm.get("releaseName") or name
-        if helm.get("valueFiles"):
-            print(
-                f"ERROR: Application {name!r} valueFiles are not supported by this renderer",
-                file=sys.stderr,
-            )
-            return 2
         values_text: str | None = None
         if helm.get("values") is not None:
             values_text = helm["values"]
@@ -216,14 +310,37 @@ def main() -> int:
             return 2
         target = helm_output / f"{name}-{chart}.yaml"
         target.write_text(result.stdout, encoding="utf-8")
-        if validate_rendered(target) != 0:
+        status, helm_docs = validate_rendered(target, require_prune=False)
+        if status != 0:
             return 2
+        if not helm_docs:
+            print(
+                f"ERROR: Application {name!r} chart source rendered no resources",
+                file=sys.stderr,
+            )
+            return 2
+        crd_schemas.update(extract_crd_schemas(helm_docs))
+        all_child_docs.extend(helm_docs)
         rendered.append(target)
         print(target)
+
     if not rendered:
         print("ERROR: no sources were rendered", file=sys.stderr)
         return 2
-    return 0
+    if crd_schemas:
+        write_schemas(crd_schemas, schema_output)
+    failures = check_rendered_set(
+        all_child_docs,
+        "rendered",
+        require_prune=False,
+        require_gateway=True,
+    )
+    failures.extend(
+        check_rendered_ownership(all_catalog_docs + all_child_docs, ROOT)
+    )
+    for failure in failures:
+        print(f"ERROR: {failure}", file=sys.stderr)
+    return 2 if failures else 0
 
 
 if __name__ == "__main__":
