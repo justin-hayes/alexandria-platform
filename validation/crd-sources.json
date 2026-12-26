@@ -1,0 +1,50 @@
+{
+  "gateway-api-backendtlspolicies": {
+    "url": "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.6.3/config/crd/standard/gateway.networking.k8s.io_backendtlspolicies.yaml",
+    "sha256": "d9824b82db284bdea67d2eb0297952be51e0e7a394f02daef0d6f3fefa5d01c0"
+  },
+  "gateway-api-gatewayclasses": {
+    "url": "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.6.3/config/crd/standard/gateway.networking.k8s.io_gatewayclasses.yaml",
+    "sha256": "d32070cb6930273a07c5ca183135712b1918cc140c6d9b6cef441cdf0e562345"
+  },
+  "gateway-api-gateways": {
+    "url": "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.6.3/config/crd/standard/gateway.networking.k8s.io_gateways.yaml",
+    "sha256": "905c89d8fefaab9088bf9d0a8d47ebd7ec4e653a914d4bfaa575a7716f07a828"
+  },
+  "gateway-api-grpcroutes": {
+    "url": "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.6.3/config/crd/standard/gateway.networking.k8s.io_grpcroutes.yaml",
+    "sha256": "a96b307008290c194ad346f9bb9346dd560c12e4d4e7dfbdbe7d2fb5e812d62e"
+  },
+  "gateway-api-httproutes": {
+    "url": "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.6.3/config/crd/standard/gateway.networking.k8s.io_httproutes.yaml",
+    "sha256": "a89d17ff5ed060fa0eac015524f9252bb291f616412c13ac8cb952ed9c25c5ad"
+  },
+  "gateway-api-listenersets": {
+    "url": "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.6.3/config/crd/standard/gateway.networking.k8s.io_listenersets.yaml",
+    "sha256": "b81f1771dcd96dfb3bb500e07dafef79a2aa58c4a9b4b366d54ca29e8ecccb5e"
+  },
+  "gateway-api-referencegrants": {
+    "url": "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.6.3/config/crd/standard/gateway.networking.k8s.io_referencegrants.yaml",
+    "sha256": "ff8db85aaacc91fb4096975afb5782540572bf2f04842a258094cd7f50c7f38a"
+  },
+  "gateway-api-tcproutes": {
+    "url": "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.6.3/config/crd/standard/gateway.networking.k8s.io_tcproutes.yaml",
+    "sha256": "5d2891484c870865e9ae61402b412a8b81eea381fbb71fdc56406e533c9643f1"
+  },
+  "gateway-api-tlsroutes": {
+    "url": "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.6.3/config/crd/standard/gateway.networking.k8s.io_tlsroutes.yaml",
+    "sha256": "b9277b755ee0f33dd245d3497ba842922ff2e2efe5070b0911e58d072d55ed9c"
+  },
+  "gateway-api-udproutes": {
+    "url": "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.6.3/config/crd/standard/gateway.networking.k8s.io_udproutes.yaml",
+    "sha256": "a552a9aa3726367c392000a45d13e6ba07985117a5e6826364640bedfeb5e922"
+  },
+  "cilium-networkpolicies": {
+    "url": "https://raw.githubusercontent.com/cilium/cilium/v1.20.6/pkg/k8s/apis/cilium.io/client/crds/v2/ciliumnetworkpolicies.yaml",
+    "sha256": "d8f45a80de0c2bf4597b22d1c9a3c3bfaf2aa11b32dc28205d1d63ae6462e242"
+  },
+  "cilium-gatewayclassconfigs": {
+    "url": "https://raw.githubusercontent.com/cilium/cilium/v1.20.6/pkg/k8s/apis/cilium.io/client/crds/v2alpha1/ciliumgatewayclassconfigs.yaml",
+    "sha256": "9e4692cff856ed98e544efec405da53f27be88e81096cc2a4a0364819c32cf8f"
+  }
+}

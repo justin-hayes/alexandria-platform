@@ -20,8 +20,12 @@ owned by `alexandria-infra`; this repository starts at the handoff boundary.
 - `validation/` records ownership, catalog, and schema policy used by pull
   requests.
 - `scripts/validate_repository.py` performs credential-free policy checks.
-- `scripts/render_sources.py` renders catalog Helm chart sources with `helm
-  template` and local component Kustomize sources for schema validation.
+- `scripts/render_sources.py` renders the catalog roots, catalog Helm chart
+  sources with `helm template`, and local component Kustomize sources for
+  schema and rendered-policy validation, and extracts chart CRD schemas.
+- `scripts/crd_schemas.py` derives kubeconform schemas from pinned CRD
+  openAPIV3Schema definitions and verifies the committed Gateway API and
+  Cilium schemas against their pinned source digests.
 
 The `external-secrets` package installs External Secrets chart `3.0.0` from
 `ghcr.io/external-secrets/charts` with the Bitwarden SDK server enabled and
@@ -181,9 +185,10 @@ annotations so they apply after their chart's CRDs and controllers. Every child
 Application sets `Prune=confirm` in both its `argocd.argoproj.io/sync-options`
 annotation and `spec.syncPolicy.syncOptions`, and carries the
 `resources-finalizer.argocd.argoproj.io` finalizer so deletion cascades.
-High-blast-radius resources (Namespaces, Gateway, Certificates, and
-ClusterSecretStores) also carry the resource-level
-`argocd.argoproj.io/sync-options: Prune=confirm` annotation.
+Locally declared high-blast-radius resources (Namespaces, Gateway,
+Certificates, and ClusterSecretStores) also carry the resource-level
+`argocd.argoproj.io/sync-options: Prune=confirm` annotation. Chart-internal
+webhook TLS Certificates are chart-managed and cannot carry local annotations.
 
 ## Local validation
 
@@ -195,23 +200,35 @@ Kustomize support:
 python3 -m pip install pyyaml==6.0.2
 helm version --short
 go install github.com/yannh/kubeconform/cmd/kubeconform@v0.6.7
+python3 scripts/crd_schemas.py --verify
 python3 scripts/validate_repository.py all
 python3 -m unittest discover -s tests -v --durations 0
 kubectl kustomize clusters/homelab/bootstrap > bootstrap.yaml
 kubectl kustomize clusters/homelab > platform.yaml
 python3 scripts/render_sources.py --output rendered
-kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.36.0 \
-  -schema-location default \
-  -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/master/{{.NormalizedKubernetesVersion}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
+kubeconform -strict -summary -kubernetes-version 1.36.0 \
+  -schema-location 'rendered/crd-schemas/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
+  -schema-location 'validation/schemas/crd/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
   -schema-location 'validation/schemas/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
-  bootstrap.yaml platform.yaml rendered/helm/*.yaml rendered/kustomize/*.yaml
+  -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/d1c4696e4196b30341bd6831f1eaead0585ce936/{{ .NormalizedKubernetesVersion }}-standalone{{ .StrictSuffix }}/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
+  -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/d1c4696e4196b30341bd6831f1eaead0585ce936/{{ .NormalizedKubernetesVersion }}/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
+  bootstrap.yaml platform.yaml rendered/catalog/*.yaml \
+  rendered/helm/*.yaml rendered/kustomize/*.yaml
 ```
 
 Pull-request checks fetch only public Helm charts from public chart
 repositories without credentials. They never contact a cluster, LAN service,
 secret manager, private registry, or private package source.
 
-Kubeconform uses `-ignore-missing-schemas` so unknown custom resource kinds are
-skipped; `validation/schema-policy.json` requires their exact dotted fields.
-The non-standalone Kubernetes schema location supplies the standard
-`CustomResourceDefinition` schema, which the standalone-strict bundle omits.
+`render_sources.py` renders the catalog roots and each Application's actual
+sources (rejecting unsupported Argo source options such as Helm `parameters`,
+`valueFiles`, or source-specific Kustomize options), checks rendered policy and
+duplicate identities, and extracts kubeconform JSON schemas from the pinned
+chart CRDs into `rendered/crd-schemas/`. Gateway API `v1.6.3` and Cilium
+`v1.20.6` CRD schemas are committed under `validation/schemas/crd/` and
+verified against their pinned source URLs and SHA-256 digests by
+`scripts/crd_schemas.py --verify`. Kubeconform runs without
+`-ignore-missing-schemas`; every rendered kind must match a pinned schema. The
+pinned Kubernetes schema commit supplies the standard `CustomResourceDefinition`
+schema, which the standalone-strict bundle omits. `validation/schema-policy.json`
+continues to require exact dotted fields for raw repository YAML.

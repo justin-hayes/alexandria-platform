@@ -114,7 +114,8 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             (bootstrap / "projects.yaml").write_text(
                 yaml.safe_dump(projects_document, sort_keys=False), encoding="utf-8"
             )
-        component = self.tmp / "components/certificates"
+        local_path = catalog_application.get("path", "components/certificates")
+        component = self.tmp / local_path
         component.mkdir(parents=True, exist_ok=True)
         (component / "kustomization.yaml").write_text(
             "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: []\n",
@@ -124,6 +125,11 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         applications.mkdir(parents=True, exist_ok=True)
         (applications / "application.yaml").write_text(
             yaml.safe_dump(application, sort_keys=False), encoding="utf-8"
+        )
+        (self.tmp / "clusters/homelab/kustomization.yaml").write_text(
+            "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\n"
+            "resources:\n  - applications/application.yaml\n",
+            encoding="utf-8",
         )
         return self.tmp
 
@@ -390,7 +396,21 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
 
         wrong_path = copy.deepcopy(base)
         wrong_path["spec"]["sources"][1]["path"] = "components/other"
-        root = self.make_root(wrong_path)
+        root = self.make_root(
+            wrong_path,
+            catalog_application={
+                "name": "cert-manager",
+                "path": "components/certificates",
+                "project": "platform",
+                "namespace": "cert-manager",
+                "wave": 0,
+                "chart": {
+                    "repoURL": "https://charts.jetstack.io",
+                    "chart": "cert-manager",
+                    "version": "v1.22.0",
+                },
+            },
+        )
         joined = "\n".join(self.validator.check_argo_graph(root))
         self.assertIn("path is incomplete", joined)
 
@@ -1974,6 +1994,204 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 )
                 joined = "\n".join(self.validator.check_workload_policy(root))
                 self.assertIn(expected, joined)
+
+    def test_application_omitted_from_root_kustomization_is_rejected(self) -> None:
+        application = self.load_fixture("application-multi-source.yaml")
+        root = self.make_root(application)
+        (root / "clusters/homelab/kustomization.yaml").write_text(
+            "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: []\n",
+            encoding="utf-8",
+        )
+        joined = "\n".join(self.validator.check_argo_graph(root))
+        self.assertIn("not reachable from the root Kustomization", joined)
+
+    def test_unsupported_argo_source_options_are_rejected(self) -> None:
+        for fixture in (
+            "application-unsupported-helm-parameters.yaml",
+            "application-unsupported-kustomize.yaml",
+        ):
+            with self.subTest(fixture=fixture):
+                application = self.load_fixture(fixture)
+                root = self.make_root(application)
+                joined = "\n".join(self.validator.check_argo_graph(root))
+                self.assertIn("not supported by the renderer", joined)
+        base = self.load_fixture("application-multi-source.yaml")
+        base["spec"]["sources"][0]["helm"]["valueFiles"] = ["values.yaml"]
+        root = self.make_root(base)
+        joined = "\n".join(self.validator.check_argo_graph(root))
+        self.assertIn("Helm option valueFiles is not supported", joined)
+
+    def test_package_shape_is_enforced(self) -> None:
+        chart_single = self.load_fixture("application-chart-single-source.yaml")
+        root = self.make_root(
+            chart_single,
+            catalog_application={
+                "name": "cert-manager",
+                "path": "components/certificates",
+                "project": "platform",
+                "namespace": "cert-manager",
+                "wave": 0,
+                "chart": {
+                    "repoURL": "https://charts.jetstack.io",
+                    "chart": "cert-manager",
+                    "version": "v1.22.0",
+                },
+            },
+        )
+        joined = "\n".join(self.validator.check_argo_graph(root))
+        self.assertIn(
+            "must use spec.sources with one chart and one local source", joined
+        )
+
+        local_two = self.load_fixture("application-local-two-sources.yaml")
+        root = self.make_root(
+            local_two,
+            catalog_application={
+                "name": "gateway",
+                "path": "components/gateway",
+                "project": "platform",
+                "namespace": "platform-gateway",
+                "wave": 0,
+            },
+        )
+        joined = "\n".join(self.validator.check_argo_graph(root))
+        self.assertIn(
+            "local-only catalog unit and must use a single local Git source", joined
+        )
+
+    def test_duplicate_rendered_resources_are_rejected(self) -> None:
+        document = {
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": "cert-manager",
+                "annotations": {
+                    "argocd.argoproj.io/sync-options": "Prune=confirm"
+                },
+            },
+        }
+        joined = "\n".join(
+            self.validator.check_rendered_set([document, copy.deepcopy(document)], "fixture")
+        )
+        self.assertIn("duplicate resource identity", joined)
+
+    def test_duplicate_ownership_claims_are_rejected(self) -> None:
+        root = self.tmp / "ownership"
+        (root / "validation").mkdir(parents=True)
+        (root / "validation/ownership.json").write_text(
+            json.dumps(
+                {
+                    "bootstrap": ["test"],
+                    "reconciled": [],
+                    "resource_claims": {
+                        "bootstrap": [],
+                        "reconciled": [
+                            "v1/Namespace//cert-manager",
+                            "v1/Namespace//cert-manager",
+                        ],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        joined = "\n".join(self.validator.check_ownership(root))
+        self.assertIn("duplicate reconciled resource claim", joined)
+
+    def test_rendered_policy_checks_cover_all_relevant_kinds(self) -> None:
+        certificate = yaml.safe_load(
+            (ROOT / "components/platform-gateway/certificate-wildcard.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        certificate["metadata"].pop("annotations")
+        joined = "\n".join(
+            self.validator.check_rendered_documents([certificate], "fixture")
+        )
+        self.assertIn("high-blast resource Certificate", joined)
+        self.assertIn("Prune=confirm", joined)
+
+        for fixture, expected in (
+            ("cluster-issuer.yaml", "ClusterIssuer is forbidden"),
+            ("external-secret-data-from-find.yaml", "dataFrom.find is forbidden"),
+            (
+                "platform-smoke-policy-broad.yaml",
+                "must not allow any outbound entity",
+            ),
+            (
+                "private-dns-service-nodeport.yaml",
+                "allocateLoadBalancerNodePorts: false",
+            ),
+            (
+                "proxyclass-no-spread.yaml",
+                "must require parent Pods spread across Nodes",
+            ),
+        ):
+            with self.subTest(fixture=fixture):
+                document = self.load_fixture(fixture)
+                joined = "\n".join(
+                    self.validator.check_rendered_documents([document], fixture)
+                )
+                self.assertIn(expected, joined)
+
+        application = self.load_fixture("application-multi-source.yaml")
+        application["spec"]["syncPolicy"].pop("syncOptions")
+        application["metadata"].pop("finalizers")
+        joined = "\n".join(
+            self.validator.check_rendered_documents([application], "fixture")
+        )
+        self.assertIn("spec.syncPolicy.syncOptions", joined)
+        self.assertIn("resources-finalizer.argocd.argoproj.io", joined)
+
+        namespace = yaml.safe_load(
+            (ROOT / "components/platform-smoke-boundary/namespace.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        joined = "\n".join(
+            self.validator.check_rendered_set([namespace], "fixture")
+        )
+        self.assertIn("ResourceQuota platform-smoke must be declared once", joined)
+        self.assertIn("Deployment platform-smoke/front missing", joined)
+
+    def test_private_dns_service_and_proxyclass_policy_passes_for_repository(self) -> None:
+        self.assertEqual(self.validator.check_service_policy(ROOT), [])
+        self.assertEqual(self.validator.check_tailscale_policy(ROOT), [])
+        service_root = self.tmp / "service"
+        target = service_root / "components/private-dns/service.yaml"
+        target.parent.mkdir(parents=True)
+        target.write_text(
+            (FIXTURES / "private-dns-service-nodeport.yaml").read_text(
+                encoding="utf-8"
+            ),
+            encoding="utf-8",
+        )
+        joined = "\n".join(self.validator.check_service_policy(service_root))
+        self.assertIn("allocateLoadBalancerNodePorts: false", joined)
+        proxy_root = self.tmp / "proxy"
+        target = proxy_root / "components/private-dns/proxyclass.yaml"
+        target.parent.mkdir(parents=True)
+        target.write_text(
+            (FIXTURES / "proxyclass-no-spread.yaml").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        joined = "\n".join(self.validator.check_tailscale_policy(proxy_root))
+        self.assertIn("must require parent Pods spread across Nodes", joined)
+
+    def test_rendered_local_components_pass_all_policy_checks(self) -> None:
+        documents: list[dict] = []
+        for component in sorted((ROOT / "components").iterdir()):
+            if not (component / "kustomization.yaml").is_file():
+                continue
+            documents.extend(self.render_component(str(component.relative_to(ROOT))))
+        self.assertEqual(
+            self.validator.check_rendered_set(
+                documents,
+                "components",
+                require_prune=True,
+                require_gateway=True,
+            ),
+            [],
+        )
 
     def test_secret_scan_skips_tests_fixtures(self) -> None:
         fixture = self.tmp / "tests/fixtures/policies/leak.txt"
