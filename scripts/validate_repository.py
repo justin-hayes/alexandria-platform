@@ -835,6 +835,45 @@ def _check_cilium_policy_rules(
                     root,
                 )
             )
+        allowed_endpoint_namespaces = {
+            "fromEndpoints": {SMOKE_NAMESPACE},
+            "toEndpoints": {SMOKE_NAMESPACE, "kube-system"},
+        }
+        for endpoint_field, allowed_namespaces in allowed_endpoint_namespaces.items():
+            endpoints = rule.get(endpoint_field)
+            if not isinstance(endpoints, list):
+                continue
+            for endpoint in endpoints:
+                if not isinstance(endpoint, dict):
+                    continue
+                match_labels = endpoint.get("matchLabels")
+                if not isinstance(match_labels, dict):
+                    continue
+                namespace = match_labels.get("k8s:io.kubernetes.pod.namespace")
+                if namespace is None:
+                    namespace = match_labels.get("io.kubernetes.pod.namespace")
+                if namespace is not None and namespace not in allowed_namespaces:
+                    failures.append(
+                        report(
+                            path,
+                            f"CiliumNetworkPolicy {policy_name} {endpoint_field} may select only "
+                            + ", ".join(sorted(allowed_namespaces))
+                            + " pods",
+                            root,
+                        )
+                    )
+                if endpoint_field == "toEndpoints" and namespace == "kube-system":
+                    if (
+                        match_labels.get("k8s-app") != "kube-dns"
+                        and match_labels.get("k8s:k8s-app") != "kube-dns"
+                    ):
+                        failures.append(
+                            report(
+                                path,
+                                f"CiliumNetworkPolicy {policy_name} may target only kube-dns in kube-system",
+                                root,
+                            )
+                        )
 
 
 def _check_smoke_policy(

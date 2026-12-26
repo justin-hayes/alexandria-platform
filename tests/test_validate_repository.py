@@ -1658,6 +1658,10 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "must not allow any outbound entity",
             ),
             (
+                "platform-smoke-policy-egress.yaml",
+                "toEndpoints may select only kube-system, platform-smoke pods",
+            ),
+            (
                 "platform-smoke-wrong-route.yaml",
                 "HTTPRoute must serve only smoke.apps.justinhayes.me",
             ),
