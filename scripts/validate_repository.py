@@ -10,7 +10,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 import yaml
 
@@ -192,6 +192,35 @@ def load_documents(path: Path) -> list[dict]:
     except (OSError, yaml.YAMLError) as error:
         raise ValueError(str(error)) from error
     return [document for document in documents if document is not None]
+
+
+def document_resources(document: object) -> list[dict]:
+    """Return resource mappings, expanding Kubernetes List items recursively."""
+    if not isinstance(document, dict):
+        return []
+    if document.get("kind") != "List":
+        return [document]
+    resources: list[dict] = []
+    items = document.get("items")
+    if isinstance(items, list):
+        for item in items:
+            resources.extend(document_resources(item))
+    return resources
+
+
+def _local_document_policy_failures(
+    root: Path, document_failures: Callable[[dict], list[str]]
+) -> list[str]:
+    failures: list[str] = []
+    for path in yaml_files(root):
+        if path.name == "kustomization.yaml":
+            continue
+        for document in load_documents(path):
+            if not isinstance(document, dict):
+                continue
+            for message in document_failures(document):
+                failures.append(report(path, message, root))
+    return failures
 
 
 def resource_identity(document: dict) -> str:
@@ -837,7 +866,7 @@ def check_certificate_policy(root: Path = ROOT) -> list[str]:
     return failures
 
 
-def signer_approval_document_failures(document: dict) -> list[str]:
+def _signer_approval_resource_failures(document: dict) -> list[str]:
     kind = document.get("kind")
     if kind not in {"Role", "ClusterRole"}:
         return []
@@ -877,22 +906,21 @@ def signer_approval_document_failures(document: dict) -> list[str]:
     return failures
 
 
-def check_signer_approval(root: Path = ROOT) -> list[str]:
+def signer_approval_document_failures(document: dict) -> list[str]:
     failures: list[str] = []
-    for path in yaml_files(root):
-        if path.name == "kustomization.yaml":
-            continue
-        for document in load_documents(path):
-            if not isinstance(document, dict):
-                continue
-            for message in signer_approval_document_failures(document):
-                failures.append(report(path, message, root))
+    for resource in document_resources(document):
+        failures.extend(_signer_approval_resource_failures(resource))
     return failures
 
 
+def check_signer_approval(root: Path = ROOT) -> list[str]:
+    return _local_document_policy_failures(root, signer_approval_document_failures)
 
 
-KUBELET_INSECURE_TLS = "--kubelet-insecure-tls"
+KUBELET_INSECURE_TLS_OPTIONS = (
+    "--kubelet-insecure-tls",
+    "--deprecated-kubelet-completely-insecure",
+)
 
 
 def _document_pod_specs(document: dict) -> list[dict]:
@@ -918,7 +946,7 @@ def _document_pod_specs(document: dict) -> list[dict]:
     return specs
 
 
-def kubelet_tls_document_failures(document: dict) -> list[str]:
+def _kubelet_tls_resource_failures(document: dict) -> list[str]:
     failures: list[str] = []
     metadata = document.get("metadata")
     metadata = metadata if isinstance(metadata, dict) else {}
@@ -941,8 +969,9 @@ def kubelet_tls_document_failures(document: dict) -> list[str]:
                     for token in tokens:
                         if not isinstance(token, str):
                             continue
-                        if token == KUBELET_INSECURE_TLS or token.startswith(
-                            f"{KUBELET_INSECURE_TLS}="
+                        if any(
+                            token == option or token.startswith(f"{option}=")
+                            for option in KUBELET_INSECURE_TLS_OPTIONS
                         ):
                             failures.append(
                                 f"{workload} container {name} must not pass {token}"
@@ -950,17 +979,15 @@ def kubelet_tls_document_failures(document: dict) -> list[str]:
     return failures
 
 
-def check_kubelet_tls_policy(root: Path = ROOT) -> list[str]:
+def kubelet_tls_document_failures(document: dict) -> list[str]:
     failures: list[str] = []
-    for path in yaml_files(root):
-        if path.name == "kustomization.yaml":
-            continue
-        for document in load_documents(path):
-            if not isinstance(document, dict):
-                continue
-            for message in kubelet_tls_document_failures(document):
-                failures.append(report(path, message, root))
+    for resource in document_resources(document):
+        failures.extend(_kubelet_tls_resource_failures(resource))
     return failures
+
+
+def check_kubelet_tls_policy(root: Path = ROOT) -> list[str]:
+    return _local_document_policy_failures(root, kubelet_tls_document_failures)
 
 
 

@@ -22,7 +22,7 @@
   },
   packageRules: [
     {
-      matchDatasources: ["docker", "helm"],
+      matchDatasources: ["docker", "helm", "kubernetes-api"],
       enabled: false,
     },
     {

@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: List
+items:
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: Role
+    metadata:
+      name: allowed-approver
+      namespace: approver
+    rules:
+      - apiGroups: ["certificates.k8s.io"]
+        resources: ["signers"]
+        resourceNames:
+          - kubernetes.io/kubelet-serving
+        verbs: ["approve"]
+  - null
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRole
+    metadata:
+      name: approver-list-second-signer
+    rules:
+      - apiGroups: ["certificates.k8s.io"]
+        resources: ["signers"]
+        resourceNames:
+          - kubernetes.io/kubelet-serving
+          - example.com/other-signer
+        verbs: ["approve"]
