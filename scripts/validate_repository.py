@@ -112,6 +112,8 @@ HIGH_BLAST_RESOURCE_KINDS = {
     "ClusterSecretStore",
 }
 READONLY_ROLE_NAME = "alexandria-readonly"
+REVOCABLE_APPLICATION = "readonly-access"
+MANIFEST_PATHS_ANNOTATION = "argocd.argoproj.io/manifest-generate-paths"
 READONLY_VERBS = {"get", "list", "watch"}
 # (apiGroup, resource) pairs the read-only role must never name (ACCESS-07).
 READONLY_EXCLUDED_RESOURCES = {
@@ -1074,6 +1076,30 @@ def gateway_document_failures(document: dict) -> list[str]:
     return failures
 
 
+def _automated_sync_failures(
+    name: object, metadata: dict, automated: dict
+) -> list[str]:
+    # Deleting a ClusterRoleBinding must by itself revoke the read-only
+    # credential, so that one Application must not restore what was deleted.
+    revocable = name == REVOCABLE_APPLICATION
+    failures: list[str] = []
+    if (
+        automated.get("allowEmpty") is not False
+        or not automated.get("prune")
+        or automated.get("selfHeal") is not (not revocable)
+    ):
+        failures.append(
+            f"{name} must enable automated sync without selfHeal"
+            if revocable
+            else f"{name} must enable safe automated sync"
+        )
+    annotations = metadata.get("annotations")
+    annotations = annotations if isinstance(annotations, dict) else {}
+    if revocable and annotations.get(MANIFEST_PATHS_ANNOTATION) != ".":
+        failures.append(f'{name} must set {MANIFEST_PATHS_ANNOTATION} to "."')
+    return failures
+
+
 def application_policy_document_failures(document: dict) -> list[str]:
     if document.get("kind") != "Application":
         return []
@@ -1087,12 +1113,7 @@ def application_policy_document_failures(document: dict) -> list[str]:
     sync_policy = sync_policy if isinstance(sync_policy, dict) else {}
     automated = sync_policy.get("automated")
     automated = automated if isinstance(automated, dict) else {}
-    if (
-        automated.get("allowEmpty") is not False
-        or not automated.get("prune")
-        or not automated.get("selfHeal")
-    ):
-        failures.append(f"{name} must enable safe automated sync")
+    failures.extend(_automated_sync_failures(name, metadata, automated))
     annotations = metadata.get("annotations")
     annotations = annotations if isinstance(annotations, dict) else {}
     if annotations.get(SYNC_OPTIONS_ANNOTATION) != PRUNE_CONFIRM:
@@ -2466,14 +2487,10 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
         automated = sync_policy.get("automated")
         if not isinstance(automated, dict):
             automated = {}
-        if (
-            automated.get("allowEmpty") is not False
-            or not automated.get("prune")
-            or not automated.get("selfHeal")
-        ):
-            failures.append(
-                report(path, f"{name} must enable safe automated sync", root)
-            )
+        failures.extend(
+            report(path, message, root)
+            for message in _automated_sync_failures(name, metadata, automated)
+        )
         annotations = metadata.get("annotations")
         if not isinstance(annotations, dict):
             annotations = {}
