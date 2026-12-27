@@ -13,7 +13,8 @@
     "tailnet-route",
     "platform-smoke-boundary",
     "platform-smoke",
-    "readonly-access"
+    "readonly-access",
+    "access"
   ],
   "workload_bindings": [],
   "applications": [
@@ -106,6 +107,13 @@
       "project": "platform",
       "namespace": "kube-system",
       "wave": 9
+    },
+    {
+      "name": "access",
+      "path": "components/access",
+      "project": "platform",
+      "namespace": "argocd",
+      "wave": 10
     }
   ]
 }

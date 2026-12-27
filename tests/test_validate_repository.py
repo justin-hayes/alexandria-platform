@@ -164,6 +164,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "platform-smoke-boundary": 7,
             "platform-smoke": 8,
             "readonly-access": 9,
+            "access": 10,
         }
         found: dict[str, int] = {}
         for path in sorted((ROOT / "clusters/homelab/applications").glob("*.yaml")):
@@ -2042,6 +2043,66 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "resources-finalizer.argocd.argoproj.io",
                 application["metadata"]["finalizers"],
             )
+
+    def test_access_package_declares_argocd_route_and_dex_secret(self) -> None:
+        application = yaml.safe_load(
+            (ROOT / "clusters/homelab/applications/access.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(application["spec"]["source"]["path"], "components/access")
+        self.assertEqual(application["spec"]["destination"]["namespace"], "argocd")
+
+        route, secret = sorted(
+            self.render_component("components/access"),
+            key=lambda document: document["kind"] != "HTTPRoute",
+        )
+        self.assertEqual(route["kind"], "HTTPRoute")
+        self.assertEqual(route["metadata"]["namespace"], "argocd")
+        self.assertEqual(
+            route["spec"],
+            {
+                "parentRefs": [
+                    {
+                        "group": "gateway.networking.k8s.io",
+                        "kind": "Gateway",
+                        "name": "shared",
+                        "namespace": "platform-gateway",
+                    }
+                ],
+                "hostnames": ["argocd.apps.justinhayes.me"],
+                "rules": [
+                    {
+                        "backendRefs": [
+                            {
+                                "group": "",
+                                "kind": "Service",
+                                "name": "argocd-server",
+                                "port": 80,
+                            }
+                        ]
+                    }
+                ],
+            },
+        )
+        self.assertEqual(secret["kind"], "ExternalSecret")
+        self.assertEqual(secret["metadata"]["namespace"], "argocd")
+        self.assertEqual(secret["spec"]["target"]["name"], "argocd-dex-github")
+        self.assertEqual(
+            secret["spec"]["target"]["template"]["metadata"]["labels"],
+            {"app.kubernetes.io/part-of": "argocd"},
+        )
+        self.assertEqual(
+            {
+                item["secretKey"]: item["remoteRef"]["key"]
+                for item in secret["spec"]["data"]
+            },
+            {
+                "clientID": "argocd.dex-github.client_id",
+                "clientSecret": "argocd.dex-github.client_secret",
+            },
+        )
+        self.assertEqual(self.validator._check_external_secret(secret), [])
 
     def test_platform_project_allows_platform_smoke_destination_and_kinds(
         self,

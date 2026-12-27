@@ -146,6 +146,7 @@ LOCAL_ONLY_APPLICATIONS = {
     "platform-smoke-boundary",
     "platform-smoke",
     "readonly-access",
+    "access",
 }
 SUPPORTED_HELM_OPTIONS = {"releaseName", "values", "valuesObject"}
 UNSUPPORTED_SOURCE_OPTIONS = ("kustomize", "directory", "plugin", "ref")

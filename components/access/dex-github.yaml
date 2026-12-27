@@ -1,0 +1,26 @@
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: argocd-dex-github
+  namespace: argocd
+spec:
+  refreshInterval: 1h0m0s
+  refreshPolicy: Periodic
+  secretStoreRef:
+    name: bitwarden-platform
+    kind: ClusterSecretStore
+  target:
+    name: argocd-dex-github
+    creationPolicy: Owner
+    deletionPolicy: Retain
+    template:
+      metadata:
+        labels:
+          app.kubernetes.io/part-of: argocd
+  data:
+    - secretKey: clientID
+      remoteRef:
+        key: argocd.dex-github.client_id
+    - secretKey: clientSecret
+      remoteRef:
+        key: argocd.dex-github.client_secret
