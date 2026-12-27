@@ -156,6 +156,25 @@ App's `clientID` and `clientSecret`, labelled
 namespace, its Gateway access label, the sign-in settings, the permissions and
 the network restriction on `argocd-server` belong to `alexandria-infra`.
 
+The `kubelet-serving-cert-approver` package is a local-only catalog unit (not a
+chart package) using the single local Git source
+`components/kubelet-serving-cert-approver`. Based on the
+`alex1989hu/kubelet-serving-cert-approver` `v0.12.1` upstream
+`deploy/standalone-install.yaml` manifest, it declares the
+`kubelet-serving-cert-approver` Namespace with upstream labels and restricted
+Pod Security audit, enforce, and warn labels, a ServiceAccount, a ClusterRole
+and ClusterRoleBinding named `certificates:kubelet-serving-cert-approver`, and
+one Deployment replica running
+`ghcr.io/alex1989hu/kubelet-serving-cert-approver:0.12.1@sha256:445a8e5584f659701092d2ec8b625da8929dc75fe4d45274333bd9fe6db8fb75`
+with `imagePullPolicy: IfNotPresent` and argument `serve`. Its only `signers`
+rule approves the signer `kubernetes.io/kubelet-serving`, which repository
+checks require for any role that may approve signers. The upstream events
+ClusterRole and its RoleBinding in `default` are left out so the `platform`
+project needs no access to `default`, and the upstream metrics Service is left
+out because nothing reads it. On k3s the package has nothing to approve; on
+Talos it approves the kubelet serving certificates that let Metrics Server
+verify each Node.
+
 The `local-path-storage` package is a local-only, not-yet-catalogued unit using
 the local source `components/local-path-storage`. Based on the
 `local-path-provisioner` `v0.0.39` upstream manifest, it declares the
@@ -176,7 +195,8 @@ hierarchy, speculative environment overlay, or mutable package reference.
 Applications join the catalog only when built, and unique ascending sync waves
 express their lifecycle order: cert-manager, external-secrets,
 cert-manager-desec-webhook, tailscale-operator, private-dns, gateway,
-tailnet-route, platform-smoke-boundary, platform-smoke, readonly-access, access.
+tailnet-route, platform-smoke-boundary, platform-smoke, readonly-access, access,
+kubelet-serving-cert-approver.
 Local resources in
 chart-backed packages carry resource-level `argocd.argoproj.io/sync-wave`
 annotations so they apply after their chart's CRDs and controllers. Every child

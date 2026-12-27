@@ -165,6 +165,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "platform-smoke": 8,
             "readonly-access": 9,
             "access": 10,
+            "kubelet-serving-cert-approver": 11,
         }
         found: dict[str, int] = {}
         for path in sorted((ROOT / "clusters/homelab/applications").glob("*.yaml")):
@@ -722,6 +723,118 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
     def test_http01_solver_is_rejected(self) -> None:
         joined = "\n".join(self.certificate_policy_failures("issuer-http01.yaml"))
         self.assertIn("HTTP-01 solver is forbidden", joined)
+
+    def signer_policy_failures(self, fixture_name: str) -> list[str]:
+        target = self.tmp / "components/approver/fixture.yaml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            (FIXTURES / fixture_name).read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        return self.validator.check_signer_approval(self.tmp)
+
+    def test_signer_approval_rejects_other_signers_and_missing_names(self) -> None:
+        self.assertEqual(self.validator.check_signer_approval(ROOT), [])
+        for fixture in (
+            "approver-role-second-signer.yaml",
+            "approver-role-wildcard-signer.yaml",
+            "approver-role-missing-resource-names.yaml",
+        ):
+            with self.subTest(fixture=fixture):
+                failures = self.signer_policy_failures(fixture)
+                joined = "\n".join(failures)
+                self.assertIn(
+                    "must name resourceNames exactly kubernetes.io/kubelet-serving",
+                    joined,
+                )
+                document = self.load_fixture(fixture)
+                rendered = "\n".join(
+                    self.validator.check_rendered_documents([document], fixture)
+                )
+                self.assertIn(
+                    "must name resourceNames exactly kubernetes.io/kubelet-serving",
+                    rendered,
+                )
+                self.assertIn(document["metadata"]["name"], joined)
+                self.assertIn(document["metadata"]["name"], rendered)
+
+    def test_signer_approval_applies_to_roles_and_wildcard_rules(self) -> None:
+        def role(kind: str, rules: list[dict]) -> dict:
+            return {
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": kind,
+                "metadata": {"name": "approver", "namespace": "approver"},
+                "rules": rules,
+            }
+
+        allowed_rules = [
+            {
+                "apiGroups": ["certificates.k8s.io"],
+                "resources": ["signers"],
+                "resourceNames": ["kubernetes.io/kubelet-serving"],
+                "verbs": ["approve"],
+            },
+            {
+                "apiGroups": ["certificates.k8s.io"],
+                "resources": ["certificatesigningrequests/approval"],
+                "verbs": ["update"],
+            },
+            {
+                "apiGroups": ["authorization.k8s.io"],
+                "resources": ["subjectaccessreviews"],
+                "verbs": ["create"],
+            },
+            {
+                "apiGroups": ["*"],
+                "resources": ["*"],
+                "resourceNames": ["kubernetes.io/kubelet-serving"],
+                "verbs": ["approve"],
+            },
+            {
+                "apiGroups": ["certificates.k8s.io"],
+                "resources": ["*"],
+                "resourceNames": ["kubernetes.io/kubelet-serving"],
+                "verbs": ["approve"],
+            },
+            {
+                "apiGroups": ["certificates.k8s.io"],
+                "resources": ["signers"],
+                "resourceNames": ["kubernetes.io/kubelet-serving"],
+                "verbs": ["*"],
+            },
+        ]
+        rejected_rules = [
+            {"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]},
+            {
+                "apiGroups": ["certificates.k8s.io"],
+                "resources": ["signers"],
+                "resourceNames": [],
+                "verbs": ["approve"],
+            },
+            {
+                "apiGroups": ["certificates.k8s.io"],
+                "resources": ["signers"],
+                "resourceNames": ["kubernetes.io/kubelet-serving", "example.com/other"],
+                "verbs": ["approve"],
+            },
+        ]
+        for kind in ("Role", "ClusterRole"):
+            with self.subTest(kind=kind):
+                self.assertEqual(
+                    self.validator.signer_approval_document_failures(
+                        role(kind, allowed_rules)
+                    ),
+                    [],
+                )
+            for rule in rejected_rules:
+                with self.subTest(kind=kind, rules=rule):
+                    failures = self.validator.signer_approval_document_failures(
+                        role(kind, [rule])
+                    )
+                    self.assertIn(
+                        "must name resourceNames exactly kubernetes.io/kubelet-serving",
+                        "\n".join(failures),
+                    )
+                    self.assertIn("approver", "\n".join(failures))
 
     def readonly_access_failures(self, document: str) -> str:
         target = self.tmp / "components/readonly-access/fixture.yaml"
@@ -2528,6 +2641,155 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     json.dumps(document),
                     str(path),
                 )
+
+    def test_kubelet_serving_cert_approver_package_declares_restricted_namespace_and_pinned_image(
+        self,
+    ) -> None:
+        documents = self.render_component("components/kubelet-serving-cert-approver")
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        self.assertEqual(
+            set(by_kind_name),
+            {
+                ("Namespace", "kubelet-serving-cert-approver"),
+                ("ServiceAccount", "kubelet-serving-cert-approver"),
+                ("ClusterRole", "certificates:kubelet-serving-cert-approver"),
+                ("ClusterRoleBinding", "kubelet-serving-cert-approver"),
+                ("Deployment", "kubelet-serving-cert-approver"),
+            },
+        )
+        namespace = by_kind_name[("Namespace", "kubelet-serving-cert-approver")]
+        self.assertEqual(
+            namespace["metadata"]["labels"],
+            {
+                "app.kubernetes.io/instance": "kubelet-serving-cert-approver",
+                "app.kubernetes.io/name": "kubelet-serving-cert-approver",
+                "pod-security.kubernetes.io/audit": "restricted",
+                "pod-security.kubernetes.io/enforce": "restricted",
+                "pod-security.kubernetes.io/warn": "restricted",
+            },
+        )
+        self.assertEqual(
+            namespace["metadata"]["annotations"],
+            {
+                "argocd.argoproj.io/sync-options": "Prune=confirm",
+                "argocd.argoproj.io/sync-wave": "-1",
+            },
+        )
+        service_account = by_kind_name[
+            ("ServiceAccount", "kubelet-serving-cert-approver")
+        ]
+        self.assertIs(service_account["automountServiceAccountToken"], True)
+
+        cluster_role = by_kind_name[
+            ("ClusterRole", "certificates:kubelet-serving-cert-approver")
+        ]
+        self.assertIn(
+            {
+                "apiGroups": ["certificates.k8s.io"],
+                "resources": ["signers"],
+                "resourceNames": ["kubernetes.io/kubelet-serving"],
+                "verbs": ["approve"],
+            },
+            cluster_role["rules"],
+        )
+        self.assertEqual(
+            self.validator.signer_approval_document_failures(cluster_role), []
+        )
+        binding = by_kind_name[("ClusterRoleBinding", "kubelet-serving-cert-approver")]
+        self.assertEqual(
+            binding["roleRef"]["name"], "certificates:kubelet-serving-cert-approver"
+        )
+        self.assertEqual(
+            binding["subjects"],
+            [
+                {
+                    "kind": "ServiceAccount",
+                    "name": "kubelet-serving-cert-approver",
+                    "namespace": "kubelet-serving-cert-approver",
+                }
+            ],
+        )
+
+        deployment = by_kind_name[("Deployment", "kubelet-serving-cert-approver")]
+        self.assertEqual(deployment["spec"]["replicas"], 1)
+        container = deployment["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(
+            container["image"],
+            "ghcr.io/alex1989hu/kubelet-serving-cert-approver:0.12.1"
+            "@sha256:445a8e5584f659701092d2ec8b625da8929dc75fe4d45274333bd9fe6db8fb75",
+        )
+        self.assertEqual(container["imagePullPolicy"], "IfNotPresent")
+        self.assertEqual(container["args"], ["serve"])
+
+    def test_kubelet_serving_cert_approver_application_is_catalogued(self) -> None:
+        application = yaml.safe_load(
+            (
+                ROOT
+                / "clusters/homelab/applications/kubelet-serving-cert-approver.yaml"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(application["spec"]["project"], "platform")
+        self.assertEqual(
+            application["spec"]["source"]["path"],
+            "components/kubelet-serving-cert-approver",
+        )
+        self.assertEqual(
+            application["spec"]["destination"]["namespace"],
+            "kubelet-serving-cert-approver",
+        )
+        self.assertEqual(
+            application["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"],
+            "11",
+        )
+        self.assertIn(
+            "kubelet-serving-cert-approver",
+            self.validator.LOCAL_ONLY_APPLICATIONS,
+        )
+        project = next(
+            document
+            for document in yaml.safe_load_all(
+                (
+                    ROOT / "clusters/homelab/bootstrap/projects.yaml"
+                ).read_text(encoding="utf-8")
+            )
+            if isinstance(document, dict) and document["metadata"]["name"] == "platform"
+        )
+        self.assertIn(
+            {
+                "namespace": "kubelet-serving-cert-approver",
+                "server": "https://kubernetes.default.svc",
+            },
+            project["spec"]["destinations"],
+        )
+        catalog = json.loads(
+            (ROOT / "validation/catalog.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("kubelet-serving-cert-approver", catalog["lifecycle_units"])
+        self.assertIn(
+            {
+                "name": "kubelet-serving-cert-approver",
+                "path": "components/kubelet-serving-cert-approver",
+                "project": "platform",
+                "namespace": "kubelet-serving-cert-approver",
+                "wave": 11,
+            },
+            catalog["applications"],
+        )
+        ownership = json.loads(
+            (ROOT / "validation/ownership.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("kubelet-serving-cert-approver", ownership["reconciled"])
+        self.assertIn(
+            "argoproj.io/v1alpha1/Application/argocd/kubelet-serving-cert-approver",
+            ownership["resource_claims"]["reconciled"],
+        )
+        self.assertIn(
+            "v1/Namespace//kubelet-serving-cert-approver",
+            ownership["resource_claims"]["reconciled"],
+        )
 
     def test_secret_scan_skips_only_explicit_known_bad_fixtures(self) -> None:
         leak_content = "token: " + "abcdefghijklmnopqrstuvwxyz123456\n"

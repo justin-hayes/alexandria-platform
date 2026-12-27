@@ -13,3 +13,4 @@ resources:
   - applications/platform-smoke.yaml
   - applications/readonly-access.yaml
   - applications/access.yaml
+  - applications/kubelet-serving-cert-approver.yaml

@@ -128,6 +128,7 @@ READONLY_EXCLUDED_RESOURCES = {
     ("cert-manager.io", "certificaterequests"),
 }
 READONLY_EXCLUDED_GROUPS = {"rbac.authorization.k8s.io", "certificates.k8s.io"}
+KUBELET_SERVING_SIGNER = "kubernetes.io/kubelet-serving"
 PROTECTED_SECRET_NAMES = {
     "desec-io-token",
     "wildcard-apps-tls",
@@ -149,6 +150,7 @@ LOCAL_ONLY_APPLICATIONS = {
     "platform-smoke",
     "readonly-access",
     "access",
+    "kubelet-serving-cert-approver",
 }
 SUPPORTED_HELM_OPTIONS = {"releaseName", "values", "valuesObject"}
 UNSUPPORTED_SOURCE_OPTIONS = ("kustomize", "directory", "plugin", "ref")
@@ -835,6 +837,59 @@ def check_certificate_policy(root: Path = ROOT) -> list[str]:
     return failures
 
 
+def signer_approval_document_failures(document: dict) -> list[str]:
+    kind = document.get("kind")
+    if kind not in {"Role", "ClusterRole"}:
+        return []
+    metadata = document.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    name = metadata.get("name") or kind
+    prefix = f"{kind} {name}"
+    rules = document.get("rules")
+    if not isinstance(rules, list):
+        return []
+    failures: list[str] = []
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+
+        def entries(key: str) -> set[str]:
+            value = rule.get(key)
+            if not isinstance(value, list):
+                return set()
+            return {entry for entry in value if isinstance(entry, str)}
+
+        if not entries("apiGroups") & {"certificates.k8s.io", "*"}:
+            continue
+        if not entries("resources") & {"signers", "*"}:
+            continue
+        if not entries("verbs") & {"approve", "*"}:
+            continue
+        resource_names = rule.get("resourceNames")
+        if (
+            not isinstance(resource_names, list)
+            or resource_names != [KUBELET_SERVING_SIGNER]
+        ):
+            failures.append(
+                f"{prefix} rule that may approve signers must name resourceNames "
+                f"exactly {KUBELET_SERVING_SIGNER}"
+            )
+    return failures
+
+
+def check_signer_approval(root: Path = ROOT) -> list[str]:
+    failures: list[str] = []
+    for path in yaml_files(root):
+        if path.name == "kustomization.yaml":
+            continue
+        for document in load_documents(path):
+            if not isinstance(document, dict):
+                continue
+            for message in signer_approval_document_failures(document):
+                failures.append(report(path, message, root))
+    return failures
+
+
 def _check_connector_routes(spec: dict) -> list[str]:
     failures: list[str] = []
     subnet_router = spec.get("subnetRouter")
@@ -1165,6 +1220,7 @@ def check_rendered_documents(
         messages.extend(secret_policy_document_failures(document))
         messages.extend(readonly_access_document_failures(document))
         messages.extend(certificate_policy_document_failures(document))
+        messages.extend(signer_approval_document_failures(document))
         messages.extend(application_policy_document_failures(document))
         if require_prune:
             messages.extend(prune_confirmation_document_failures(document))
@@ -2689,6 +2745,7 @@ def main() -> int:
             + check_secret_policy()
             + check_readonly_access()
             + check_certificate_policy()
+            + check_signer_approval()
             + check_tailscale_policy()
             + check_service_policy()
             + check_gateway_policy()
@@ -2709,6 +2766,7 @@ def main() -> int:
             + check_secret_policy()
             + check_readonly_access()
             + check_certificate_policy()
+            + check_signer_approval()
             + check_tailscale_policy()
             + check_service_policy()
             + check_gateway_policy()
