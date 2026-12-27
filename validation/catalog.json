@@ -105,7 +105,7 @@
       "path": "components/access",
       "project": "platform",
       "namespace": "argocd",
-      "wave": 9
+      "wave": 10
     }
   ]
 }

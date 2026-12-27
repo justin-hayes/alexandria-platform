@@ -162,7 +162,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "tailnet-route": 6,
             "platform-smoke-boundary": 7,
             "platform-smoke": 8,
-            "access": 9,
+            "access": 10,
         }
         found: dict[str, int] = {}
         for path in sorted((ROOT / "clusters/homelab/applications").glob("*.yaml")):

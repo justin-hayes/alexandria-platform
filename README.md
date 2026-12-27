@@ -33,7 +33,7 @@ flowchart LR
 | `tailnet-route` | Routes the Gateway address to the tailnet through a Tailscale Connector. | local source | 6 |
 | `platform-smoke-boundary` | Creates the restricted namespace, quotas and network policies for the smoke test. | local source | 7 |
 | `platform-smoke` | Proves the private HTTPS path with a two-part test workload. | local source | 8 |
-| `access` | Gives the operator Argo CD at its private address with GitHub sign-in. | local source | 9 |
+| `access` | Gives the operator Argo CD at its private address with GitHub sign-in. | local source | 10 |
 
 ## Design rules
 
