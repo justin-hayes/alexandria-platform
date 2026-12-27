@@ -6,6 +6,11 @@ metadata:
   finalizers:
     - resources-finalizer.argocd.argoproj.io
   annotations:
+    # Both this and selfHeal: false below keep a deleted ClusterRoleBinding
+    # deleted, so that removing it cuts off the read-only credential. With this,
+    # only a commit that changes components/readonly-access counts as a new
+    # desired state. Commits elsewhere on main do not sync it back.
+    argocd.argoproj.io/manifest-generate-paths: .
     argocd.argoproj.io/sync-options: Prune=confirm
     argocd.argoproj.io/sync-wave: "9"
 spec:
@@ -21,6 +26,8 @@ spec:
     automated:
       allowEmpty: false
       prune: true
-      selfHeal: true
+      # Unlike every other Application: self-healing would restore a deleted
+      # ClusterRoleBinding, which is how the operator revokes read-only access.
+      selfHeal: false
     syncOptions:
       - Prune=confirm

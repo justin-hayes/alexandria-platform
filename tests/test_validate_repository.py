@@ -191,6 +191,61 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             )
         self.assertEqual(found, expected_waves)
 
+    def test_only_the_revocable_application_turns_self_heal_off(self) -> None:
+        applications = ROOT / "clusters/homelab/applications"
+        paths_key = "argocd.argoproj.io/manifest-generate-paths"
+
+        def failures(name: str, mutate=lambda application: None) -> str:
+            application = yaml.safe_load(
+                (applications / f"{name}.yaml").read_text(encoding="utf-8")
+            )
+            mutate(application)
+            return "\n".join(
+                self.validator.application_policy_document_failures(application)
+            )
+
+        def self_heal(value: bool):
+            def mutate(application: dict) -> None:
+                application["spec"]["syncPolicy"]["automated"]["selfHeal"] = value
+
+            return mutate
+
+        self.assertEqual(failures("readonly-access"), "")
+        self.assertEqual(failures("access"), "")
+        self.assertIn(
+            "access must enable safe automated sync",
+            failures("access", self_heal(False)),
+        )
+        self.assertIn(
+            "readonly-access must enable automated sync without selfHeal",
+            failures("readonly-access", self_heal(True)),
+        )
+        self.assertIn(
+            paths_key,
+            failures(
+                "readonly-access",
+                lambda application: application["metadata"]["annotations"].pop(
+                    paths_key
+                ),
+            ),
+        )
+
+    def test_repository_check_rejects_self_heal_off_elsewhere(self) -> None:
+        repo = self.tmp / "repo"
+        shutil.copytree(ROOT, repo, ignore=shutil.ignore_patterns(".git"))
+        self.assertEqual(self.validator.check_argo_graph(repo), [])
+        application = repo / "clusters/homelab/applications/access.yaml"
+        application.write_text(
+            application.read_text(encoding="utf-8").replace(
+                "selfHeal: true", "selfHeal: false"
+            ),
+            encoding="utf-8",
+        )
+        self.assertIn(
+            "access must enable safe automated sync",
+            "\n".join(self.validator.check_argo_graph(repo)),
+        )
+
     def test_high_blast_resources_require_prune_confirmation_annotation(self) -> None:
         self.assertEqual(self.validator.check_prune_confirmation(ROOT), [])
         high_blast_kinds = {
