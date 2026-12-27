@@ -1,6 +1,8 @@
 # The read-only operator identity (ACCESS-07). Every resource is listed by name:
 # Secrets, ServiceAccount tokens, RBAC, certificate requests, exec, attach,
 # port-forward and proxies stay out, and scripts/validate_repository.py refuses them.
+# The readiness gate readonly-role keeps the same list (READONLY_RESOURCES in
+# alexandria-infra, scripts/verify_platform.py): change both together.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

@@ -746,6 +746,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             [user, user],
             [{**user, "name": "system:authenticated"}],
             [{**user, "kind": "Group"}],
+            [{**user, "apiGroup": ""}],
         ):
             with self.subTest(subjects=subjects):
                 self.assertIn(

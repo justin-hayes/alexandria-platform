@@ -749,6 +749,7 @@ def readonly_access_document_failures(document: dict) -> list[str]:
         not isinstance(subjects, list)
         or len(subjects) != 1
         or not isinstance(subjects[0], dict)
+        or subjects[0].get("apiGroup") != "rbac.authorization.k8s.io"
         or subjects[0].get("kind") != "User"
         or subjects[0].get("name") != READONLY_ROLE_NAME
     ):
