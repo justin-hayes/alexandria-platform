@@ -16,7 +16,8 @@
     "readonly-access",
     "access",
     "kubelet-serving-cert-approver",
-    "local-path-storage"
+    "local-path-storage",
+    "metrics-server"
   ],
   "workload_bindings": [],
   "applications": [
@@ -130,6 +131,13 @@
       "project": "platform",
       "namespace": "local-path-storage",
       "wave": 12
+    },
+    {
+      "name": "metrics-server",
+      "path": "components/metrics-server",
+      "project": "platform",
+      "namespace": "metrics-server",
+      "wave": 13
     }
   ]
 }

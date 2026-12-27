@@ -208,8 +208,8 @@ kind the `platform` project no longer permits, so the project keeps
 `StorageClass` until the class is gone. The steps are in `alexandria-infra`,
 `docs/platform/rollback-or-rebuild.md`.
 
-The `metrics-server` package is a local-only, not-yet-catalogued unit using the
-local source `components/metrics-server`. Based on the
+The `metrics-server` package is a local-only catalog unit (not a chart package)
+using the single local Git source `components/metrics-server`. Based on the
 `metrics-server` `v0.9.2` upstream manifest, it declares the `metrics-server`
 Namespace with `pod-security.kubernetes.io/enforce: restricted`, the RBAC,
 Service, one-replica Deployment and `APIService` `v1beta1.metrics.k8s.io`. Every
@@ -224,10 +224,14 @@ with the upstream arguments unchanged (`--cert-dir=/tmp`, `--secure-port=10250`,
 kubelet certificates. Repository checks forbid the `--kubelet-insecure-tls` and
 `--deprecated-kubelet-completely-insecure` container arguments with or without
 a value on local files and rendered output, so kubelet certificate verification
-stays on. The package holds no state: to recover its staged files, re-render
-`components/metrics-server` from Git and re-sync its Application once it is
-catalogued. It is not in the catalog or `clusters/homelab` yet, because k3s
-still supplies its own copy.
+stays on. k3s runs with `--disable=metrics-server`, so this package is the only
+owner of the `APIService`. The package holds no state: to recover it, restore
+the Application `metrics-server` from Git. Without it, only `kubectl top` and the
+`metrics` readiness gate stop working. Removal takes two pull requests: Argo CD
+refuses to confirm the deletion of an Application whose destination the
+`platform` project no longer permits, so the project keeps the destination until
+the package is gone. The steps are in `alexandria-infra`,
+`docs/platform/rollback-or-rebuild.md`.
 
 The catalog deliberately has no ApplicationSet, directory generator, recursive
 hierarchy, speculative environment overlay, or mutable package reference.
@@ -235,7 +239,7 @@ Applications join the catalog only when built, and unique ascending sync waves
 express their lifecycle order: cert-manager, external-secrets,
 cert-manager-desec-webhook, tailscale-operator, private-dns, gateway,
 tailnet-route, platform-smoke-boundary, platform-smoke, readonly-access, access,
-kubelet-serving-cert-approver, local-path-storage.
+kubelet-serving-cert-approver, local-path-storage, metrics-server.
 Local resources in
 chart-backed packages carry resource-level `argocd.argoproj.io/sync-wave`
 annotations so they apply after their chart's CRDs and controllers. Every child

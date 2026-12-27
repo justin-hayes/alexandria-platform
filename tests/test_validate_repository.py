@@ -167,6 +167,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "access": 10,
             "kubelet-serving-cert-approver": 11,
             "local-path-storage": 12,
+            "metrics-server": 13,
         }
         found: dict[str, int] = {}
         for path in sorted((ROOT / "clusters/homelab/applications").glob("*.yaml")):
@@ -3270,23 +3271,70 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
         self.assertIs(apiservice["spec"]["insecureSkipTLSVerify"], True)
 
+    def test_metrics_server_application_is_catalogued(self) -> None:
+        application = yaml.safe_load(
+            (ROOT / "clusters/homelab/applications/metrics-server.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(application["spec"]["project"], "platform")
+        self.assertEqual(
+            application["spec"]["source"]["path"], "components/metrics-server"
+        )
+        self.assertEqual(
+            application["spec"]["destination"]["namespace"], "metrics-server"
+        )
+        self.assertIn(
+            "applications/metrics-server.yaml",
+            yaml.safe_load(
+                (ROOT / "clusters/homelab/kustomization.yaml").read_text(
+                    encoding="utf-8"
+                )
+            )["resources"],
+        )
+        self.assertIn("metrics-server", self.validator.LOCAL_ONLY_APPLICATIONS)
+        projects = {
+            document["metadata"]["name"]: document["spec"]
+            for document in yaml.safe_load_all(
+                (ROOT / "clusters/homelab/bootstrap/projects.yaml").read_text(
+                    encoding="utf-8"
+                )
+            )
+        }
+        destination = {
+            "namespace": "metrics-server",
+            "server": "https://kubernetes.default.svc",
+        }
+        self.assertIn(destination, projects["platform"]["destinations"])
+        self.assertNotIn(destination, projects["mouseion"]["destinations"])
         catalog = json.loads(
             (ROOT / "validation/catalog.json").read_text(encoding="utf-8")
         )
-        self.assertNotIn("metrics-server", json.dumps(catalog))
-        for path in self.validator.yaml_files(ROOT):
-            for document in self.validator.load_documents(path):
-                if (
-                    not isinstance(document, dict)
-                    or document.get("kind") != "Application"
-                ):
-                    continue
-                self.assertNotIn(
-                    "metrics-server",
-                    json.dumps(document),
-                    str(path),
-                )
-
+        self.assertIn("metrics-server", catalog["lifecycle_units"])
+        self.assertIn(
+            {
+                "name": "metrics-server",
+                "path": "components/metrics-server",
+                "project": "platform",
+                "namespace": "metrics-server",
+                "wave": 13,
+            },
+            catalog["applications"],
+        )
+        waves = {entry["name"]: entry["wave"] for entry in catalog["applications"]}
+        self.assertGreater(
+            waves["metrics-server"], waves["kubelet-serving-cert-approver"]
+        )
+        ownership = json.loads(
+            (ROOT / "validation/ownership.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("metrics-server", ownership["reconciled"])
+        for claim in (
+            "apiregistration.k8s.io/v1/APIService//v1beta1.metrics.k8s.io",
+            "argoproj.io/v1alpha1/Application/argocd/metrics-server",
+            "v1/Namespace//metrics-server",
+        ):
+            self.assertIn(claim, ownership["resource_claims"]["reconciled"])
 
     def test_secret_scan_skips_only_explicit_known_bad_fixtures(self) -> None:
         leak_content = "token: " + "abcdefghijklmnopqrstuvwxyz123456\n"

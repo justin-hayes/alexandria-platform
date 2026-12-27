@@ -158,6 +158,7 @@ LOCAL_ONLY_APPLICATIONS = {
     "access",
     "kubelet-serving-cert-approver",
     "local-path-storage",
+    "metrics-server",
 }
 SUPPORTED_HELM_OPTIONS = {"releaseName", "values", "valuesObject"}
 UNSUPPORTED_SOURCE_OPTIONS = ("kustomize", "directory", "plugin", "ref")

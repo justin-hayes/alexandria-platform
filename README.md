@@ -37,15 +37,14 @@ flowchart LR
 | `access` | Gives the operator Argo CD at its private address with GitHub sign-in. | local source | 10 |
 | `kubelet-serving-cert-approver` | Approves kubelet serving certificate requests limited to the `kubernetes.io/kubelet-serving` signer. | local source | 11 |
 | `local-path-storage` | Provides the default `local-path` storage class from a directory on each Node. | local source | 12 |
+| `metrics-server` | Supplies Node and Pod CPU and memory figures to `kubectl top`. | local source | 13 |
 
 ## Design rules
 
 - **Exact versions:** Helm charts use an exact version and container images
   are pinned by digest.
 - **Explicit catalog:** every deployed package is listed explicitly in
-  `validation/catalog.json`; staged local components such as
-  `components/metrics-server` are not catalogued or deployed until the
-  cutover that activates them. There is no ApplicationSet, directory generator,
+  `validation/catalog.json`. There is no ApplicationSet, directory generator,
   recursive hierarchy, speculative environment overlay, or mutable package
   reference.
 - **Secrets only by reference:** manifests name secrets and let External
