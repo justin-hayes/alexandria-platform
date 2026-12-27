@@ -22,6 +22,12 @@
       "metadata.namespace",
       "spec.ports"
     ],
+    "storage.k8s.io/v1/StorageClass": [
+      "metadata.name",
+      "provisioner",
+      "volumeBindingMode",
+      "reclaimPolicy"
+    ],
     "gateway.networking.k8s.io/v1/HTTPRoute": [
       "metadata.name",
       "metadata.namespace",

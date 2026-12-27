@@ -156,6 +156,21 @@ App's `clientID` and `clientSecret`, labelled
 namespace, its Gateway access label, the sign-in settings, the permissions and
 the network restriction on `argocd-server` belong to `alexandria-infra`.
 
+The `local-path-storage` package is a local-only, not-yet-catalogued unit using
+the local source `components/local-path-storage`. Based on the
+`local-path-provisioner` `v0.0.39` upstream manifest, it declares the
+`local-path-storage` Namespace with `pod-security.kubernetes.io/enforce:
+privileged`, the default `StorageClass` `local-path` with `volumeBindingMode:
+WaitForFirstConsumer` and `reclaimPolicy: Delete`, and the provisioner RBAC,
+ConfigMap and Deployment. Every Node uses the data directory
+`/var/mnt/local-path-provisioner`, configured in the provisioner ConfigMap
+`nodePathMap` and mounted as a hostPath. The provisioner runs
+`docker.io/rancher/local-path-provisioner:v0.0.39@sha256:1032cd465cdc5be1a30ac0516d19faa853effcb8affba6b5a3d9c71779dc54a7`;
+helper Pods run
+`docker.io/library/busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028`.
+It is not in the catalog or `clusters/homelab` yet, because k3s still supplies
+this storage.
+
 The catalog deliberately has no ApplicationSet, directory generator, recursive
 hierarchy, speculative environment overlay, or mutable package reference.
 Applications join the catalog only when built, and unique ascending sync waves
