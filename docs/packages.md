@@ -161,7 +161,8 @@ hierarchy, speculative environment overlay, or mutable package reference.
 Applications join the catalog only when built, and unique ascending sync waves
 express their lifecycle order: cert-manager, external-secrets,
 cert-manager-desec-webhook, tailscale-operator, private-dns, gateway,
-tailnet-route, platform-smoke-boundary, platform-smoke, access. Local resources in
+tailnet-route, platform-smoke-boundary, platform-smoke, readonly-access, access.
+Local resources in
 chart-backed packages carry resource-level `argocd.argoproj.io/sync-wave`
 annotations so they apply after their chart's CRDs and controllers. Every child
 Application sets `Prune=confirm` in both its `argocd.argoproj.io/sync-options`

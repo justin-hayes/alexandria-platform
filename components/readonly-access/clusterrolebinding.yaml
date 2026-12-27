@@ -1,0 +1,12 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: alexandria-readonly
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: alexandria-readonly
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: alexandria-readonly
