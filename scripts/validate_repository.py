@@ -130,6 +130,7 @@ LOCAL_ONLY_APPLICATIONS = {
     "tailnet-route",
     "platform-smoke-boundary",
     "platform-smoke",
+    "access",
 }
 SUPPORTED_HELM_OPTIONS = {"releaseName", "values", "valuesObject"}
 UNSUPPORTED_SOURCE_OPTIONS = ("kustomize", "directory", "plugin", "ref")

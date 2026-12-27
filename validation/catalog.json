@@ -12,7 +12,8 @@
     "gateway",
     "tailnet-route",
     "platform-smoke-boundary",
-    "platform-smoke"
+    "platform-smoke",
+    "access"
   ],
   "workload_bindings": [],
   "applications": [
@@ -98,6 +99,13 @@
       "project": "platform",
       "namespace": "platform-smoke",
       "wave": 8
+    },
+    {
+      "name": "access",
+      "path": "components/access",
+      "project": "platform",
+      "namespace": "argocd",
+      "wave": 9
     }
   ]
 }

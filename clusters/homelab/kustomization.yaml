@@ -11,3 +11,4 @@ resources:
   - applications/tailnet-route.yaml
   - applications/platform-smoke-boundary.yaml
   - applications/platform-smoke.yaml
+  - applications/access.yaml

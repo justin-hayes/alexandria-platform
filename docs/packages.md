@@ -148,12 +148,20 @@ Internet `1.1.1.1:443`, UDP `8081`, and port 80 are refused. `netexec` also
 listens on UDP 8081, an undeclared port that the default-deny policy rejects,
 and no PersistentVolumeClaims or privileged containers are declared.
 
+`access` declares Argo CD's `HTTPRoute` for `argocd.apps.justinhayes.me`, from
+the shared Gateway's HTTPS listener to Service `argocd-server` port 80, and an
+`ExternalSecret` that creates `argocd/argocd-dex-github` with the GitHub OAuth
+App's `clientID` and `clientSecret`, labelled
+`app.kubernetes.io/part-of: argocd` so Argo CD can read it. The `argocd`
+namespace, its Gateway access label, the sign-in settings, the permissions and
+the network restriction on `argocd-server` belong to `alexandria-infra`.
+
 The catalog deliberately has no ApplicationSet, directory generator, recursive
 hierarchy, speculative environment overlay, or mutable package reference.
 Applications join the catalog only when built, and unique ascending sync waves
 express their lifecycle order: cert-manager, external-secrets,
 cert-manager-desec-webhook, tailscale-operator, private-dns, gateway,
-tailnet-route, platform-smoke-boundary, platform-smoke. Local resources in
+tailnet-route, platform-smoke-boundary, platform-smoke, access. Local resources in
 chart-backed packages carry resource-level `argocd.argoproj.io/sync-wave`
 annotations so they apply after their chart's CRDs and controllers. Every child
 Application sets `Prune=confirm` in both its `argocd.argoproj.io/sync-options`

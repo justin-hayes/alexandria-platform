@@ -12,7 +12,8 @@
     "gateway",
     "tailnet-route",
     "platform-smoke-boundary",
-    "platform-smoke"
+    "platform-smoke",
+    "access"
   ],
   "resource_claims": {
     "bootstrap": [
@@ -20,6 +21,7 @@
       "argoproj.io/v1alpha1/AppProject/argocd/mouseion"
     ],
     "reconciled": [
+      "argoproj.io/v1alpha1/Application/argocd/access",
       "argoproj.io/v1alpha1/Application/argocd/cert-manager",
       "argoproj.io/v1alpha1/Application/argocd/cert-manager-desec-webhook",
       "argoproj.io/v1alpha1/Application/argocd/external-secrets",
