@@ -228,3 +228,11 @@ Locally declared high-blast-radius resources (Namespaces, Gateway,
 Certificates, and ClusterSecretStores) also carry the resource-level
 `argocd.argoproj.io/sync-options: Prune=confirm` annotation. Chart-internal
 webhook TLS Certificates are chart-managed and cannot carry local annotations.
+
+Renovate opens update pull requests for the container images pinned in the
+`local-path-storage`, `metrics-server` and `kubelet-serving-cert-approver`
+Deployments without merging them automatically. Because Renovate changes only
+the image reference, the reviewer of such a pull request also compares the
+upstream manifests of both versions and applies any other changed fields by
+hand. The `busybox` helper image in the `local-path-storage` ConfigMap is still
+updated by hand.
