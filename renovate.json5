@@ -11,12 +11,24 @@
   minimumReleaseAge: "3 days",
   dependencyDashboard: { enabled: true },
   vulnerabilityAlerts: { enabled: true },
-  enabledManagers: ["github-actions"],
+  enabledManagers: ["github-actions", "kubernetes"],
   "github-actions": { semanticCommitType: "ci", pinDigests: true },
+  "kubernetes": {
+    "managerFilePatterns": [
+      "/^components\\/local-path-storage\\/deployment\\.yaml$/",
+      "/^components\\/metrics-server\\/deployment\\.yaml$/",
+      "/^components\\/kubelet-serving-cert-approver\\/deployment\\.yaml$/",
+    ],
+  },
   packageRules: [
     {
       matchDatasources: ["docker", "helm"],
       enabled: false,
+    },
+    {
+      matchManagers: ["kubernetes"],
+      matchDatasources: ["docker"],
+      enabled: true,
     },
   ],
 }
