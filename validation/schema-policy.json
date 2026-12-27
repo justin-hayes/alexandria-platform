@@ -123,6 +123,17 @@
       "spec.target.deletionPolicy",
       "spec.data"
     ],
+    "rbac.authorization.k8s.io/v1/ClusterRole": [
+      "metadata.name",
+      "rules"
+    ],
+    "rbac.authorization.k8s.io/v1/ClusterRoleBinding": [
+      "metadata.name",
+      "roleRef.name",
+      "roleRef.kind",
+      "roleRef.apiGroup",
+      "subjects"
+    ],
     "argoproj.io/v1alpha1/AppProject": [
       "metadata.name",
       "metadata.namespace",

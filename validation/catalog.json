@@ -12,7 +12,8 @@
     "gateway",
     "tailnet-route",
     "platform-smoke-boundary",
-    "platform-smoke"
+    "platform-smoke",
+    "readonly-access"
   ],
   "workload_bindings": [],
   "applications": [
@@ -98,6 +99,13 @@
       "project": "platform",
       "namespace": "platform-smoke",
       "wave": 8
+    },
+    {
+      "name": "readonly-access",
+      "path": "components/readonly-access",
+      "project": "platform",
+      "namespace": "kube-system",
+      "wave": 9
     }
   ]
 }

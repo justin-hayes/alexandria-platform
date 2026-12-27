@@ -12,7 +12,8 @@
     "gateway",
     "tailnet-route",
     "platform-smoke-boundary",
-    "platform-smoke"
+    "platform-smoke",
+    "readonly-access"
   ],
   "resource_claims": {
     "bootstrap": [
@@ -27,9 +28,12 @@
       "argoproj.io/v1alpha1/Application/argocd/platform-smoke",
       "argoproj.io/v1alpha1/Application/argocd/platform-smoke-boundary",
       "argoproj.io/v1alpha1/Application/argocd/private-dns",
+      "argoproj.io/v1alpha1/Application/argocd/readonly-access",
       "argoproj.io/v1alpha1/Application/argocd/tailscale-operator",
       "argoproj.io/v1alpha1/Application/argocd/tailnet-route",
       "gateway.networking.k8s.io/v1/Gateway/platform-gateway/shared",
+      "rbac.authorization.k8s.io/v1/ClusterRole//alexandria-readonly",
+      "rbac.authorization.k8s.io/v1/ClusterRoleBinding//alexandria-readonly",
       "tailscale.com/v1alpha1/Connector//gateway-route",
       "tailscale.com/v1alpha1/ProxyClass//gateway-route",
       "tailscale.com/v1alpha1/ProxyClass//private-dns",
