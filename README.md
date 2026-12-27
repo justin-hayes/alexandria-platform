@@ -40,8 +40,10 @@ flowchart LR
 
 - **Exact versions:** Helm charts use an exact version and container images
   are pinned by digest.
-- **Explicit catalog:** every package is listed explicitly in
-  `validation/catalog.json`; there is no ApplicationSet, directory generator,
+- **Explicit catalog:** every deployed package is listed explicitly in
+  `validation/catalog.json`; staged local components such as
+  `components/local-path-storage` are not catalogued or deployed until the
+  cutover that activates them. There is no ApplicationSet, directory generator,
   recursive hierarchy, speculative environment overlay, or mutable package
   reference.
 - **Secrets only by reference:** manifests name secrets and let External

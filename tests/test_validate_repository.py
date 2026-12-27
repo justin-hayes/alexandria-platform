@@ -375,8 +375,16 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             for document in rendered:
                 if document.get("kind") != "Role":
                     continue
+                namespace = document.get("metadata", {}).get("namespace")
+                if component.name == "local-path-storage":
+                    self.assertEqual(namespace, "local-path-storage", str(component))
+                    for rule in document.get("rules", []):
+                        resources = rule.get("resources", [])
+                        self.assertNotIn("secrets", resources, str(component))
+                        self.assertNotIn("*", resources, str(component))
+                    continue
                 self.assertEqual(
-                    document.get("metadata", {}).get("namespace"),
+                    namespace,
                     "platform-gateway",
                     str(component),
                 )
@@ -2441,6 +2449,85 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             ),
             [],
         )
+
+    def test_local_path_storage_package_declares_privileged_namespace_class_and_pinned_images(
+        self,
+    ) -> None:
+        documents = self.render_component("components/local-path-storage")
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        namespace = by_kind_name[("Namespace", "local-path-storage")]
+        self.assertEqual(
+            namespace["metadata"]["labels"],
+            {"pod-security.kubernetes.io/enforce": "privileged"},
+        )
+        self.assertEqual(
+            namespace["metadata"]["annotations"]["argocd.argoproj.io/sync-options"],
+            "Prune=confirm",
+        )
+
+        storage_class = by_kind_name[("StorageClass", "local-path")]
+        self.assertEqual(
+            storage_class["metadata"]["annotations"],
+            {"storageclass.kubernetes.io/is-default-class": "true"},
+        )
+        self.assertEqual(storage_class["provisioner"], "rancher.io/local-path")
+        self.assertEqual(storage_class["volumeBindingMode"], "WaitForFirstConsumer")
+        self.assertEqual(storage_class["reclaimPolicy"], "Delete")
+
+        config = by_kind_name[("ConfigMap", "local-path-config")]
+        self.assertEqual(config["metadata"]["namespace"], "local-path-storage")
+        self.assertEqual(
+            json.loads(config["data"]["config.json"])["nodePathMap"],
+            [
+                {
+                    "node": "DEFAULT_PATH_FOR_NON_LISTED_NODES",
+                    "paths": ["/var/mnt/local-path-provisioner"],
+                }
+            ],
+        )
+        helper_pod = yaml.safe_load(config["data"]["helperPod.yaml"])
+        self.assertEqual(
+            helper_pod["spec"]["containers"][0]["image"],
+            "docker.io/library/busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028",
+        )
+
+        deployment = by_kind_name[("Deployment", "local-path-provisioner")]
+        pod_spec = deployment["spec"]["template"]["spec"]
+        container = pod_spec["containers"][0]
+        self.assertEqual(
+            container["image"],
+            "docker.io/rancher/local-path-provisioner:v0.0.39@sha256:1032cd465cdc5be1a30ac0516d19faa853effcb8affba6b5a3d9c71779dc54a7",
+        )
+        volume_mounts = {
+            mount["mountPath"]: mount["name"]
+            for mount in container["volumeMounts"]
+        }
+        self.assertIn("/var/mnt/local-path-provisioner", volume_mounts)
+        volumes = {volume["name"]: volume for volume in pod_spec["volumes"]}
+        host_path = volumes[
+            volume_mounts["/var/mnt/local-path-provisioner"]
+        ]["hostPath"]
+        self.assertEqual(host_path["path"], "/var/mnt/local-path-provisioner")
+
+        catalog = json.loads(
+            (ROOT / "validation/catalog.json").read_text(encoding="utf-8")
+        )
+        self.assertNotIn("local-path-storage", json.dumps(catalog))
+        for path in self.validator.yaml_files(ROOT):
+            for document in self.validator.load_documents(path):
+                if (
+                    not isinstance(document, dict)
+                    or document.get("kind") != "Application"
+                ):
+                    continue
+                self.assertNotIn(
+                    "local-path-storage",
+                    json.dumps(document),
+                    str(path),
+                )
 
     def test_secret_scan_skips_only_explicit_known_bad_fixtures(self) -> None:
         leak_content = "token: " + "abcdefghijklmnopqrstuvwxyz123456\n"
