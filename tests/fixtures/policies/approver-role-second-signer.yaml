@@ -1,0 +1,11 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: approver-second-signer
+rules:
+  - apiGroups: ["certificates.k8s.io"]
+    resources: ["signers"]
+    resourceNames:
+      - kubernetes.io/kubelet-serving
+      - example.com/other-signer
+    verbs: ["approve"]

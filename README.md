@@ -35,6 +35,7 @@ flowchart LR
 | `platform-smoke` | Proves the private HTTPS path with a two-part test workload. | local source | 8 |
 | `readonly-access` | Grants the read-only operator identity named resources, without Secrets or changes. | local source | 9 |
 | `access` | Gives the operator Argo CD at its private address with GitHub sign-in. | local source | 10 |
+| `kubelet-serving-cert-approver` | Approves kubelet serving certificate requests limited to the `kubernetes.io/kubelet-serving` signer. | local source | 11 |
 
 ## Design rules
 

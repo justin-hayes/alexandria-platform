@@ -22,6 +22,8 @@ spec:
       server: https://kubernetes.default.svc
     - namespace: kube-system
       server: https://kubernetes.default.svc
+    - namespace: kubelet-serving-cert-approver
+      server: https://kubernetes.default.svc
     - namespace: platform-gateway
       server: https://kubernetes.default.svc
     - namespace: platform-dns

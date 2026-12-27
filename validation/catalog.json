@@ -14,7 +14,8 @@
     "platform-smoke-boundary",
     "platform-smoke",
     "readonly-access",
-    "access"
+    "access",
+    "kubelet-serving-cert-approver"
   ],
   "workload_bindings": [],
   "applications": [
@@ -114,6 +115,13 @@
       "project": "platform",
       "namespace": "argocd",
       "wave": 10
+    },
+    {
+      "name": "kubelet-serving-cert-approver",
+      "path": "components/kubelet-serving-cert-approver",
+      "project": "platform",
+      "namespace": "kubelet-serving-cert-approver",
+      "wave": 11
     }
   ]
 }
