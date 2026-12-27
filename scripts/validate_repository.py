@@ -890,6 +890,81 @@ def check_signer_approval(root: Path = ROOT) -> list[str]:
     return failures
 
 
+
+
+KUBELET_INSECURE_TLS = "--kubelet-insecure-tls"
+
+
+def _document_pod_specs(document: dict) -> list[dict]:
+    spec = document.get("spec")
+    spec = spec if isinstance(spec, dict) else {}
+    if document.get("kind") == "Pod":
+        return [spec]
+    specs: list[dict] = []
+    template = spec.get("template")
+    if isinstance(template, dict):
+        template_spec = template.get("spec")
+        if isinstance(template_spec, dict):
+            specs.append(template_spec)
+    job_template = spec.get("jobTemplate")
+    if isinstance(job_template, dict):
+        job_spec = job_template.get("spec")
+        job_spec = job_spec if isinstance(job_spec, dict) else {}
+        cron_template = job_spec.get("template")
+        if isinstance(cron_template, dict):
+            cron_spec = cron_template.get("spec")
+            if isinstance(cron_spec, dict):
+                specs.append(cron_spec)
+    return specs
+
+
+def kubelet_tls_document_failures(document: dict) -> list[str]:
+    failures: list[str] = []
+    metadata = document.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    workload = (
+        f"{document.get('kind', 'resource')} {metadata.get('name', '<unnamed>')}"
+    )
+    for pod_spec in _document_pod_specs(document):
+        for field in ("containers", "initContainers", "ephemeralContainers"):
+            containers = pod_spec.get(field)
+            if not isinstance(containers, list):
+                continue
+            for container in containers:
+                if not isinstance(container, dict):
+                    continue
+                name = container.get("name", "<unnamed>")
+                for key in ("args", "command"):
+                    tokens = container.get(key)
+                    if not isinstance(tokens, list):
+                        continue
+                    for token in tokens:
+                        if not isinstance(token, str):
+                            continue
+                        if token == KUBELET_INSECURE_TLS or token.startswith(
+                            f"{KUBELET_INSECURE_TLS}="
+                        ):
+                            failures.append(
+                                f"{workload} container {name} must not pass {token}"
+                            )
+    return failures
+
+
+def check_kubelet_tls_policy(root: Path = ROOT) -> list[str]:
+    failures: list[str] = []
+    for path in yaml_files(root):
+        if path.name == "kustomization.yaml":
+            continue
+        for document in load_documents(path):
+            if not isinstance(document, dict):
+                continue
+            for message in kubelet_tls_document_failures(document):
+                failures.append(report(path, message, root))
+    return failures
+
+
+
+
 def _check_connector_routes(spec: dict) -> list[str]:
     failures: list[str] = []
     subnet_router = spec.get("subnetRouter")
@@ -1221,6 +1296,7 @@ def check_rendered_documents(
         messages.extend(readonly_access_document_failures(document))
         messages.extend(certificate_policy_document_failures(document))
         messages.extend(signer_approval_document_failures(document))
+        messages.extend(kubelet_tls_document_failures(document))
         messages.extend(application_policy_document_failures(document))
         if require_prune:
             messages.extend(prune_confirmation_document_failures(document))
@@ -2746,6 +2822,7 @@ def main() -> int:
             + check_readonly_access()
             + check_certificate_policy()
             + check_signer_approval()
+            + check_kubelet_tls_policy()
             + check_tailscale_policy()
             + check_service_policy()
             + check_gateway_policy()
@@ -2767,6 +2844,7 @@ def main() -> int:
             + check_readonly_access()
             + check_certificate_policy()
             + check_signer_approval()
+            + check_kubelet_tls_policy()
             + check_tailscale_policy()
             + check_service_policy()
             + check_gateway_policy()

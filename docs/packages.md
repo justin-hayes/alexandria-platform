@@ -193,6 +193,24 @@ helper Pods run
 It is not in the catalog or `clusters/homelab` yet, because k3s still supplies
 this storage.
 
+The `metrics-server` package is a local-only, not-yet-catalogued unit using the
+local source `components/metrics-server`. Based on the
+`metrics-server` `v0.9.2` upstream manifest, it declares the `metrics-server`
+Namespace with `pod-security.kubernetes.io/enforce: restricted`, the RBAC,
+Service, one-replica Deployment and `APIService` `v1beta1.metrics.k8s.io`. Every
+namespaced object, binding subject and the `APIService` point to the
+`metrics-server` namespace; the only exception is the upstream RoleBinding
+`metrics-server-auth-reader`, which stays in `kube-system` so Metrics Server can
+read the API server authentication configuration there. The Deployment runs
+`registry.k8s.io/metrics-server/metrics-server:v0.9.2@sha256:4d9d1c00911c693b5c17f5306c76955822a9c4b822ae6e8d37ff6829b5eadbd1`
+with the upstream arguments unchanged (`--cert-dir=/tmp`, `--secure-port=10250`,
+`--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname`,
+`--kubelet-use-node-status-port`, `--metric-resolution=15s`), so it verifies
+kubelet certificates. Repository checks forbid the `--kubelet-insecure-tls`
+container argument with or without a value on local files and rendered output.
+It is not in the catalog or `clusters/homelab` yet, because k3s still supplies
+its own copy.
+
 The catalog deliberately has no ApplicationSet, directory generator, recursive
 hierarchy, speculative environment overlay, or mutable package reference.
 Applications join the catalog only when built, and unique ascending sync waves
