@@ -797,6 +797,93 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     self.readonly_access_failures(yaml.safe_dump(document)), ""
                 )
 
+    def test_readonly_role_grants_only_the_metrics_and_storage_reads(self) -> None:
+        role = yaml.safe_load(
+            (ROOT / "components/readonly-access/clusterrole.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+
+        def rule(api_group: str, resources: list[str], verbs: list[str]) -> dict:
+            return {
+                "apiGroups": [api_group],
+                "resources": resources,
+                "verbs": verbs,
+            }
+
+        reads = ["get", "list", "watch"]
+        self.assertEqual(
+            role["rules"],
+            [
+                rule(
+                    "",
+                    [
+                        "configmaps",
+                        "endpoints",
+                        "events",
+                        "limitranges",
+                        "namespaces",
+                        "nodes",
+                        "pods",
+                        "resourcequotas",
+                        "serviceaccounts",
+                        "services",
+                    ],
+                    reads,
+                ),
+                rule("", ["pods/log"], ["get"]),
+                rule(
+                    "apps",
+                    ["daemonsets", "deployments", "replicasets", "statefulsets"],
+                    reads,
+                ),
+                rule("batch", ["jobs"], reads),
+                rule("discovery.k8s.io", ["endpointslices"], reads),
+                rule("events.k8s.io", ["events"], reads),
+                rule("apiextensions.k8s.io", ["customresourcedefinitions"], reads),
+                rule("apiregistration.k8s.io", ["apiservices"], reads),
+                rule(
+                    "admissionregistration.k8s.io",
+                    [
+                        "mutatingwebhookconfigurations",
+                        "validatingwebhookconfigurations",
+                    ],
+                    reads,
+                ),
+                rule("networking.k8s.io", ["networkpolicies"], reads),
+                rule("argoproj.io", ["applications", "appprojects"], reads),
+                rule("cert-manager.io", ["certificates", "issuers"], reads),
+                rule("acme.cert-manager.io", ["challenges", "orders"], reads),
+                rule(
+                    "external-secrets.io",
+                    ["clustersecretstores", "externalsecrets"],
+                    reads,
+                ),
+                rule(
+                    "gateway.networking.k8s.io",
+                    ["gatewayclasses", "gateways", "httproutes"],
+                    reads,
+                ),
+                rule(
+                    "cilium.io",
+                    [
+                        "ciliumendpoints",
+                        "ciliumidentities",
+                        "ciliumnetworkpolicies",
+                        "ciliumnodes",
+                    ],
+                    reads,
+                ),
+                rule(
+                    "tailscale.com",
+                    ["connectors", "proxyclasses", "proxygroups"],
+                    reads,
+                ),
+                rule("metrics.k8s.io", ["nodes", "pods"], reads),
+                rule("storage.k8s.io", ["storageclasses"], reads),
+            ],
+        )
+
     def test_readonly_binding_has_exactly_the_one_user(self) -> None:
         binding = yaml.safe_load(
             (ROOT / "components/readonly-access/clusterrolebinding.yaml").read_text(
@@ -1081,6 +1168,22 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     },
                 },
             ],
+        )
+
+    def test_tailscale_namespace_declares_privileged_pod_security_label(self) -> None:
+        documents = self.render_component("components/tailscale")
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        namespace = by_kind_name[("Namespace", "tailscale")]
+        self.assertEqual(
+            namespace["metadata"]["labels"],
+            {"pod-security.kubernetes.io/enforce": "privileged"},
+        )
+        self.assertEqual(
+            namespace["metadata"]["annotations"]["argocd.argoproj.io/sync-options"],
+            "Prune=confirm",
         )
 
     def test_tailscale_rendered_policy_passes_for_repository(self) -> None:
