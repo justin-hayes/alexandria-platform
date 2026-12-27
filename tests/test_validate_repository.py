@@ -1083,6 +1083,22 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             ],
         )
 
+    def test_tailscale_namespace_declares_privileged_pod_security_label(self) -> None:
+        documents = self.render_component("components/tailscale")
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        namespace = by_kind_name[("Namespace", "tailscale")]
+        self.assertEqual(
+            namespace["metadata"]["labels"],
+            {"pod-security.kubernetes.io/enforce": "privileged"},
+        )
+        self.assertEqual(
+            namespace["metadata"]["annotations"]["argocd.argoproj.io/sync-options"],
+            "Prune=confirm",
+        )
+
     def test_tailscale_rendered_policy_passes_for_repository(self) -> None:
         self.assertEqual(self.validator.check_tailscale_policy(ROOT), [])
 
