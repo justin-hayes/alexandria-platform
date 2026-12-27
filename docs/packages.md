@@ -54,10 +54,13 @@ disabled. Its local `components/tailscale` source creates the `tailscale`
 Namespace and the `operator-oauth` `ExternalSecret`, which materializes the
 chart's `operator-oauth` Secret keys `client_id` and `client_secret` from
 Bitwarden keys `tailscale.operator-oauth.client_id` and
-`tailscale.operator-oauth.client_secret`. Rendered output checks forbid
-Tailscale `Ingress` resources and OAuth credential Secrets or values, and
-require any `Connector` to advertise only `192.168.0.240/32`; private DNS is
-delivered by the `private-dns` package.
+`tailscale.operator-oauth.client_secret`. The Namespace carries
+`pod-security.kubernetes.io/enforce: privileged` because the Tailscale proxies
+run privileged Pods: Talos enforces the `baseline` policy in a namespace
+without the label, while on k3s the label changes nothing. Rendered output
+checks forbid Tailscale `Ingress` resources and OAuth credential Secrets or
+values, and require any `Connector` to advertise only `192.168.0.240/32`;
+private DNS is delivered by the `private-dns` package.
 
 The `private-dns` package is a local-only catalog unit (not a chart package)
 using the single local Git source `components/private-dns`. It
