@@ -15,7 +15,8 @@
     "platform-smoke",
     "readonly-access",
     "access",
-    "kubelet-serving-cert-approver"
+    "kubelet-serving-cert-approver",
+    "local-path-storage"
   ],
   "resource_claims": {
     "bootstrap": [
@@ -29,6 +30,7 @@
       "argoproj.io/v1alpha1/Application/argocd/external-secrets",
       "argoproj.io/v1alpha1/Application/argocd/gateway",
       "argoproj.io/v1alpha1/Application/argocd/kubelet-serving-cert-approver",
+      "argoproj.io/v1alpha1/Application/argocd/local-path-storage",
       "argoproj.io/v1alpha1/Application/argocd/platform-smoke",
       "argoproj.io/v1alpha1/Application/argocd/platform-smoke-boundary",
       "argoproj.io/v1alpha1/Application/argocd/private-dns",
@@ -38,12 +40,14 @@
       "gateway.networking.k8s.io/v1/Gateway/platform-gateway/shared",
       "rbac.authorization.k8s.io/v1/ClusterRole//alexandria-readonly",
       "rbac.authorization.k8s.io/v1/ClusterRoleBinding//alexandria-readonly",
+      "storage.k8s.io/v1/StorageClass//local-path",
       "tailscale.com/v1alpha1/Connector//gateway-route",
       "tailscale.com/v1alpha1/ProxyClass//gateway-route",
       "tailscale.com/v1alpha1/ProxyClass//private-dns",
       "v1/ConfigMap/platform-dns/private-dns",
       "v1/Namespace//cert-manager",
       "v1/Namespace//kubelet-serving-cert-approver",
+      "v1/Namespace//local-path-storage",
       "v1/Namespace//platform-dns",
       "v1/Namespace//platform-gateway",
       "v1/Namespace//platform-smoke",

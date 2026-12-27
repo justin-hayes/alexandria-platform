@@ -36,6 +36,7 @@ flowchart LR
 | `readonly-access` | Grants the read-only operator identity named resources, without Secrets or changes. | local source | 9 |
 | `access` | Gives the operator Argo CD at its private address with GitHub sign-in. | local source | 10 |
 | `kubelet-serving-cert-approver` | Approves kubelet serving certificate requests limited to the `kubernetes.io/kubelet-serving` signer. | local source | 11 |
+| `local-path-storage` | Provides the default `local-path` storage class from a directory on each Node. | local source | 12 |
 
 ## Design rules
 
@@ -43,7 +44,7 @@ flowchart LR
   are pinned by digest.
 - **Explicit catalog:** every deployed package is listed explicitly in
   `validation/catalog.json`; staged local components such as
-  `components/local-path-storage` are not catalogued or deployed until the
+  `components/metrics-server` are not catalogued or deployed until the
   cutover that activates them. There is no ApplicationSet, directory generator,
   recursive hierarchy, speculative environment overlay, or mutable package
   reference.

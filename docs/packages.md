@@ -186,9 +186,9 @@ turn kubelet verification off in Metrics Server or pass a forbidden insecure
 flag; roll back the Application and restore it from Git. On k3s the approver
 has nothing to approve, so its absence does not block Metrics Server.
 
-The `local-path-storage` package is a local-only, not-yet-catalogued unit using
-the local source `components/local-path-storage`. Based on the
-`local-path-provisioner` `v0.0.39` upstream manifest, it declares the
+The `local-path-storage` package is a local-only catalog unit (not a chart
+package) using the single local Git source `components/local-path-storage`.
+Based on the `local-path-provisioner` `v0.0.39` upstream manifest, it declares the
 `local-path-storage` Namespace with `pod-security.kubernetes.io/enforce:
 privileged`, the default `StorageClass` `local-path` with `volumeBindingMode:
 WaitForFirstConsumer` and `reclaimPolicy: Delete`, and the provisioner RBAC,
@@ -198,8 +198,15 @@ ConfigMap and Deployment. Every Node uses the data directory
 `docker.io/rancher/local-path-provisioner:v0.0.39@sha256:1032cd465cdc5be1a30ac0516d19faa853effcb8affba6b5a3d9c71779dc54a7`;
 helper Pods run
 `docker.io/library/busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028`.
-It is not in the catalog or `clusters/homelab` yet, because k3s still supplies
-this storage.
+k3s runs with `--disable=local-storage`, so this package is the only owner of the
+`local-path` class. Repository checks on local files and rendered output reject
+a second default StorageClass, and any default other than `local-path` with
+provisioner `rancher.io/local-path`. Deleting the package deletes the
+provisioner but not the data directories, so check that no volume is left
+first. Removal takes two pull requests: Argo CD does not delete a resource whose
+kind the `platform` project no longer permits, so the project keeps
+`StorageClass` until the class is gone. The steps are in `alexandria-infra`,
+`docs/platform/rollback-or-rebuild.md`.
 
 The `metrics-server` package is a local-only, not-yet-catalogued unit using the
 local source `components/metrics-server`. Based on the
@@ -228,7 +235,7 @@ Applications join the catalog only when built, and unique ascending sync waves
 express their lifecycle order: cert-manager, external-secrets,
 cert-manager-desec-webhook, tailscale-operator, private-dns, gateway,
 tailnet-route, platform-smoke-boundary, platform-smoke, readonly-access, access,
-kubelet-serving-cert-approver.
+kubelet-serving-cert-approver, local-path-storage.
 Local resources in
 chart-backed packages carry resource-level `argocd.argoproj.io/sync-wave`
 annotations so they apply after their chart's CRDs and controllers. Every child

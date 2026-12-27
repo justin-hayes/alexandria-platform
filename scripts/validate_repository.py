@@ -129,6 +129,12 @@ READONLY_EXCLUDED_RESOURCES = {
 }
 READONLY_EXCLUDED_GROUPS = {"rbac.authorization.k8s.io", "certificates.k8s.io"}
 KUBELET_SERVING_SIGNER = "kubernetes.io/kubelet-serving"
+DEFAULT_STORAGE_CLASS_ANNOTATIONS = (
+    "storageclass.kubernetes.io/is-default-class",
+    "storageclass.beta.kubernetes.io/is-default-class",
+)
+DEFAULT_STORAGE_CLASS_NAME = "local-path"
+DEFAULT_STORAGE_CLASS_PROVISIONER = "rancher.io/local-path"
 PROTECTED_SECRET_NAMES = {
     "desec-io-token",
     "wildcard-apps-tls",
@@ -151,6 +157,7 @@ LOCAL_ONLY_APPLICATIONS = {
     "readonly-access",
     "access",
     "kubelet-serving-cert-approver",
+    "local-path-storage",
 }
 SUPPORTED_HELM_OPTIONS = {"releaseName", "values", "valuesObject"}
 UNSUPPORTED_SOURCE_OPTIONS = ("kustomize", "directory", "plugin", "ref")
@@ -992,6 +999,57 @@ def check_kubelet_tls_policy(root: Path = ROOT) -> list[str]:
 
 
 
+def _is_default_storage_class(document: dict) -> bool:
+    if document.get("kind") != "StorageClass":
+        return False
+    metadata = document.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    annotations = metadata.get("annotations")
+    annotations = annotations if isinstance(annotations, dict) else {}
+    return any(
+        annotations.get(key) in ("true", True)
+        for key in DEFAULT_STORAGE_CLASS_ANNOTATIONS
+    )
+
+
+def default_storage_class_failures(documents: Iterable[object]) -> list[str]:
+    """Judge one configuration as a whole: at most one default, and only local-path."""
+    failures: list[str] = []
+    names: list[str] = []
+    for document in documents:
+        for resource in document_resources(document):
+            if not _is_default_storage_class(resource):
+                continue
+            name = str(resource["metadata"].get("name"))
+            names.append(name)
+            if (
+                name != DEFAULT_STORAGE_CLASS_NAME
+                or resource.get("provisioner") != DEFAULT_STORAGE_CLASS_PROVISIONER
+            ):
+                failures.append(
+                    f"default StorageClass {name} must be {DEFAULT_STORAGE_CLASS_NAME} "
+                    f"with provisioner {DEFAULT_STORAGE_CLASS_PROVISIONER}"
+                )
+    if len(names) > 1:
+        failures.append(
+            "only one default StorageClass is permitted, found "
+            + ", ".join(sorted(names))
+        )
+    return failures
+
+
+def check_default_storage_class(root: Path = ROOT) -> list[str]:
+    documents = [
+        document
+        for path in yaml_files(root)
+        if path.name != "kustomization.yaml"
+        for document in load_documents(path)
+    ]
+    return [
+        f"storage: {message}" for message in default_storage_class_failures(documents)
+    ]
+
+
 def _check_connector_routes(spec: dict) -> list[str]:
     failures: list[str] = []
     subnet_router = spec.get("subnetRouter")
@@ -1359,6 +1417,10 @@ def check_rendered_set(
         failures.append(f"{source}: only one shared Gateway is permitted")
     if require_gateway and gateways == 0:
         failures.append(f"{source}: shared Gateway is missing")
+    failures.extend(
+        f"{source}: {message}"
+        for message in default_storage_class_failures(document_list)
+    )
     failures.extend(
         _workload_cross_document_failures(
             [(Path(source), document) for document in document_list], ROOT
@@ -2850,6 +2912,7 @@ def main() -> int:
             + check_certificate_policy()
             + check_signer_approval()
             + check_kubelet_tls_policy()
+            + check_default_storage_class()
             + check_tailscale_policy()
             + check_service_policy()
             + check_gateway_policy()
@@ -2872,6 +2935,7 @@ def main() -> int:
             + check_certificate_policy()
             + check_signer_approval()
             + check_kubelet_tls_policy()
+            + check_default_storage_class()
             + check_tailscale_policy()
             + check_service_policy()
             + check_gateway_policy()
