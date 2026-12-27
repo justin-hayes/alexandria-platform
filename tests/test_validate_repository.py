@@ -757,6 +757,22 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 self.assertIn(document["metadata"]["name"], joined)
                 self.assertIn(document["metadata"]["name"], rendered)
 
+    def test_signer_approval_check_applies_to_list_documents(self) -> None:
+        fixture = "approver-role-list.yaml"
+        document = self.load_fixture(fixture)
+        rendered = "\n".join(
+            self.validator.check_rendered_documents([document], fixture)
+        )
+        joined = "\n".join(self.signer_policy_failures(fixture))
+        for output in (rendered, joined):
+            with self.subTest(output=output):
+                self.assertIn(
+                    "must name resourceNames exactly kubernetes.io/kubelet-serving",
+                    output,
+                )
+                self.assertIn("approver-list-second-signer", output)
+                self.assertNotIn("allowed-approver", output)
+
     def test_signer_approval_applies_to_roles_and_wildcard_rules(self) -> None:
         def role(kind: str, rules: list[dict]) -> dict:
             return {
@@ -2906,19 +2922,39 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self,
     ) -> None:
         self.assertEqual(self.validator.check_kubelet_tls_policy(ROOT), [])
-        for fixture in (
-            "kubelet-insecure-tls.yaml",
-            "kubelet-insecure-tls-value.yaml",
+        for fixture, flag in (
+            ("kubelet-insecure-tls.yaml", "--kubelet-insecure-tls"),
+            ("kubelet-insecure-tls-value.yaml", "--kubelet-insecure-tls"),
+            (
+                "kubelet-deprecated-insecure.yaml",
+                "--deprecated-kubelet-completely-insecure",
+            ),
+            (
+                "kubelet-deprecated-insecure-value.yaml",
+                "--deprecated-kubelet-completely-insecure",
+            ),
         ):
             with self.subTest(fixture=fixture):
                 joined = "\n".join(self.kubelet_tls_policy_failures(fixture))
                 self.assertIn("metrics-server", joined)
-                self.assertIn("--kubelet-insecure-tls", joined)
+                self.assertIn(flag, joined)
                 document = self.load_fixture(fixture)
                 rendered = "\n".join(
                     self.validator.check_rendered_documents([document], fixture)
                 )
-                self.assertIn("--kubelet-insecure-tls", rendered)
+                self.assertIn(flag, rendered)
+
+    def test_kubelet_insecure_tls_check_applies_to_list_documents(self) -> None:
+        fixture = "kubelet-insecure-tls-list.yaml"
+        document = self.load_fixture(fixture)
+        rendered = "\n".join(
+            self.validator.check_rendered_documents([document], fixture)
+        )
+        joined = "\n".join(self.kubelet_tls_policy_failures(fixture))
+        for output in (rendered, joined):
+            with self.subTest(output=output):
+                self.assertIn("Deployment list-metrics-server", output)
+                self.assertIn("container metrics-server must not pass --kubelet-insecure-tls", output)
 
     def test_kubelet_insecure_tls_check_covers_commands_and_all_container_lists_and_ignores_other_flags(
         self,
@@ -2932,7 +2968,12 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "name": "regular",
                 "image": template["image"],
                 "args": ["--kubelet-insecure-tls-extra"],
-            }
+            },
+            {
+                "name": "separate",
+                "image": template["image"],
+                "args": ["--deprecated-kubelet-completely-insecure", "true"],
+            },
         ]
         pod_spec["initContainers"] = [
             {
@@ -2954,6 +2995,8 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertNotIn("regular", joined)
         self.assertIn("init", joined)
         self.assertIn("debug", joined)
+        self.assertIn("separate", joined)
+        self.assertIn("--deprecated-kubelet-completely-insecure", joined)
         self.assertEqual(
             self.validator.kubelet_tls_document_failures(
                 {
@@ -2965,7 +3008,10 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                             {
                                 "name": "safe",
                                 "image": template["image"],
-                                "args": ["--kubelet-insecure-tls-extra"],
+                                "args": [
+                                    "--kubelet-insecure-tls-extra",
+                                    "--deprecated-kubelet-completely-insecure-extra",
+                                ],
                             }
                         ]
                     },

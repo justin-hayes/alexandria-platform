@@ -166,8 +166,9 @@ chart package) using the single local Git source
 `deploy/standalone-install.yaml` manifest, it declares the
 `kubelet-serving-cert-approver` Namespace with upstream labels and restricted
 Pod Security audit, enforce, and warn labels, a ServiceAccount, a ClusterRole
-and ClusterRoleBinding named `certificates:kubelet-serving-cert-approver`, and
-one Deployment replica running
+`certificates:kubelet-serving-cert-approver`, a ClusterRoleBinding
+`kubelet-serving-cert-approver` whose `roleRef` names that ClusterRole, and one
+Deployment replica running
 `ghcr.io/alex1989hu/kubelet-serving-cert-approver:0.12.1@sha256:445a8e5584f659701092d2ec8b625da8929dc75fe4d45274333bd9fe6db8fb75`
 with `imagePullPolicy: IfNotPresent` and argument `serve`. Its only `signers`
 rule approves the signer `kubernetes.io/kubelet-serving`, which repository
@@ -176,7 +177,14 @@ ClusterRole and its RoleBinding in `default` are left out so the `platform`
 project needs no access to `default`, and the upstream metrics Service is left
 out because nothing reads it. On k3s the package has nothing to approve; on
 Talos it approves the kubelet serving certificates that let Metrics Server
-verify each Node.
+verify each Node. Recovery: the Deployment is stateless and Git is its source
+of truth. To restore an unavailable approver, re-sync or recreate its Argo CD
+Application `kubelet-serving-cert-approver` from Git; when a replica runs it
+revisits pending `kubernetes.io/kubelet-serving` CertificateSigningRequests
+allowed by its ClusterRole. If the approver cannot approve, stop and do not
+turn kubelet verification off in Metrics Server or pass a forbidden insecure
+flag; roll back the Application and restore it from Git. On k3s the approver
+has nothing to approve, so its absence does not block Metrics Server.
 
 The `local-path-storage` package is a local-only, not-yet-catalogued unit using
 the local source `components/local-path-storage`. Based on the
@@ -206,10 +214,13 @@ read the API server authentication configuration there. The Deployment runs
 with the upstream arguments unchanged (`--cert-dir=/tmp`, `--secure-port=10250`,
 `--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname`,
 `--kubelet-use-node-status-port`, `--metric-resolution=15s`), so it verifies
-kubelet certificates. Repository checks forbid the `--kubelet-insecure-tls`
-container argument with or without a value on local files and rendered output.
-It is not in the catalog or `clusters/homelab` yet, because k3s still supplies
-its own copy.
+kubelet certificates. Repository checks forbid the `--kubelet-insecure-tls` and
+`--deprecated-kubelet-completely-insecure` container arguments with or without
+a value on local files and rendered output, so kubelet certificate verification
+stays on. The package holds no state: to recover its staged files, re-render
+`components/metrics-server` from Git and re-sync its Application once it is
+catalogued. It is not in the catalog or `clusters/homelab` yet, because k3s
+still supplies its own copy.
 
 The catalog deliberately has no ApplicationSet, directory generator, recursive
 hierarchy, speculative environment overlay, or mutable package reference.
@@ -231,8 +242,10 @@ webhook TLS Certificates are chart-managed and cannot carry local annotations.
 
 Renovate opens update pull requests for the container images pinned in the
 `local-path-storage`, `metrics-server` and `kubelet-serving-cert-approver`
-Deployments without merging them automatically. Because Renovate changes only
-the image reference, the reviewer of such a pull request also compares the
-upstream manifests of both versions and applies any other changed fields by
-hand. The `busybox` helper image in the `local-path-storage` ConfigMap is still
-updated by hand.
+Deployments without merging them automatically; Kubernetes API-version updates
+are disabled, so it proposes only image updates. Because Renovate changes only
+the image reference, the reviewer of such a pull request also updates the
+pinned image assertions in `tests/test_validate_repository.py` and the version
+and digest text in `docs/packages.md`, and compares the upstream manifests of
+both versions and applies any other changed fields by hand. The `busybox`
+helper image in the `local-path-storage` ConfigMap is still updated by hand.
