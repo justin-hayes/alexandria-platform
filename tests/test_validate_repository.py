@@ -2632,6 +2632,240 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     str(path),
                 )
 
+    def kubelet_tls_policy_failures(self, fixture_name: str) -> list[str]:
+        target = self.tmp / "components/metrics-server" / fixture_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            (FIXTURES / fixture_name).read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        return self.validator.check_kubelet_tls_policy(self.tmp)
+
+    def test_kubelet_insecure_tls_argument_is_rejected_in_local_files_and_rendered_output(
+        self,
+    ) -> None:
+        self.assertEqual(self.validator.check_kubelet_tls_policy(ROOT), [])
+        for fixture in (
+            "kubelet-insecure-tls.yaml",
+            "kubelet-insecure-tls-value.yaml",
+        ):
+            with self.subTest(fixture=fixture):
+                joined = "\n".join(self.kubelet_tls_policy_failures(fixture))
+                self.assertIn("metrics-server", joined)
+                self.assertIn("--kubelet-insecure-tls", joined)
+                document = self.load_fixture(fixture)
+                rendered = "\n".join(
+                    self.validator.check_rendered_documents([document], fixture)
+                )
+                self.assertIn("--kubelet-insecure-tls", rendered)
+
+    def test_kubelet_insecure_tls_check_covers_commands_and_all_container_lists_and_ignores_other_flags(
+        self,
+    ) -> None:
+        document = self.load_fixture("kubelet-insecure-tls.yaml")
+        pod_spec = document["spec"]["template"]["spec"]
+        template = pod_spec["containers"][0].copy()
+        template.pop("args")
+        pod_spec["containers"] = [
+            {
+                "name": "regular",
+                "image": template["image"],
+                "args": ["--kubelet-insecure-tls-extra"],
+            }
+        ]
+        pod_spec["initContainers"] = [
+            {
+                "name": "init",
+                "image": template["image"],
+                "command": ["metrics-server", "--kubelet-insecure-tls"],
+            }
+        ]
+        pod_spec["ephemeralContainers"] = [
+            {
+                "name": "debug",
+                "image": template["image"],
+                "args": ["--kubelet-insecure-tls=false"],
+            }
+        ]
+        joined = "\n".join(
+            self.validator.check_rendered_documents([document], "fixture")
+        )
+        self.assertNotIn("regular", joined)
+        self.assertIn("init", joined)
+        self.assertIn("debug", joined)
+        self.assertEqual(
+            self.validator.kubelet_tls_document_failures(
+                {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {"name": "safe", "namespace": "metrics-server"},
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "safe",
+                                "image": template["image"],
+                                "args": ["--kubelet-insecure-tls-extra"],
+                            }
+                        ]
+                    },
+                }
+            ),
+            [],
+        )
+
+    def test_metrics_server_package_declares_restricted_namespace_pinned_image_and_arguments(
+        self,
+    ) -> None:
+        documents = self.render_component("components/metrics-server")
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        namespace = by_kind_name[("Namespace", "metrics-server")]
+        self.assertEqual(
+            namespace["metadata"]["labels"],
+            {"pod-security.kubernetes.io/enforce": "restricted"},
+        )
+        self.assertEqual(
+            namespace["metadata"]["annotations"],
+            {
+                "argocd.argoproj.io/sync-options": "Prune=confirm",
+                "argocd.argoproj.io/sync-wave": "-1",
+            },
+        )
+
+        service_account = by_kind_name[("ServiceAccount", "metrics-server")]
+        self.assertEqual(service_account["metadata"]["namespace"], "metrics-server")
+        self.assertIs(service_account["automountServiceAccountToken"], True)
+
+        self.assertIn(
+            ("ClusterRole", "system:aggregated-metrics-reader"), by_kind_name
+        )
+        self.assertIn(("ClusterRole", "system:metrics-server"), by_kind_name)
+        self.assertIn(
+            ("ClusterRoleBinding", "metrics-server:system:auth-delegator"),
+            by_kind_name,
+        )
+        self.assertIn(("ClusterRoleBinding", "system:metrics-server"), by_kind_name)
+
+        auth_reader = by_kind_name[
+            ("RoleBinding", "metrics-server-auth-reader")
+        ]
+        self.assertEqual(auth_reader["metadata"]["namespace"], "kube-system")
+        self.assertEqual(
+            auth_reader["roleRef"],
+            {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "Role",
+                "name": "extension-apiserver-authentication-reader",
+            },
+        )
+        self.assertEqual(
+            auth_reader["subjects"],
+            [
+                {
+                    "kind": "ServiceAccount",
+                    "name": "metrics-server",
+                    "namespace": "metrics-server",
+                }
+            ],
+        )
+
+        for (kind, _name), document in by_kind_name.items():
+            metadata = document["metadata"]
+            if kind == "RoleBinding" and metadata["name"] == "metrics-server-auth-reader":
+                continue
+            if metadata.get("namespace") is not None:
+                self.assertEqual(
+                    metadata["namespace"],
+                    "metrics-server",
+                    f"{kind} {metadata['name']}",
+                )
+            for subject in document.get("subjects", []):
+                if subject.get("kind") == "ServiceAccount":
+                    self.assertEqual(
+                        subject.get("namespace"),
+                        "metrics-server",
+                        f"{kind} {metadata['name']} subject",
+                    )
+
+        service = by_kind_name[("Service", "metrics-server")]
+        self.assertEqual(service["metadata"]["namespace"], "metrics-server")
+        self.assertEqual(service["metadata"]["labels"], {"k8s-app": "metrics-server"})
+        self.assertEqual(
+            service["spec"]["ports"],
+            [
+                {
+                    "appProtocol": "https",
+                    "name": "https",
+                    "port": 443,
+                    "protocol": "TCP",
+                    "targetPort": "https",
+                }
+            ],
+        )
+        self.assertEqual(service["spec"]["selector"], {"k8s-app": "metrics-server"})
+
+        deployment = by_kind_name[("Deployment", "metrics-server")]
+        self.assertEqual(deployment["metadata"]["namespace"], "metrics-server")
+        self.assertEqual(deployment["metadata"]["labels"], {"k8s-app": "metrics-server"})
+        self.assertEqual(deployment["spec"]["replicas"], 1)
+        self.assertEqual(
+            deployment["spec"]["selector"],
+            {"matchLabels": {"k8s-app": "metrics-server"}},
+        )
+        self.assertEqual(
+            deployment["spec"]["template"]["metadata"]["labels"],
+            {"k8s-app": "metrics-server"},
+        )
+        pod_spec = deployment["spec"]["template"]["spec"]
+        self.assertEqual(pod_spec["serviceAccountName"], "metrics-server")
+        containers = pod_spec["containers"]
+        self.assertEqual(len(containers), 1)
+        container = containers[0]
+        self.assertEqual(
+            container["image"],
+            "registry.k8s.io/metrics-server/metrics-server:v0.9.2@sha256:4d9d1c00911c693b5c17f5306c76955822a9c4b822ae6e8d37ff6829b5eadbd1",
+        )
+        self.assertEqual(container["imagePullPolicy"], "IfNotPresent")
+        self.assertEqual(
+            container["args"],
+            [
+                "--cert-dir=/tmp",
+                "--secure-port=10250",
+                "--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname",
+                "--kubelet-use-node-status-port",
+                "--metric-resolution=15s",
+            ],
+        )
+        self.assertNotIn("command", container)
+
+        apiservice = by_kind_name[("APIService", "v1beta1.metrics.k8s.io")]
+        self.assertEqual(apiservice["metadata"]["labels"], {"k8s-app": "metrics-server"})
+        self.assertEqual(apiservice["spec"]["group"], "metrics.k8s.io")
+        self.assertEqual(apiservice["spec"]["version"], "v1beta1")
+        self.assertEqual(
+            apiservice["spec"]["service"],
+            {"name": "metrics-server", "namespace": "metrics-server"},
+        )
+        self.assertIs(apiservice["spec"]["insecureSkipTLSVerify"], True)
+
+        catalog = json.loads(
+            (ROOT / "validation/catalog.json").read_text(encoding="utf-8")
+        )
+        self.assertNotIn("metrics-server", json.dumps(catalog))
+        for path in self.validator.yaml_files(ROOT):
+            for document in self.validator.load_documents(path):
+                if (
+                    not isinstance(document, dict)
+                    or document.get("kind") != "Application"
+                ):
+                    continue
+                self.assertNotIn(
+                    "metrics-server",
+                    json.dumps(document),
+                    str(path),
+                )
+
     def test_secret_scan_skips_only_explicit_known_bad_fixtures(self) -> None:
         leak_content = "token: " + "abcdefghijklmnopqrstuvwxyz123456\n"
         for fixture in (
