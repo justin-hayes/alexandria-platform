@@ -111,6 +111,21 @@ HIGH_BLAST_RESOURCE_KINDS = {
     "Certificate",
     "ClusterSecretStore",
 }
+READONLY_ROLE_NAME = "alexandria-readonly"
+READONLY_VERBS = {"get", "list", "watch"}
+# (apiGroup, resource) pairs the read-only role must never name (ACCESS-07).
+READONLY_EXCLUDED_RESOURCES = {
+    ("", "secrets"),
+    ("", "serviceaccounts/token"),
+    ("", "pods/exec"),
+    ("", "pods/attach"),
+    ("", "pods/portforward"),
+    ("", "pods/proxy"),
+    ("", "services/proxy"),
+    ("", "nodes/proxy"),
+    ("cert-manager.io", "certificaterequests"),
+}
+READONLY_EXCLUDED_GROUPS = {"rbac.authorization.k8s.io", "certificates.k8s.io"}
 PROTECTED_SECRET_NAMES = {
     "desec-io-token",
     "wildcard-apps-tls",
@@ -130,6 +145,7 @@ LOCAL_ONLY_APPLICATIONS = {
     "tailnet-route",
     "platform-smoke-boundary",
     "platform-smoke",
+    "readonly-access",
 }
 SUPPORTED_HELM_OPTIONS = {"releaseName", "values", "valuesObject"}
 UNSUPPORTED_SOURCE_OPTIONS = ("kustomize", "directory", "plugin", "ref")
@@ -675,6 +691,88 @@ def secret_rbac_failures(document: dict) -> list[str]:
     return failures
 
 
+def _readonly_role_failures(document: dict) -> list[str]:
+    prefix = f"ClusterRole {READONLY_ROLE_NAME}"
+    failures: list[str] = []
+    if "aggregationRule" in document:
+        failures.append(f"{prefix} must not use aggregationRule")
+    rules = document.get("rules")
+    if not isinstance(rules, list):
+        return failures + [f"{prefix} must list its rules"]
+    for rule in rules:
+        if not isinstance(rule, dict):
+            failures.append(f"{prefix} has a malformed rule")
+            continue
+        if "nonResourceURLs" in rule:
+            failures.append(f"{prefix} must not grant nonResourceURLs")
+        values: dict[str, list[str]] = {}
+        for key in ("apiGroups", "resources", "verbs"):
+            entries = rule.get(key)
+            if not isinstance(entries, list) or not all(
+                isinstance(entry, str) for entry in entries
+            ):
+                failures.append(f"{prefix} rule must list {key}")
+                entries = []
+            if any("*" in entry for entry in entries):
+                failures.append(f"{prefix} must not use a wildcard in {key}")
+            values[key] = entries
+        for verb in values["verbs"]:
+            if verb not in READONLY_VERBS and verb != "*":
+                failures.append(f"{prefix} must not grant the verb {verb}")
+        for group in values["apiGroups"]:
+            if group in READONLY_EXCLUDED_GROUPS:
+                failures.append(f"{prefix} must not grant the API group {group}")
+            for resource in values["resources"]:
+                if (group, resource) in READONLY_EXCLUDED_RESOURCES:
+                    failures.append(f"{prefix} must not grant {resource}")
+                if resource == "pods/log" and set(values["verbs"]) - {"get"}:
+                    failures.append(f"{prefix} may only get pods/log")
+    return failures
+
+
+def readonly_access_document_failures(document: dict) -> list[str]:
+    kind = document.get("kind")
+    metadata = document.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    if kind == "ClusterRole":
+        if metadata.get("name") == READONLY_ROLE_NAME:
+            return _readonly_role_failures(document)
+        return []
+    if kind not in {"ClusterRoleBinding", "RoleBinding"}:
+        return []
+    role_ref = document.get("roleRef")
+    role_ref = role_ref if isinstance(role_ref, dict) else {}
+    if role_ref.get("kind") != "ClusterRole" or role_ref.get("name") != READONLY_ROLE_NAME:
+        return []
+    subjects = document.get("subjects")
+    if (
+        not isinstance(subjects, list)
+        or len(subjects) != 1
+        or not isinstance(subjects[0], dict)
+        or subjects[0].get("apiGroup") != "rbac.authorization.k8s.io"
+        or subjects[0].get("kind") != "User"
+        or subjects[0].get("name") != READONLY_ROLE_NAME
+    ):
+        return [
+            f"{kind} of ClusterRole {READONLY_ROLE_NAME} must have exactly one "
+            f"subject, User {READONLY_ROLE_NAME}"
+        ]
+    return []
+
+
+def check_readonly_access(root: Path = ROOT) -> list[str]:
+    failures: list[str] = []
+    for path in yaml_files(root):
+        if path.name == "kustomization.yaml":
+            continue
+        for document in load_documents(path):
+            if not isinstance(document, dict):
+                continue
+            for message in readonly_access_document_failures(document):
+                failures.append(report(path, message, root))
+    return failures
+
+
 def secret_policy_document_failures(document: dict) -> list[str]:
     kind = document.get("kind")
     if kind == "PushSecret":
@@ -1043,6 +1141,7 @@ def check_rendered_documents(
         messages.extend(gateway_document_failures(document))
         messages.extend(service_policy_document_failures(document))
         messages.extend(secret_policy_document_failures(document))
+        messages.extend(readonly_access_document_failures(document))
         messages.extend(certificate_policy_document_failures(document))
         messages.extend(application_policy_document_failures(document))
         if require_prune:
@@ -2570,6 +2669,7 @@ def main() -> int:
             check_yaml_documents()
             + check_schema_policy()
             + check_secret_policy()
+            + check_readonly_access()
             + check_certificate_policy()
             + check_tailscale_policy()
             + check_service_policy()
@@ -2589,6 +2689,7 @@ def main() -> int:
             + check_yaml_documents()
             + check_schema_policy()
             + check_secret_policy()
+            + check_readonly_access()
             + check_certificate_policy()
             + check_tailscale_policy()
             + check_service_policy()

@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -162,6 +163,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "tailnet-route": 6,
             "platform-smoke-boundary": 7,
             "platform-smoke": 8,
+            "readonly-access": 9,
         }
         found: dict[str, int] = {}
         for path in sorted((ROOT / "clusters/homelab/applications").glob("*.yaml")):
@@ -656,6 +658,103 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
     def test_http01_solver_is_rejected(self) -> None:
         joined = "\n".join(self.certificate_policy_failures("issuer-http01.yaml"))
         self.assertIn("HTTP-01 solver is forbidden", joined)
+
+    def readonly_access_failures(self, document: str) -> str:
+        target = self.tmp / "components/readonly-access/fixture.yaml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(document, encoding="utf-8")
+        return "\n".join(self.validator.check_readonly_access(self.tmp))
+
+    def test_readonly_role_bad_fixtures_fail_all(self) -> None:
+        for fixture, expected in (
+            ("readonly-role-wildcard.yaml", "wildcard in resources"),
+            ("readonly-role-secrets.yaml", "must not grant secrets"),
+            ("readonly-role-pods-exec.yaml", "must not grant pods/exec"),
+        ):
+            with self.subTest(fixture=fixture):
+                repo = self.tmp / fixture.removesuffix(".yaml")
+                shutil.copytree(ROOT, repo, ignore=shutil.ignore_patterns(".git"))
+                (repo / "components/readonly-access/clusterrole.yaml").write_text(
+                    (FIXTURES / fixture).read_text(encoding="utf-8"), encoding="utf-8"
+                )
+                result = subprocess.run(
+                    [sys.executable, "scripts/validate_repository.py", "all"],
+                    cwd=repo,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stdout + result.stderr)
+
+    def test_readonly_role_rejects_each_excluded_grant(self) -> None:
+        role = (ROOT / "components/readonly-access/clusterrole.yaml").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(self.readonly_access_failures(role), "")
+
+        def rule(group: str, resource: str, verb: str = "get") -> dict:
+            return {"apiGroups": [group], "resources": [resource], "verbs": [verb]}
+
+        cases = [
+            rule(group, resource)
+            for group, resource in (
+                ("", "secrets"),
+                ("", "serviceaccounts/token"),
+                ("", "pods/exec"),
+                ("", "pods/attach"),
+                ("", "pods/portforward"),
+                ("", "pods/proxy"),
+                ("", "services/proxy"),
+                ("", "nodes/proxy"),
+                ("cert-manager.io", "certificaterequests"),
+                ("certificates.k8s.io", "certificatesigningrequests"),
+                ("rbac.authorization.k8s.io", "roles"),
+                ("*", "pods"),
+                ("", "*"),
+                ("", "pods/*"),
+            )
+        ]
+        cases.append(rule("", "pods", "*"))
+        cases.append(rule("", "pods", "create"))
+        cases.append(rule("", "pods/log", "list"))
+        cases.append({"nonResourceURLs": ["/metrics"], "verbs": ["get"]})
+        documents = []
+        for case in cases:
+            document = yaml.safe_load(role)
+            document["rules"].append(case)
+            documents.append(document)
+        aggregated = yaml.safe_load(role)
+        aggregated["aggregationRule"] = {"clusterRoleSelectors": []}
+        documents.append(aggregated)
+        for document in documents:
+            with self.subTest(added=document["rules"][-1]):
+                self.assertNotEqual(
+                    self.readonly_access_failures(yaml.safe_dump(document)), ""
+                )
+
+    def test_readonly_binding_has_exactly_the_one_user(self) -> None:
+        binding = yaml.safe_load(
+            (ROOT / "components/readonly-access/clusterrolebinding.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(self.readonly_access_failures(yaml.safe_dump(binding)), "")
+        user = binding["subjects"][0]
+        for subjects in (
+            [],
+            [user, user],
+            [{**user, "name": "system:authenticated"}],
+            [{**user, "kind": "Group"}],
+            [{**user, "apiGroup": ""}],
+        ):
+            with self.subTest(subjects=subjects):
+                self.assertIn(
+                    "exactly one subject",
+                    self.readonly_access_failures(
+                        yaml.safe_dump({**binding, "subjects": subjects})
+                    ),
+                )
 
     def test_committed_token_is_rejected(self) -> None:
         target = self.tmp / "components/platform-gateway/leak.yaml"

@@ -33,6 +33,7 @@ flowchart LR
 | `tailnet-route` | Routes the Gateway address to the tailnet through a Tailscale Connector. | local source | 6 |
 | `platform-smoke-boundary` | Creates the restricted namespace, quotas and network policies for the smoke test. | local source | 7 |
 | `platform-smoke` | Proves the private HTTPS path with a two-part test workload. | local source | 8 |
+| `readonly-access` | Grants the read-only operator identity named resources, without Secrets or changes. | local source | 9 |
 
 ## Design rules
 
