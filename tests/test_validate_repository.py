@@ -166,6 +166,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "readonly-access": 9,
             "access": 10,
             "kubelet-serving-cert-approver": 11,
+            "local-path-storage": 12,
         }
         found: dict[str, int] = {}
         for path in sorted((ROOT / "clusters/homelab/applications").glob("*.yaml")):
@@ -2744,22 +2745,134 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         ]["hostPath"]
         self.assertEqual(host_path["path"], "/var/mnt/local-path-provisioner")
 
+    def test_local_path_storage_application_is_catalogued(self) -> None:
+        application = yaml.safe_load(
+            (
+                ROOT / "clusters/homelab/applications/local-path-storage.yaml"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(application["spec"]["project"], "platform")
+        self.assertEqual(
+            application["spec"]["source"]["path"], "components/local-path-storage"
+        )
+        self.assertEqual(
+            application["spec"]["destination"]["namespace"], "local-path-storage"
+        )
+        self.assertIn(
+            "applications/local-path-storage.yaml",
+            yaml.safe_load(
+                (ROOT / "clusters/homelab/kustomization.yaml").read_text(
+                    encoding="utf-8"
+                )
+            )["resources"],
+        )
+        self.assertIn("local-path-storage", self.validator.LOCAL_ONLY_APPLICATIONS)
+        projects = {
+            document["metadata"]["name"]: document["spec"]
+            for document in yaml.safe_load_all(
+                (ROOT / "clusters/homelab/bootstrap/projects.yaml").read_text(
+                    encoding="utf-8"
+                )
+            )
+        }
+        destination = {
+            "namespace": "local-path-storage",
+            "server": "https://kubernetes.default.svc",
+        }
+        storage_class = {"group": "storage.k8s.io", "kind": "StorageClass"}
+        self.assertIn(destination, projects["platform"]["destinations"])
+        self.assertIn(storage_class, projects["platform"]["clusterResourceWhitelist"])
+        self.assertNotIn(destination, projects["mouseion"]["destinations"])
+        self.assertEqual(projects["mouseion"]["clusterResourceWhitelist"], [])
         catalog = json.loads(
             (ROOT / "validation/catalog.json").read_text(encoding="utf-8")
         )
-        self.assertNotIn("local-path-storage", json.dumps(catalog))
-        for path in self.validator.yaml_files(ROOT):
-            for document in self.validator.load_documents(path):
-                if (
-                    not isinstance(document, dict)
-                    or document.get("kind") != "Application"
-                ):
-                    continue
-                self.assertNotIn(
-                    "local-path-storage",
-                    json.dumps(document),
-                    str(path),
+        self.assertIn("local-path-storage", catalog["lifecycle_units"])
+        self.assertIn(
+            {
+                "name": "local-path-storage",
+                "path": "components/local-path-storage",
+                "project": "platform",
+                "namespace": "local-path-storage",
+                "wave": 12,
+            },
+            catalog["applications"],
+        )
+        ownership = json.loads(
+            (ROOT / "validation/ownership.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("local-path-storage", ownership["reconciled"])
+        for claim in (
+            "argoproj.io/v1alpha1/Application/argocd/local-path-storage",
+            "storage.k8s.io/v1/StorageClass//local-path",
+            "v1/Namespace//local-path-storage",
+        ):
+            self.assertIn(claim, ownership["resource_claims"]["reconciled"])
+
+    def storage_class_failures(self, documents: list[dict]) -> tuple[str, str]:
+        """Return the local-file and rendered-output failures for the documents."""
+        target = self.tmp / "components/storage/fixture.yaml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(yaml.safe_dump_all(documents), encoding="utf-8")
+        return (
+            "\n".join(self.validator.check_default_storage_class(self.tmp)),
+            "\n".join(self.validator.check_rendered_set(documents, "fixture")),
+        )
+
+    def test_second_default_storage_class_is_rejected_in_local_files_and_rendered_output(
+        self,
+    ) -> None:
+        self.assertEqual(self.validator.check_default_storage_class(ROOT), [])
+        document = self.load_fixture("storage-class-second-default.yaml")
+        for output in self.storage_class_failures([document]):
+            with self.subTest(output=output):
+                self.assertIn(
+                    "only one default StorageClass is permitted, found "
+                    "local-path, second-default",
+                    output,
                 )
+        # The same two classes in separate files are still one configuration.
+        first, second = document["items"]
+        self.storage_class_failures([first])
+        other = self.tmp / "components/other/storageclass.yaml"
+        other.parent.mkdir(parents=True)
+        other.write_text(yaml.safe_dump(second), encoding="utf-8")
+        self.assertIn(
+            "only one default StorageClass is permitted",
+            "\n".join(self.validator.check_default_storage_class(self.tmp)),
+        )
+
+    def test_default_storage_class_must_be_local_path(self) -> None:
+        def storage_class(name: str, provisioner: str, annotations: dict) -> dict:
+            return {
+                "apiVersion": "storage.k8s.io/v1",
+                "kind": "StorageClass",
+                "metadata": {"name": name, "annotations": annotations},
+                "provisioner": provisioner,
+            }
+
+        default = {"storageclass.kubernetes.io/is-default-class": "true"}
+        beta = {"storageclass.beta.kubernetes.io/is-default-class": "true"}
+        local_path = storage_class("local-path", "rancher.io/local-path", default)
+        not_default = storage_class(
+            "other",
+            "example.com/other",
+            {"storageclass.kubernetes.io/is-default-class": "false"},
+        )
+        self.assertEqual(
+            self.storage_class_failures([local_path, not_default]), ("", "")
+        )
+        for rejected in (
+            storage_class("other", "rancher.io/local-path", default),
+            storage_class("local-path", "example.com/other", default),
+            storage_class("other", "example.com/other", beta),
+        ):
+            for output in self.storage_class_failures([rejected]):
+                with self.subTest(rejected=rejected, output=output):
+                    self.assertIn(
+                        "must be local-path with provisioner rancher.io/local-path",
+                        output,
+                    )
 
     def test_kubelet_serving_cert_approver_package_declares_restricted_namespace_and_pinned_image(
         self,

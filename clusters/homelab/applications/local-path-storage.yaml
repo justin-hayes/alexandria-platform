@@ -1,0 +1,26 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: local-path-storage
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=confirm
+    argocd.argoproj.io/sync-wave: "12"
+spec:
+  project: platform
+  source:
+    repoURL: https://github.com/justin-hayes/alexandria-platform.git
+    targetRevision: main
+    path: components/local-path-storage
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: local-path-storage
+  syncPolicy:
+    automated:
+      allowEmpty: false
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Prune=confirm

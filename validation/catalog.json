@@ -15,7 +15,8 @@
     "platform-smoke",
     "readonly-access",
     "access",
-    "kubelet-serving-cert-approver"
+    "kubelet-serving-cert-approver",
+    "local-path-storage"
   ],
   "workload_bindings": [],
   "applications": [
@@ -122,6 +123,13 @@
       "project": "platform",
       "namespace": "kubelet-serving-cert-approver",
       "wave": 11
+    },
+    {
+      "name": "local-path-storage",
+      "path": "components/local-path-storage",
+      "project": "platform",
+      "namespace": "local-path-storage",
+      "wave": 12
     }
   ]
 }
