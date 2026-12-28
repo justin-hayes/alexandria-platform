@@ -38,6 +38,7 @@ flowchart LR
 | `kubelet-serving-cert-approver` | Approves kubelet serving certificate requests limited to the `kubernetes.io/kubelet-serving` signer. | local source | 11 |
 | `local-path-storage` | Provides the default `local-path` storage class from a directory on each Node. | local source | 12 |
 | `metrics-server` | Supplies Node and Pod CPU and memory figures to `kubectl top`. | local source | 13 |
+| `mouseion-boundary` | Creates the admitted Mouseion namespace, its limits and default-deny policy. | local source | 14 |
 
 ## Design rules
 

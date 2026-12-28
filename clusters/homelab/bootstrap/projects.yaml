@@ -122,10 +122,6 @@ spec:
   clusterResourceWhitelist: []
   namespaceResourceWhitelist:
     - group: ""
-      kind: ConfigMap
-    - group: ""
-      kind: Secret
-    - group: ""
       kind: Service
     - group: apps
       kind: Deployment

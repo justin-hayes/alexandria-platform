@@ -17,7 +17,8 @@
     "access",
     "kubelet-serving-cert-approver",
     "local-path-storage",
-    "metrics-server"
+    "metrics-server",
+    "mouseion-boundary"
   ],
   "workload_bindings": [],
   "applications": [
@@ -138,6 +139,13 @@
       "project": "platform",
       "namespace": "metrics-server",
       "wave": 13
+    },
+    {
+      "name": "mouseion-boundary",
+      "path": "components/mouseion-boundary",
+      "project": "platform",
+      "namespace": "mouseion",
+      "wave": 14
     }
   ]
 }
