@@ -142,10 +142,11 @@ schema, which the standalone-strict bundle omits. `validation/schema-policy.json
 continues to require exact dotted fields for raw repository YAML.
 
 It also renders the published Mouseion chart with `workloads/mouseion/values.yaml`,
-although no Application deploys it yet. The render fails when the registry serves
-a different chart digest than `workloads/mouseion/release.yaml` pins, or when the
-result does not fit the `mouseion` namespace and project (see
-[packages](docs/packages.md)).
+although no Application deploys it yet. It pulls the chart anonymously and
+renders the archive named by the manifest digest that
+`workloads/mouseion/release.yaml` pins. The render fails when the registry serves
+another digest for that version, or when the result breaks the `mouseion`
+namespace's rules (see [packages](docs/packages.md)).
 
 ## Licence
 

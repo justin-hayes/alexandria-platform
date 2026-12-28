@@ -45,9 +45,12 @@ def _ports(port: str, *protocols: str) -> list[dict]:
     return [{"ports": [{"port": port, "protocol": p} for p in protocols or ("TCP",)]}]
 
 
-def _dns_egress() -> list[dict]:
+def _dns_egress(*hosts: str) -> list[dict]:
     rule = _ports("53", "UDP", "TCP")[0]
-    rule["rules"] = {"dns": [{"matchPattern": "*"}]}
+    rule["rules"] = {
+        "dns": [{"matchName": h} for h in hosts]
+        + [{"matchPattern": "**.cluster.local"}]
+    }
     return [
         {
             "toEndpoints": [
@@ -93,11 +96,16 @@ MOUSEION_ALLOW_POLICIES = {
     },
     "allow-web-dns-egress": {
         "endpointSelector": _mouseion_pods("web"),
-        "egress": _dns_egress(),
+        "egress": _dns_egress("raw.githubusercontent.com", "zenodo.org"),
     },
     "allow-nlp-dns-egress": {
         "endpointSelector": _mouseion_pods("nlp"),
-        "egress": _dns_egress(),
+        "egress": _dns_egress(
+            "raw.githubusercontent.com",
+            "huggingface.co",
+            "cas-server.xethub.hf.co",
+            "us.aws.cdn.hf.co",
+        ),
     },
     "allow-web-egress-to-classical-hosts": {
         "endpointSelector": _mouseion_pods("web"),
@@ -2204,6 +2212,39 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 joined = "\n".join(self.validator.check_mouseion_bindings(root))
                 self.assertIn(expected, joined)
 
+    def test_mouseion_bindings_policy_requires_exact_dns_names(self) -> None:
+        relative = "components/mouseion-boundary/dns-egress.yaml"
+        web_line = "              - matchName: zenodo.org\n"
+        nlp_line = "              - matchName: huggingface.co\n"
+        cluster_line = '              - matchPattern: "**.cluster.local"\n'
+        web_tail = web_line + cluster_line
+        cases = (
+            ("web-extra", "web", web_line, web_line + nlp_line),
+            ("web-missing", "web", web_line, ""),
+            ("web-pattern", "web", web_line, '              - matchPattern: "*"\n'),
+            ("nlp-extra", "nlp", nlp_line, nlp_line + web_line),
+            ("nlp-missing", "nlp", nlp_line, ""),
+            ("web-no-cluster", "web", web_tail, web_line),
+            (
+                "web-one-label-cluster",
+                "web",
+                web_tail,
+                web_line + cluster_line.replace("**", "*"),
+            ),
+        )
+        for name, component, old, new in cases:
+            with self.subTest(case=name):
+                root = self.mouseion_bindings_root(name)
+                text = (root / relative).read_text(encoding="utf-8")
+                self.assertEqual(text.count(old), 1)
+                (root / relative).write_text(
+                    text.replace(old, new), encoding="utf-8"
+                )
+                self.assertIn(
+                    f"CiliumNetworkPolicy mouseion/allow-{component}-dns-egress differs",
+                    "\n".join(self.validator.check_mouseion_bindings(root)),
+                )
+
     def test_mouseion_bindings_policy_rejects_misplaced_or_wrong_version_objects(
         self,
     ) -> None:
@@ -2279,16 +2320,27 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
     def test_all_rejects_a_tag_and_an_over_quota_value(self) -> None:
         control = self.validate_all(self.repository_copy("control"))
         self.assertEqual(control.returncode, 0, control.stderr)
-        for fixture, expected in (
-            ("mouseion-values-tag.yaml", "web.image must be exactly the digest"),
+        for case, old, new, expected in (
             (
-                "mouseion-values-over-quota.yaml",
+                "tag",
+                f"digest: {MOUSEION_RELEASE['web']['digest']}",
+                'digest: "2.1.0"',
+                "web.image must be exactly the digest",
+            ),
+            # With web's default, this request exceeds the 10Gi aggregate.
+            (
+                "over-quota",
+                "ephemeral-storage: 2Gi",
+                "ephemeral-storage: 10Gi",
                 "requests.ephemeral-storage exceeds ResourceQuota mouseion",
             ),
         ):
-            with self.subTest(fixture=fixture):
-                root = self.repository_copy(fixture)
-                shutil.copyfile(FIXTURES / fixture, root / "workloads/mouseion/values.yaml")
+            with self.subTest(case=case):
+                root = self.repository_copy(case)
+                values = root / "workloads/mouseion/values.yaml"
+                text = values.read_text(encoding="utf-8")
+                self.assertIn(old, text)
+                values.write_text(text.replace(old, new, 1), encoding="utf-8")
                 result = self.validate_all(root)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(expected, result.stderr)
@@ -2330,6 +2382,18 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             ),
             (
                 "values.yaml",
+                "host: postgres.infra.justinhayes.me",
+                "host: other.infra.justinhayes.me",
+                "web.database.host must be postgres.infra.justinhayes.me",
+            ),
+            (
+                "values.yaml",
+                "endpoint: https://s3.infra.justinhayes.me",
+                "endpoint: http://s3.infra.justinhayes.me",
+                "web.objectStore.endpoint must be https://s3.infra.justinhayes.me",
+            ),
+            (
+                "values.yaml",
                 "serviceAccountName: mouseion",
                 "serviceAccountName: default",
                 "serviceAccountName must be mouseion",
@@ -2367,7 +2431,20 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "apiVersion": "apps/v1",
                 "kind": "Deployment",
                 "metadata": {"name": name},
-                "spec": {"replicas": 1, "template": {"spec": pod}},
+                "spec": {
+                    "replicas": 1,
+                    "strategy": {"type": "Recreate"},
+                    "template": {
+                        "metadata": {
+                            "labels": {
+                                "app.kubernetes.io/component": name.removeprefix(
+                                    "mouseion-"
+                                )
+                            }
+                        },
+                        "spec": pod,
+                    },
+                },
             }
 
         def container(image: str, **extra: object) -> dict:
@@ -2381,8 +2458,40 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         web = deployment(
             "mouseion-web",
             {
-                "containers": [container("web")],
+                "hostAliases": [
+                    {"ip": ip, "hostnames": [f"{host}.infra.justinhayes.me"]}
+                    for ip, host in (
+                        ("192.168.0.15", "postgres"),
+                        ("192.168.0.16", "s3"),
+                    )
+                ],
+                "containers": [
+                    container(
+                        "web",
+                        env=[
+                            {
+                                "name": "MOUSEION_DATABASE_URL",
+                                "value": "postgres://mouseion:$(MOUSEION_DB_PASSWORD)"
+                                "@postgres.infra.justinhayes.me:5432/mouseion"
+                                "?sslmode=verify-full"
+                                "&sslrootcert=/etc/mouseion/ca/ca.crt",
+                            },
+                            {
+                                "name": "MOUSEION_S3_ENDPOINT",
+                                "value": "https://s3.infra.justinhayes.me",
+                            },
+                            {
+                                "name": "AWS_CA_BUNDLE",
+                                "value": "/etc/mouseion/ca/ca.crt",
+                            },
+                        ],
+                        volumeMounts=[
+                            {"name": "ca", "mountPath": "/etc/mouseion/ca"}
+                        ],
+                    )
+                ],
                 "volumes": [
+                    {"name": "ca", "configMap": {"name": "alexandria-ca"}},
                     {
                         "name": "dictionary",
                         "image": {
@@ -2455,7 +2564,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             )
 
         def no_dictionary(documents: list[dict]) -> None:
-            web_pod(documents)["volumes"] = []
+            del web_pod(documents)["volumes"][1]
 
         def inverted(documents: list[dict]) -> None:
             nlp_pod(documents)["containers"][0]["resources"]["requests"]["cpu"] = "4"
@@ -2473,7 +2582,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         for mutate, expected in (
             (tag, "must be pinned by digest"),
             (pull_secret, "imagePullSecrets"),
-            (secret, "does not allow /Secret"),
+            (secret, "must not supply /Secret"),
             (namespace, "namespace mouseion"),
             (privileged, "privileged"),
             (root_user, "runAsNonRoot"),
@@ -2493,6 +2602,198 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                         self.validator.mouseion_chart_failures(documents, ROOT)
                     ),
                 )
+
+    def chart_failures(self, mutate) -> str:
+        documents = self.rendered_mouseion()
+        mutate(
+            documents,
+            documents[0]["spec"]["template"]["spec"],
+            documents[0]["spec"]["template"]["spec"]["containers"][0],
+        )
+        return "\n".join(self.validator.mouseion_chart_failures(documents, ROOT))
+
+    def test_mouseion_chart_supplies_only_deployments_and_services(self) -> None:
+        # The project allows these two kinds, but the chart may not supply them.
+        for api_version, kind in (
+            ("gateway.networking.k8s.io/v1", "HTTPRoute"),
+            ("external-secrets.io/v1", "ExternalSecret"),
+        ):
+            with self.subTest(kind=kind):
+                extra = {"apiVersion": api_version, "kind": kind, "metadata": {}}
+                self.assertIn(
+                    f"the chart must not supply {api_version.split('/')[0]}/{kind}",
+                    self.chart_failures(lambda d, pod, web: d.append(extra)),
+                )
+
+    def test_mouseion_chart_checks_the_restricted_profile(self) -> None:
+        def context(owner: dict, key: str, value: object) -> None:
+            owner.setdefault("securityContext", {})[key] = value
+
+        def annotate(documents, pod, web) -> None:
+            documents[0]["spec"]["template"]["metadata"]["annotations"] = {
+                "container.apparmor.security.beta.kubernetes.io/web": "unconfined"
+            }
+
+        localhost = {"type": "Localhost", "localhostProfile": "x"}
+        for case, mutate, expected in (
+            (
+                "pod seccomp",
+                lambda d, pod, web: context(pod, "seccompProfile", localhost),
+                "seccompProfile must be RuntimeDefault",
+            ),
+            (
+                "container seccomp",
+                lambda d, pod, web: context(web, "seccompProfile", localhost),
+                "container web seccompProfile must be RuntimeDefault",
+            ),
+            (
+                "token projection",
+                lambda d, pod, web: pod["volumes"].append(
+                    {
+                        "name": "token",
+                        "projected": {"sources": [{"serviceAccountToken": {}}]},
+                    }
+                ),
+                "volume token must not project serviceAccountToken",
+            ),
+            (
+                "procMount",
+                lambda d, pod, web: context(web, "procMount", "Unmasked"),
+                "default procMount",
+            ),
+            (
+                "sysctl",
+                lambda d, pod, web: context(
+                    pod, "sysctls", [{"name": "kernel.msgmax", "value": "1"}]
+                ),
+                "must not set sysctl kernel.msgmax",
+            ),
+            (
+                "apparmor field",
+                lambda d, pod, web: context(
+                    web, "appArmorProfile", {"type": "Unconfined"}
+                ),
+                "AppArmor",
+            ),
+            ("apparmor annotation", annotate, "AppArmor"),
+            (
+                "selinux type",
+                lambda d, pod, web: context(pod, "seLinuxOptions", {"type": "spc_t"}),
+                "SELinux type spc_t",
+            ),
+            (
+                "selinux user",
+                lambda d, pod, web: context(web, "seLinuxOptions", {"user": "root"}),
+                "SELinux user or role",
+            ),
+            (
+                "host process",
+                lambda d, pod, web: context(
+                    pod, "windowsOptions", {"hostProcess": True}
+                ),
+                "hostProcess",
+            ),
+            (
+                "probe host",
+                lambda d, pod, web: web.update(
+                    livenessProbe={"httpGet": {"host": "10.0.0.1", "port": 1}}
+                ),
+                "probe or lifecycle hook host",
+            ),
+        ):
+            with self.subTest(case=case):
+                self.assertIn(expected, self.chart_failures(mutate))
+
+    def test_mouseion_chart_accepts_safe_restricted_settings(self) -> None:
+        def mutate(documents, pod, web) -> None:
+            pod["securityContext"]["sysctls"] = [
+                {"name": "net.ipv4.tcp_rmem", "value": "1"}
+            ]
+            web["securityContext"]["procMount"] = "Default"
+            web["securityContext"]["appArmorProfile"] = {"type": "RuntimeDefault"}
+
+        self.assertEqual(self.chart_failures(mutate), "")
+
+    def test_mouseion_chart_verifies_the_data_service_connections(self) -> None:
+        def environment(name: str, old: str, new: str):
+            def mutate(documents, pod, web) -> None:
+                item = next(item for item in web["env"] if item["name"] == name)
+                self.assertIn(old, item["value"])
+                item["value"] = item["value"].replace(old, new)
+
+            return mutate
+
+        url = "MOUSEION_DATABASE_URL"
+        for case, mutate, expected in (
+            ("database host", environment(url, "@postgres", "@other"), url),
+            ("sslmode", environment(url, "verify-full", "require"), url),
+            ("root certificate", environment(url, "/ca/ca.crt", "/x.crt"), url),
+            (
+                "endpoint",
+                environment("MOUSEION_S3_ENDPOINT", "https:", "http:"),
+                "MOUSEION_S3_ENDPOINT must be",
+            ),
+            (
+                "bundle",
+                environment("AWS_CA_BUNDLE", "ca.crt", "other.crt"),
+                "AWS_CA_BUNDLE must be",
+            ),
+            (
+                "aliases",
+                lambda d, pod, web: pod.pop("hostAliases"),
+                "hostAliases must map",
+            ),
+            (
+                "mount",
+                lambda d, pod, web: web.pop("volumeMounts"),
+                "must mount ConfigMap alexandria-ca",
+            ),
+        ):
+            with self.subTest(case=case):
+                self.assertIn(expected, self.chart_failures(mutate))
+
+    def test_mouseion_quota_rejects_shapes_it_does_not_model(self) -> None:
+        def nlp(documents: list) -> dict:
+            return documents[1]["spec"]["template"]["spec"]
+
+        for case, mutate, expected in (
+            (
+                "restartable init container",
+                lambda d, *_: nlp(d)["initContainers"][0].update(
+                    restartPolicy="Always"
+                ),
+                "restartable container",
+            ),
+            (
+                "pod resources",
+                lambda d, *_: nlp(d).update(resources={}),
+                "Pod-level resources",
+            ),
+            (
+                "overhead",
+                lambda d, *_: nlp(d).update(overhead={"cpu": "1"}),
+                "Pod-level overhead",
+            ),
+            (
+                "runtime class",
+                lambda d, *_: nlp(d).update(runtimeClassName="x"),
+                "runtimeClassName",
+            ),
+            (
+                "ephemeral volume",
+                lambda d, *_: nlp(d).update(
+                    volumes=[{"name": "x", "ephemeral": {}}]
+                ),
+                "an ephemeral volume",
+            ),
+            (
+                "rolling update",
+                lambda d, *_: d[1]["spec"].pop("strategy"),
+                "a strategy other than Recreate",
+            ),
+        ):
+            with self.subTest(case=case):
+                self.assertIn(expected, self.chart_failures(mutate))
 
     def test_mouseion_quota_takes_the_larger_of_init_and_app_containers(
         self,

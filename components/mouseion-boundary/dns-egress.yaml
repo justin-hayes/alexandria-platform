@@ -19,10 +19,13 @@ spec:
               protocol: UDP
             - port: "53"
               protocol: TCP
-          # Lets Cilium learn the addresses the toFQDNs rules allow.
+          # Lets Cilium learn the addresses the toFQDNs rules allow. The
+          # pattern admits Service names and search-suffix queries, at any depth.
           rules:
             dns:
-              - matchPattern: "*"
+              - matchName: raw.githubusercontent.com
+              - matchName: zenodo.org
+              - matchPattern: "**.cluster.local"
 ---
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
@@ -45,7 +48,12 @@ spec:
               protocol: UDP
             - port: "53"
               protocol: TCP
-          # Lets Cilium learn the addresses the toFQDNs rules allow.
+          # Lets Cilium learn the addresses the toFQDNs rules allow. The
+          # pattern admits Service names and search-suffix queries, at any depth.
           rules:
             dns:
-              - matchPattern: "*"
+              - matchName: raw.githubusercontent.com
+              - matchName: huggingface.co
+              - matchName: cas-server.xethub.hf.co
+              - matchName: us.aws.cdn.hf.co
+              - matchPattern: "**.cluster.local"

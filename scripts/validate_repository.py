@@ -12,6 +12,7 @@ import sys
 from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Iterable
+from urllib.parse import parse_qs, urlsplit
 
 import yaml
 
@@ -81,8 +82,10 @@ MOUSEION_VALUE_REFERENCES = {
     "serviceAccountName": "mouseion",
     "nlp.stanzaClaimName": "mouseion-stanza",
     "nlp.huggingfaceClaimName": "mouseion-huggingface",
+    "web.database.host": "postgres.infra.justinhayes.me",
     "web.database.passwordSecretName": "mouseion-database",
     "web.database.passwordSecretKey": "password",
+    "web.objectStore.endpoint": "https://s3.infra.justinhayes.me",
     "web.objectStore.secretAccessKeySecretName": "mouseion-object-store",
     "web.objectStore.secretAccessKeySecretKey": "secret-access-key",
     "web.llm.enabled": False,
@@ -99,7 +102,35 @@ RESTRICTED_VOLUME_TYPES = {
     "projected",
     "secret",
 }
-RESTRICTED_SECCOMP_TYPES = {"RuntimeDefault", "Localhost"}
+# The Pod Security Standards also admit Localhost; ADR 0210 section 2 fixes
+# RuntimeDefault for Mouseion.
+MOUSEION_SECCOMP_TYPE = "RuntimeDefault"
+# Projected sources that carry no credential of the Pod's own.
+PROJECTED_SOURCE_TYPES = {"configMap", "downwardAPI", "secret"}
+# Pod Security Standards, Kubernetes 1.36.
+SAFE_SYSCTLS = {
+    "kernel.shm_rmid_forced",
+    "net.ipv4.ip_local_port_range",
+    "net.ipv4.ip_local_reserved_ports",
+    "net.ipv4.ip_unprivileged_port_start",
+    "net.ipv4.ping_group_range",
+    "net.ipv4.tcp_fin_timeout",
+    "net.ipv4.tcp_keepalive_intvl",
+    "net.ipv4.tcp_keepalive_probes",
+    "net.ipv4.tcp_keepalive_time",
+    "net.ipv4.tcp_rmem",
+    "net.ipv4.tcp_syncookies",
+    "net.ipv4.tcp_wmem",
+}
+SELINUX_TYPES = {
+    None,
+    "",
+    "container_t",
+    "container_init_t",
+    "container_kvm_t",
+    "container_engine_t",
+}
+APPARMOR_ANNOTATION = "container.apparmor.security.beta.kubernetes.io/"
 QUANTITY = re.compile(r"([0-9]+(?:\.[0-9]+)?)(m|k|M|G|T|Ki|Mi|Gi|Ti)?")
 QUANTITY_SCALE = {
     None: Decimal(1),
@@ -205,33 +236,44 @@ def _tcp(port: str) -> list[dict]:
     return [{"ports": [{"port": port, "protocol": "TCP"}]}]
 
 
-MOUSEION_DNS_EGRESS = [
-    {
-        "toEndpoints": [
-            {
-                "matchLabels": {
-                    "k8s:io.kubernetes.pod.namespace": "kube-system",
-                    "k8s-app": "kube-dns",
+def _mouseion_dns_egress(*hosts: str) -> list[dict]:
+    return [
+        {
+            "toEndpoints": [
+                {
+                    "matchLabels": {
+                        "k8s:io.kubernetes.pod.namespace": "kube-system",
+                        "k8s-app": "kube-dns",
+                    }
                 }
-            }
-        ],
-        "toPorts": [
-            {
-                "ports": [
-                    {"port": "53", "protocol": "UDP"},
-                    {"port": "53", "protocol": "TCP"},
-                ],
-                "rules": {"dns": [{"matchPattern": "*"}]},
-            }
-        ],
-    }
-]
+            ],
+            "toPorts": [
+                {
+                    "ports": [
+                        {"port": "53", "protocol": "UDP"},
+                        {"port": "53", "protocol": "TCP"},
+                    ],
+                    "rules": {
+                        "dns": [{"matchName": host} for host in hosts]
+                        + [{"matchPattern": "**.cluster.local"}]
+                    },
+                }
+            ],
+        }
+    ]
 
 
 def _mouseion_fqdn_egress(*hosts: str) -> list[dict]:
     return [{"toFQDNs": [{"matchName": host} for host in hosts], "toPorts": _tcp("443")}]
 
 
+MOUSEION_WEB_HOSTS = ("raw.githubusercontent.com", "zenodo.org")
+MOUSEION_NLP_HOSTS = (
+    "raw.githubusercontent.com",
+    "huggingface.co",
+    "cas-server.xethub.hf.co",
+    "us.aws.cdn.hf.co",
+)
 # Every connection Mouseion may make or accept (ADR 0210 section 3). Cilium
 # selects Pods, so each process's internet hosts go to its Pod.
 MOUSEION_POLICIES = {
@@ -259,24 +301,19 @@ MOUSEION_POLICIES = {
     },
     "allow-web-dns-egress": {
         "endpointSelector": _mouseion_pods("web"),
-        "egress": MOUSEION_DNS_EGRESS,
+        "egress": _mouseion_dns_egress(*MOUSEION_WEB_HOSTS),
     },
     "allow-nlp-dns-egress": {
         "endpointSelector": _mouseion_pods("nlp"),
-        "egress": MOUSEION_DNS_EGRESS,
+        "egress": _mouseion_dns_egress(*MOUSEION_NLP_HOSTS),
     },
     "allow-web-egress-to-classical-hosts": {
         "endpointSelector": _mouseion_pods("web"),
-        "egress": _mouseion_fqdn_egress("raw.githubusercontent.com", "zenodo.org"),
+        "egress": _mouseion_fqdn_egress(*MOUSEION_WEB_HOSTS),
     },
     "allow-nlp-egress-to-model-hosts": {
         "endpointSelector": _mouseion_pods("nlp"),
-        "egress": _mouseion_fqdn_egress(
-            "raw.githubusercontent.com",
-            "huggingface.co",
-            "cas-server.xethub.hf.co",
-            "us.aws.cdn.hf.co",
-        ),
+        "egress": _mouseion_fqdn_egress(*MOUSEION_NLP_HOSTS),
     },
 }
 MOUSEION_HOST_ALIASES = [
@@ -284,6 +321,9 @@ MOUSEION_HOST_ALIASES = [
     {"ip": "192.168.0.16", "hostnames": ["s3.infra.justinhayes.me"]},
 ]
 MOUSEION_CA_CONFIG_MAP = "alexandria-ca"
+MOUSEION_CA_DIRECTORY = "/etc/mouseion/ca"
+# ADR 0210 section 2: the chart supplies only Deployments and Services.
+MOUSEION_CHART_KINDS = {("", "Service"), ("apps", "Deployment")}
 GATEWAY_ADDRESS = "192.168.0.240"
 GATEWAY_HOSTNAME = "*.apps.justinhayes.me"
 GATEWAY_CERTIFICATE_SECRET = "wildcard-apps-tls"
@@ -3216,36 +3256,37 @@ def _mouseion_project_failures(spec: dict) -> list[str]:
     return failures
 
 
+def mouseion_project_failures(documents: Iterable[object]) -> list[str]:
+    """Judge the `mouseion` AppProject among documents, as written or rendered."""
+    projects = [
+        document
+        for document in documents
+        if isinstance(document, dict)
+        and document.get("kind") == "AppProject"
+        and _workload_metadata(document).get("name") == "mouseion"
+    ]
+    if len(projects) != 1:
+        return ["AppProject mouseion is not declared exactly once"]
+    spec = projects[0].get("spec")
+    return _mouseion_project_failures(spec if isinstance(spec, dict) else {})
+
+
 def check_mouseion_project(root: Path = ROOT) -> list[str]:
     path = root / "clusters/homelab/bootstrap/projects.yaml"
     try:
         documents = load_documents(path)
     except ValueError as error:
         return [report(path, f"invalid YAML: {error}", root)]
-    projects = [
-        document
-        for document in documents
-        if isinstance(document, dict)
-        and document.get("kind") == "AppProject"
-        and isinstance(document.get("metadata"), dict)
-        and document["metadata"].get("name") == "mouseion"
-    ]
-    if len(projects) != 1:
-        return [report(path, "AppProject mouseion is not declared exactly once", root)]
-    spec = projects[0].get("spec")
     return [
         report(path, message, root)
-        for message in _mouseion_project_failures(
-            spec if isinstance(spec, dict) else {}
-        )
+        for message in mouseion_project_failures(documents)
     ]
 
 
-def check_mouseion_bindings(root: Path = ROOT) -> list[str]:
-    """Mouseion's allowed connections, CA ConfigMap and host aliases."""
+def _mouseion_resources(root: Path) -> tuple[list[tuple[Path, dict]], list[str]]:
+    """Every object in the Mouseion namespace or boundary, and unreadable files."""
     boundary = root / "components/mouseion-boundary"
-    policies: dict[object, list[tuple[Path, dict]]] = {}
-    config_maps: list[tuple[Path, dict]] = []
+    resources: list[tuple[Path, dict]] = []
     failures: list[str] = []
     for path in yaml_files(root):
         if path.name == "kustomization.yaml":
@@ -3255,32 +3296,44 @@ def check_mouseion_bindings(root: Path = ROOT) -> list[str]:
         except ValueError as error:
             failures.append(report(path, f"invalid YAML: {error}", root))
             continue
-        for document in documents:
-            if not isinstance(document, dict):
-                continue
-            metadata = _workload_metadata(document)
+        resources.extend(
+            (path, resource)
+            for document in documents
+            for resource in document_resources(document)
             # An object without a namespace lands in the Application's.
-            if metadata.get("namespace") != "mouseion" and boundary not in path.parents:
-                continue
-            kind = document.get("kind")
-            is_policy = kind == "CiliumNetworkPolicy"
-            is_ca = (
-                kind == "ConfigMap" and metadata.get("name") == MOUSEION_CA_CONFIG_MAP
-            )
-            # Only the boundary Application reconciles these.
-            if (is_policy or is_ca) and boundary not in path.parents:
-                failures.append(
-                    report(
-                        path,
-                        f"{kind} mouseion/{metadata.get('name')} must be in "
-                        "components/mouseion-boundary",
-                        root,
-                    )
+            if _workload_metadata(resource).get("namespace") == "mouseion"
+            or boundary in path.parents
+        )
+    return resources, failures
+
+
+def check_mouseion_bindings(root: Path = ROOT) -> list[str]:
+    """Mouseion's allowed connections, CA ConfigMap and host aliases."""
+    boundary = root / "components/mouseion-boundary"
+    policies: dict[object, list[tuple[Path, dict]]] = {}
+    config_maps: list[tuple[Path, dict]] = []
+    failures: list[str] = []
+    resources, unreadable = _mouseion_resources(root)
+    failures.extend(unreadable)
+    for path, document in resources:
+        metadata = _workload_metadata(document)
+        kind = document.get("kind")
+        is_policy = kind == "CiliumNetworkPolicy"
+        is_ca = kind == "ConfigMap" and metadata.get("name") == MOUSEION_CA_CONFIG_MAP
+        # Only the boundary Application reconciles these.
+        if (is_policy or is_ca) and boundary not in path.parents:
+            failures.append(
+                report(
+                    path,
+                    f"{kind} mouseion/{metadata.get('name')} must be in "
+                    "components/mouseion-boundary",
+                    root,
                 )
-            if is_policy:
-                policies.setdefault(metadata.get("name"), []).append((path, document))
-            elif is_ca:
-                config_maps.append((path, document))
+            )
+        if is_policy:
+            policies.setdefault(metadata.get("name"), []).append((path, document))
+        elif is_ca:
+            config_maps.append((path, document))
     for name, found in policies.items():
         path, document = found[0]
         label = f"CiliumNetworkPolicy mouseion/{name}"
@@ -3357,37 +3410,26 @@ def check_mouseion_inputs(root: Path = ROOT) -> list[str]:
     boundary = root / "components/mouseion-boundary"
     failures: list[str] = []
     inputs: list[dict] = []
-    for path in yaml_files(root):
-        if path.name == "kustomization.yaml":
+    resources, unreadable = _mouseion_resources(root)
+    failures.extend(unreadable)
+    for path, resource in resources:
+        metadata = _workload_metadata(resource)
+        kind = resource.get("kind")
+        if kind not in MOUSEION_INPUT_KINDS:
             continue
-        try:
-            documents = load_documents(path)
-        except ValueError as error:
-            failures.append(report(path, f"invalid YAML: {error}", root))
-            continue
-        for document in documents:
-            for resource in document_resources(document):
-                metadata = _workload_metadata(resource)
-                kind = resource.get("kind")
-                # An object without a namespace lands in the Application's.
-                if kind not in MOUSEION_INPUT_KINDS or (
-                    metadata.get("namespace") != "mouseion"
-                    and boundary not in path.parents
-                ):
-                    continue
-                inputs.append(resource)
-                if boundary not in path.parents:
-                    failures.append(
-                        report(
-                            path,
-                            f"{kind} mouseion/{metadata.get('name')} must be in "
-                            "components/mouseion-boundary",
-                            root,
-                        )
-                    )
-                message = _mouseion_input_message(resource)
-                if message is not None:
-                    failures.append(report(path, message, root))
+        inputs.append(resource)
+        if boundary not in path.parents:
+            failures.append(
+                report(
+                    path,
+                    f"{kind} mouseion/{metadata.get('name')} must be in "
+                    "components/mouseion-boundary",
+                    root,
+                )
+            )
+        message = _mouseion_input_message(resource)
+        if message is not None:
+            failures.append(report(path, message, root))
     failures.extend(
         report(boundary, message, root)
         for message in _missing_mouseion_inputs(inputs)
@@ -3449,6 +3491,35 @@ def _containers(pod_spec: dict, field: str) -> list[dict]:
     return [item for item in containers or [] if isinstance(item, dict)]
 
 
+def _unmodelled_shapes(document: dict, pod_spec: dict) -> list[str]:
+    """Shapes whose quota use the sum in `mouseion_quota_failures` would miss."""
+    shapes = []
+    if document.get("kind") != "Deployment":
+        shapes.append(f"kind {document.get('kind')}")
+    # A rolling update's surge Pods also count against the quota.
+    if _mapping(_workload_spec(document).get("strategy")).get("type") != "Recreate":
+        shapes.append("a strategy other than Recreate")
+    for field in (
+        "resources",
+        "overhead",
+        "runtimeClassName",
+        "resourceClaims",
+        "ephemeralContainers",
+    ):
+        if field in pod_spec:
+            shapes.append(f"Pod-level {field}")
+    for field in ("containers", "initContainers"):
+        for container in _containers(pod_spec, field):
+            if "restartPolicy" in container or "restartPolicyRules" in container:
+                shapes.append(f"restartable container {container.get('name')}")
+            if "claims" in _mapping(container.get("resources")):
+                shapes.append(f"resource claims of container {container.get('name')}")
+    # A generic ephemeral volume creates a claim.
+    if any("ephemeral" in volume for volume in _containers(pod_spec, "volumes")):
+        shapes.append("an ephemeral volume")
+    return shapes
+
+
 def mouseion_quota_failures(
     documents: list[dict], boundary: list[dict]
 ) -> list[str]:
@@ -3481,6 +3552,11 @@ def mouseion_quota_failures(
         if pod_spec is None:
             continue
         name = _workload_metadata(document).get("name")
+        failures.extend(
+            f"{document.get('kind')} {name} uses {shape}, "
+            "which the quota check does not model"
+            for shape in _unmodelled_shapes(document, pod_spec)
+        )
         replicas = _workload_spec(document).get("replicas", 1)
         if not isinstance(replicas, int):
             failures.append(f"Deployment {name} replicas must be an integer")
@@ -3613,9 +3689,11 @@ def check_mouseion_release(root: Path = ROOT) -> list[str]:
     }
     chart = [
         {"kind": "Deployment", "metadata": {"name": "web"}, "spec": {
+            "strategy": {"type": "Recreate"},
             "template": {"spec": {"containers": [{"name": "web"}]}},
         }},
         {"kind": "Deployment", "metadata": {"name": "nlp"}, "spec": {
+            "strategy": {"type": "Recreate"},
             "template": {"spec": {"initContainers": [nlp], "containers": [nlp]}},
         }},
         {"kind": "Service"},
@@ -3633,37 +3711,86 @@ def _has_key(value: object, key: str) -> bool:
     return False
 
 
-def _restricted_failures(pod_spec: dict, label: str) -> list[str]:
+def _probe_hosts(container: dict) -> list[object]:
+    lifecycle = _mapping(container.get("lifecycle"))
+    handlers = [
+        container.get(field)
+        for field in ("livenessProbe", "readinessProbe", "startupProbe")
+    ] + [lifecycle.get(field) for field in ("postStart", "preStop")]
+    return [
+        host
+        for handler in handlers
+        for action in ("httpGet", "tcpSocket")
+        if (host := _mapping(_mapping(handler).get(action)).get("host"))
+    ]
+
+
+def _security_context_failures(security: dict, label: str) -> list[str]:
+    """Restricted rules that apply alike to a Pod's and a container's context."""
+    failures: list[str] = []
+    if security.get("runAsUser") == 0:
+        failures.append(f"{label} must not run as user 0")
+    seccomp = security.get("seccompProfile")
+    if seccomp is not None and _mapping(seccomp).get("type") != MOUSEION_SECCOMP_TYPE:
+        failures.append(f"{label} seccompProfile must be {MOUSEION_SECCOMP_TYPE}")
+    apparmor = security.get("appArmorProfile")
+    if apparmor is not None and _mapping(apparmor).get("type") not in (
+        None,
+        "RuntimeDefault",
+        "Localhost",
+    ):
+        failures.append(f"{label} must keep a restricted AppArmor profile")
+    selinux = _mapping(security.get("seLinuxOptions"))
+    if selinux.get("type") not in SELINUX_TYPES:
+        failures.append(f"{label} must not set SELinux type {selinux.get('type')}")
+    if selinux.get("user") or selinux.get("role"):
+        failures.append(f"{label} must not set an SELinux user or role")
+    if _mapping(security.get("windowsOptions")).get("hostProcess"):
+        failures.append(f"{label} must not set hostProcess")
+    return failures
+
+
+def _restricted_failures(pod_spec: dict, metadata: dict, label: str) -> list[str]:
+    """The Restricted profile, tightened by what ADR 0210 section 2 fixes."""
     failures: list[str] = []
     if pod_spec.get("serviceAccountName") != "mouseion":
         failures.append(f"{label} must use ServiceAccount mouseion")
     if pod_spec.get("automountServiceAccountToken") is not False:
         failures.append(f"{label} must disable service account token automount")
     for field in ("hostNetwork", "hostPID", "hostIPC"):
-        if pod_spec.get(field) is True:
+        if pod_spec.get(field) not in (None, False):
             failures.append(f"{label} must not set {field}")
+    for key, value in _mapping(metadata.get("annotations")).items():
+        if str(key).startswith(APPARMOR_ANNOTATION) and not (
+            value == "runtime/default" or str(value).startswith("localhost/")
+        ):
+            failures.append(f"{label} must keep a restricted AppArmor profile")
     pod_security = _mapping(pod_spec.get("securityContext"))
     if pod_security.get("runAsNonRoot") is not True:
         failures.append(f"{label} must set runAsNonRoot: true")
-    seccomp = _mapping(pod_security.get("seccompProfile")).get("type")
-    if seccomp not in RESTRICTED_SECCOMP_TYPES:
-        failures.append(f"{label} must set a restricted seccompProfile")
+    if pod_security.get("seccompProfile") is None:
+        failures.append(f"{label} seccompProfile must be {MOUSEION_SECCOMP_TYPE}")
+    failures.extend(_security_context_failures(pod_security, label))
+    for sysctl in _containers(pod_security, "sysctls"):
+        if sysctl.get("name") not in SAFE_SYSCTLS:
+            failures.append(f"{label} must not set sysctl {sysctl.get('name')}")
     for volume in _containers(pod_spec, "volumes"):
+        name = f"{label} volume {volume.get('name')}"
         if set(volume) - {"name"} - RESTRICTED_VOLUME_TYPES:
-            failures.append(f"{label} volume {volume.get('name')} is not restricted")
-    containers = _containers(pod_spec, "initContainers") + _containers(
-        pod_spec, "containers"
-    )
-    for security in [pod_security] + [
-        _mapping(container.get("securityContext")) for container in containers
-    ]:
-        if security.get("runAsUser") == 0:
-            failures.append(f"{label} must not run as user 0")
-    for container in containers:
+            failures.append(f"{name} is not restricted")
+        for source in _containers(_mapping(volume.get("projected")), "sources"):
+            for kind in sorted(set(source) - PROJECTED_SOURCE_TYPES):
+                failures.append(f"{name} must not project {kind}")
+    for container in (
+        _containers(pod_spec, "initContainers")
+        + _containers(pod_spec, "containers")
+        + _containers(pod_spec, "ephemeralContainers")
+    ):
         name = f"{label} container {container.get('name')}"
         security = _mapping(container.get("securityContext"))
         capabilities = _mapping(security.get("capabilities"))
-        if security.get("privileged") is True:
+        failures.extend(_security_context_failures(security, name))
+        if security.get("privileged") not in (None, False):
             failures.append(f"{name} must not run privileged")
         if security.get("allowPrivilegeEscalation") is not False:
             failures.append(f"{name} must disable privilege escalation")
@@ -3674,14 +3801,53 @@ def _restricted_failures(pod_spec: dict, label: str) -> list[str]:
             failures.append(f"{name} must drop ALL capabilities and add none")
         if security.get("runAsNonRoot") is False:
             failures.append(f"{name} must not unset runAsNonRoot")
-        own_seccomp = security.get("seccompProfile")
-        if (
-            own_seccomp is not None
-            and _mapping(own_seccomp).get("type") not in RESTRICTED_SECCOMP_TYPES
-        ):
-            failures.append(f"{name} must keep a restricted seccompProfile")
+        if security.get("procMount") not in (None, "Default"):
+            failures.append(f"{name} must keep the default procMount")
         if any(port.get("hostPort") for port in _containers(container, "ports")):
             failures.append(f"{name} must not bind host ports")
+        if _probe_hosts(container):
+            failures.append(f"{name} must not set a probe or lifecycle hook host")
+    return failures
+
+
+def _data_service_failures(pod_spec: dict, label: str) -> list[str]:
+    """The web Pod reaches the data services by verified name and CA (READY-06)."""
+    failures: list[str] = []
+    if pod_spec.get("hostAliases") != MOUSEION_HOST_ALIASES:
+        failures.append(f"{label} hostAliases must map the data service names")
+    containers = _containers(pod_spec, "containers")
+    web = containers[0] if len(containers) == 1 else {}
+    environment = {
+        item.get("name"): item.get("value") for item in _containers(web, "env")
+    }
+    certificate = f"{MOUSEION_CA_DIRECTORY}/ca.crt"
+    database = urlsplit(str(environment.get("MOUSEION_DATABASE_URL")))
+    host = MOUSEION_VALUE_REFERENCES["web.database.host"]
+    if (
+        database.netloc.rpartition("@")[2] != f"{host}:5432"
+        or parse_qs(database.query).get("sslmode") != ["verify-full"]
+        or parse_qs(database.query).get("sslrootcert") != [certificate]
+    ):
+        failures.append(f"{label} MOUSEION_DATABASE_URL must verify {host}")
+    endpoint = MOUSEION_VALUE_REFERENCES["web.objectStore.endpoint"]
+    if environment.get("MOUSEION_S3_ENDPOINT") != endpoint:
+        failures.append(f"{label} MOUSEION_S3_ENDPOINT must be {endpoint}")
+    if environment.get("AWS_CA_BUNDLE") != certificate:
+        failures.append(f"{label} AWS_CA_BUNDLE must be {certificate}")
+    volumes = {
+        volume.get("name")
+        for volume in _containers(pod_spec, "volumes")
+        if _mapping(volume.get("configMap")).get("name") == MOUSEION_CA_CONFIG_MAP
+    }
+    if not any(
+        mount.get("name") in volumes
+        and mount.get("mountPath") == MOUSEION_CA_DIRECTORY
+        for mount in _containers(web, "volumeMounts")
+    ):
+        failures.append(
+            f"{label} must mount ConfigMap {MOUSEION_CA_CONFIG_MAP} at "
+            f"{MOUSEION_CA_DIRECTORY}"
+        )
     return failures
 
 
@@ -3690,8 +3856,8 @@ def mouseion_chart_failures(
 ) -> list[str]:
     """Judge the pinned chart as rendered with Mouseion's values.
 
-    The namespace's limits, the project's allowed kinds, restricted settings and
-    digest-only images with no pull secret.
+    Only Deployments and Services, the namespace's limits, restricted settings,
+    verified data service connections and digest-only images with no pull secret.
     """
     release, failures = load_mouseion_release(root)
     if not release:
@@ -3701,35 +3867,20 @@ def mouseion_chart_failures(
         for document in documents
         for resource in document_resources(document)
     ]
-    project = next(
-        (
-            document
-            for document in load_documents(
-                root / "clusters/homelab/bootstrap/projects.yaml"
-            )
-            if _workload_metadata(document).get("name") == "mouseion"
-        ),
-        {},
-    )
-    allowed = {
-        (item.get("group"), item.get("kind"))
-        for item in _workload_spec(project).get("namespaceResourceWhitelist") or []
-    }
     images = {
         name: f"{MOUSEION_IMAGE_REPOSITORY}/{name}@{release[name]['digest']}"
         for name in ("web", "nlp", "dictionary")
     }
     used: set[str] = set()
+    web_pods = 0
     for document in resources:
         kind = document.get("kind")
         name = _workload_metadata(document).get("name")
         label = f"{kind} {name}"
         api_version = str(document.get("apiVersion"))
         group = api_version.rpartition("/")[0]
-        if (group, kind) not in allowed:
-            failures.append(
-                f"AppProject mouseion does not allow {group}/{kind} {name}"
-            )
+        if (group, kind) not in MOUSEION_CHART_KINDS:
+            failures.append(f"the chart must not supply {group}/{kind} {name}")
         if _workload_metadata(document).get("namespace") not in (None, "mouseion"):
             failures.append(f"{label} must stay in namespace mouseion")
         if _has_key(document, "imagePullSecrets"):
@@ -3737,7 +3888,12 @@ def mouseion_chart_failures(
         pod_spec = _workload_pod_spec(document)
         if pod_spec is None:
             continue
-        failures.extend(_restricted_failures(pod_spec, label))
+        template = _mapping(_workload_spec(document).get("template"))
+        metadata = _mapping(template.get("metadata"))
+        failures.extend(_restricted_failures(pod_spec, metadata, label))
+        if _mapping(metadata.get("labels")).get("app.kubernetes.io/component") == "web":
+            web_pods += 1
+            failures.extend(_data_service_failures(pod_spec, label))
         references = [
             container.get("image")
             for field in ("initContainers", "containers")
@@ -3758,6 +3914,8 @@ def mouseion_chart_failures(
     for name, image in images.items():
         if image not in used:
             failures.append(f"the chart does not use the pinned {name} image")
+    if web_pods != 1:
+        failures.append("the chart must supply exactly one web Deployment")
     failures.extend(mouseion_quota_failures(resources, _boundary_documents(root)))
     return failures
 

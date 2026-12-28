@@ -310,7 +310,7 @@ namespace.
 | web | from the Gateway on TCP 8080 |
 | web | to NLP on TCP 50051 |
 | web | to `192.168.0.15:5432` and `192.168.0.16:443` |
-| web, NLP | to cluster DNS on UDP and TCP 53 |
+| web, NLP | to cluster DNS on UDP and TCP 53, for `**.cluster.local` and that Pod's internet hosts only |
 | web | to `raw.githubusercontent.com` and `zenodo.org` on TCP 443 |
 | NLP | to `raw.githubusercontent.com`, `huggingface.co`, `cas-server.xethub.hf.co` and `us.aws.cdn.hf.co` on TCP 443 |
 
@@ -318,6 +318,15 @@ The internet hosts are those of Mouseion's cluster contract (ADR 0210 section 3)
 by exact name; LLM hosts are left out. Hugging Face chooses its storage hosts, so
 a change there is a reviewed policy change. `db01` and `obj01` do not admit the
 Nodes yet, so their firewalls refuse those connections until Mouseion moves.
+
+Cilium's DNS-based FQDN policy enforces those names: each Pod may query only its
+own exact hosts and names under `cluster.local`, and may open TCP 443 only to the
+addresses its hosts resolved to. Both DNS policies require
+`matchPattern: "**.cluster.local"` beside the exact names, so that Service names,
+such as web's NLP Service, and search-suffix queries resolve. The leading `**.`
+matches one or more labels; `*.` would match only one.
+It does not inspect the HTTPS host name, so another host that shares one of
+those addresses, such as behind a CDN, stays reachable at the IP level.
 
 The binding `workloads/mouseion` holds chart values and release metadata, which
 repository checks do not treat as Kubernetes resources. The values map
@@ -328,13 +337,35 @@ require exactly these policies, host aliases and CA name.
 `release.yaml` pins the Mouseion release: the chart version and manifest digest,
 the web and NLP image digests, and the dictionary image digest and version.
 `values.yaml` is the complete set of chart values, with LLM features off.
-Repository checks require the values to use the pinned digests and the claims
-and Secrets above, and to fit the namespace's limits and quota. The render step
-then pulls the chart without credentials, compares its digest with
-`release.yaml`, and requires the result to use only the project's allowed kinds,
-restricted Pod settings with read-only root filesystems, images pinned by digest and no `imagePullSecrets`.
+Repository checks require the values to use the pinned digests, the claims and
+Secrets above and the database host and object store endpoint by their verified
+names, and to fit the namespace's limits and quota.
 
-To move to a new release, change both files in one reviewed change.
+The render step then pulls the chart without credentials: it reads the manifest
+from the public registry, requires its digest to be the one `release.yaml` pins,
+and renders the chart archive that manifest names, checked against its own
+digest. Helm's registry client and Docker's stored credentials are not used. The
+result must:
+
+- hold only `Deployment`s and `Service`s, which is all the chart supplies
+  (ADR 0210 section 2); the `AppProject` separately allows the `HTTPRoute` and
+  `ExternalSecret` that the platform itself may add;
+- meet the `restricted` Pod Security Standard of Kubernetes 1.36, with
+  `RuntimeDefault` seccomp, read-only root filesystems, no added capability and
+  no projected service account token;
+- connect the web Pod to PostgreSQL with `verify-full` and to the object store
+  over HTTPS, by the names above, with the `alexandria-ca` certificate;
+- use images pinned by digest and no `imagePullSecrets`;
+- fit the quota. The check refuses shapes its sum does not model: a strategy
+  other than `Recreate`, a restartable container, Pod-level `resources`,
+  `overhead`, a `runtimeClassName`, resource claims or an ephemeral volume.
+
+The `mouseion` `AppProject` is checked both as written and as each catalog root
+renders it.
+
+To move to a new release, change `release.yaml`, `values.yaml` and the expected
+release map `MOUSEION_RELEASE` in `tests/test_validate_repository.py` in one
+reviewed change. The test repeats the pins on purpose.
 
 Mouseion has no Workload Application while `admitted`. The `mouseion` AppProject
 allows only the platform repository, the public Mouseion chart, the `mouseion`
