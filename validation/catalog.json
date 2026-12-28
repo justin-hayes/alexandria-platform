@@ -20,7 +20,9 @@
     "metrics-server",
     "mouseion-boundary"
   ],
-  "workload_bindings": ["workloads/mouseion"],
+  "workload_bindings": [
+    "workloads/mouseion"
+  ],
   "applications": [
     {
       "name": "cert-manager",
@@ -146,6 +148,18 @@
       "project": "platform",
       "namespace": "mouseion",
       "wave": 14
+    },
+    {
+      "name": "mouseion",
+      "path": "workloads/mouseion",
+      "project": "mouseion",
+      "namespace": "mouseion",
+      "wave": 15,
+      "chart": {
+        "repoURL": "ghcr.io/justin-hayes/mouseion",
+        "chart": "chart",
+        "version": "2.1.1"
+      }
     }
   ]
 }

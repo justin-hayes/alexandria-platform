@@ -18,7 +18,8 @@
     "kubelet-serving-cert-approver",
     "local-path-storage",
     "metrics-server",
-    "mouseion-boundary"
+    "mouseion-boundary",
+    "mouseion"
   ],
   "resource_claims": {
     "bootstrap": [
@@ -35,14 +36,16 @@
       "argoproj.io/v1alpha1/Application/argocd/kubelet-serving-cert-approver",
       "argoproj.io/v1alpha1/Application/argocd/local-path-storage",
       "argoproj.io/v1alpha1/Application/argocd/metrics-server",
+      "argoproj.io/v1alpha1/Application/argocd/mouseion",
       "argoproj.io/v1alpha1/Application/argocd/mouseion-boundary",
       "argoproj.io/v1alpha1/Application/argocd/platform-smoke",
       "argoproj.io/v1alpha1/Application/argocd/platform-smoke-boundary",
       "argoproj.io/v1alpha1/Application/argocd/private-dns",
       "argoproj.io/v1alpha1/Application/argocd/readonly-access",
-      "argoproj.io/v1alpha1/Application/argocd/tailscale-operator",
       "argoproj.io/v1alpha1/Application/argocd/tailnet-route",
+      "argoproj.io/v1alpha1/Application/argocd/tailscale-operator",
       "gateway.networking.k8s.io/v1/Gateway/platform-gateway/shared",
+      "gateway.networking.k8s.io/v1/HTTPRoute/mouseion/mouseion",
       "rbac.authorization.k8s.io/v1/ClusterRole//alexandria-readonly",
       "rbac.authorization.k8s.io/v1/ClusterRoleBinding//alexandria-readonly",
       "storage.k8s.io/v1/StorageClass//local-path",

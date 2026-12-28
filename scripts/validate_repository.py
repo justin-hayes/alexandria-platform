@@ -67,7 +67,14 @@ KNOWN_BAD_SECRET_FIXTURES = frozenset(
 PINNED_ACTION = re.compile(r"uses:\s*[^\s@]+@([0-9a-f]{40})\b")
 DNS_LABEL = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
 REMOTE_KEY_PART = re.compile(r"^[A-Za-z0-9_-]+$")
-MOUSEION_CHART = "oci://ghcr.io/justin-hayes/mouseion/chart"
+MOUSEION_APPLICATION_NAME = "mouseion"
+MOUSEION_CHART = "ghcr.io/justin-hayes/mouseion"
+MOUSEION_CHART_NAME = "chart"
+MOUSEION_VALUES_FILE = "$values/workloads/mouseion/values.yaml"
+MOUSEION_WORKLOAD_PATH = "workloads/mouseion"
+MOUSEION_ROUTE_NAME = "mouseion"
+MOUSEION_ROUTE_HOST = "mouseion.apps.justinhayes.me"
+MOUSEION_WEB_SERVICE = "mouseion-web"
 MOUSEION_IMAGE_REPOSITORY = "ghcr.io/justin-hayes/mouseion"
 SHA256_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 MOUSEION_RELEASE_FIELDS = {
@@ -165,6 +172,7 @@ MOUSEION_PROJECT_KINDS = {
 # Helm values and release metadata for the chart: not Kubernetes resources. The
 # secret and identifier scans still read them.
 CHART_INPUT_DIRECTORIES = ("workloads/mouseion",)
+CHART_INPUT_FILES = frozenset({"values.yaml", "release.yaml"})
 
 
 MOUSEION_DISPOSABLE_LABEL = "alexandria.io/disposable"
@@ -467,7 +475,10 @@ def yaml_files(root: Path = ROOT) -> Iterable[Path]:
 
 
 def _is_chart_input(path: Path, root: Path) -> bool:
-    return path.relative_to(root).parent.as_posix() in CHART_INPUT_DIRECTORIES
+    return (
+        path.relative_to(root).parent.as_posix() in CHART_INPUT_DIRECTORIES
+        and path.name in CHART_INPUT_FILES
+    )
 
 
 def load_documents(path: Path) -> list[dict]:
@@ -560,18 +571,33 @@ def source_option_failures(
     source: dict, application_name: str, *, chart: bool
 ) -> list[str]:
     failures: list[str] = []
+    mouseion = application_name == MOUSEION_APPLICATION_NAME
     for key in UNSUPPORTED_SOURCE_OPTIONS:
+        if key == "ref":
+            if chart or not mouseion:
+                if key in source:
+                    failures.append(
+                        f"{application_name} source option {key} is not supported by the renderer"
+                    )
+            continue
         if key in source:
             failures.append(
                 f"{application_name} source option {key} is not supported by the renderer"
             )
+    if not chart and mouseion and source.get("ref") != "values":
+        failures.append(
+            f"{application_name} local Git source must set ref: values"
+        )
     if chart:
         helm = source.get("helm")
         if helm is not None:
             if not isinstance(helm, dict):
                 failures.append(f"{application_name} helm options must be a mapping")
             else:
-                for key in sorted(set(helm) - SUPPORTED_HELM_OPTIONS):
+                allowed = set(SUPPORTED_HELM_OPTIONS)
+                if mouseion:
+                    allowed.add("valueFiles")
+                for key in sorted(set(helm) - allowed):
                     failures.append(
                         f"{application_name} Helm option {key} is not supported by the renderer"
                     )
@@ -592,6 +618,23 @@ def source_option_failures(
                     failures.append(
                         f"{application_name} sets both values and valuesObject"
                     )
+                if mouseion:
+                    if helm.get("valueFiles") != [MOUSEION_VALUES_FILE]:
+                        failures.append(
+                            f"{application_name} helm.valueFiles must be exactly "
+                            f"[{MOUSEION_VALUES_FILE}]"
+                        )
+                    for key in ("values", "valuesObject"):
+                        if helm.get(key) is not None:
+                            failures.append(
+                                f"{application_name} must not set helm.{key}; its "
+                                "values live in the separate values file"
+                            )
+        elif mouseion:
+            failures.append(
+                f"{application_name} helm.valueFiles must be exactly "
+                f"[{MOUSEION_VALUES_FILE}]"
+            )
     elif source.get("helm") is not None:
         failures.append(
             f"{application_name} local Git source must not declare helm options"
@@ -2307,6 +2350,11 @@ def _raw_report_messages(callback) -> list[str]:
 
 
 def workload_document_failures(document: dict) -> list[str]:
+    if (
+        document.get("kind") == "HTTPRoute"
+        and _workload_metadata(document).get("namespace") == "mouseion"
+    ):
+        return mouseion_route_document_failures(document)
     if not _smoke_relevant(document):
         return []
     kind = document.get("kind")
@@ -2568,7 +2616,13 @@ def check_catalog_paths(root: Path = ROOT) -> list[str]:
             )
     for application in catalog.get("applications", []):
         relative = application.get("path") if isinstance(application, dict) else None
-        if not isinstance(relative, str) or not relative.startswith("components/"):
+        name = application.get("name") if isinstance(application, dict) else None
+        allowed = (
+            relative == MOUSEION_WORKLOAD_PATH
+            if name == MOUSEION_APPLICATION_NAME
+            else isinstance(relative, str) and relative.startswith("components/")
+        )
+        if not isinstance(relative, str) or not allowed:
             failures.append(
                 report(
                     catalog_path,
@@ -2736,11 +2790,20 @@ def _check_local_source(
                 root,
             )
         )
-    if not isinstance(local_path, str) or not local_path.startswith("components/"):
+    mouseion = application_name == MOUSEION_APPLICATION_NAME
+    if mouseion:
+        allowed_path = isinstance(local_path, str) and local_path == MOUSEION_WORKLOAD_PATH
+    else:
+        allowed_path = isinstance(local_path, str) and local_path.startswith("components/")
+    if not allowed_path:
         failures.append(
             report(
                 path,
-                f"{application_name} local Git source path must be under components/",
+                (
+                    f"{application_name} local Git source path must be {MOUSEION_WORKLOAD_PATH}"
+                    if mouseion
+                    else f"{application_name} local Git source path must be under components/"
+                ),
                 root,
             )
         )
@@ -2843,6 +2906,44 @@ def _check_chart_source(
                 root,
             )
         )
+    if application_name == MOUSEION_APPLICATION_NAME:
+        if repo_url != MOUSEION_CHART:
+            failures.append(
+                report(
+                    path,
+                    f"{application_name} chart source must use {MOUSEION_CHART}",
+                    root,
+                )
+            )
+        if chart != MOUSEION_CHART_NAME:
+            failures.append(
+                report(
+                    path,
+                    f"{application_name} chart source must use chart {MOUSEION_CHART_NAME}",
+                    root,
+                )
+            )
+        release, release_failures = load_mouseion_release(root)
+        for message in release_failures:
+            failures.append(report(path, message, root))
+        if release:
+            pinned = _mapping(release.get("chart")).get("version")
+            if revision != pinned:
+                failures.append(
+                    report(
+                        path,
+                        f"{application_name} chart version must equal the release pin {pinned}",
+                        root,
+                    )
+                )
+            if expected_version != pinned:
+                failures.append(
+                    report(
+                        path,
+                        f"catalog chart version for {application_name} must equal the release pin {pinned}",
+                        root,
+                    )
+                )
 
 
 def check_argo_graph(root: Path = ROOT) -> list[str]:
@@ -3102,7 +3203,9 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
                 local_directory = root / local_path
                 if local_directory.is_dir():
                     for resource_path in yaml_files(local_directory):
-                        if resource_path.name == "kustomization.yaml":
+                        if resource_path.name == "kustomization.yaml" or _is_chart_input(
+                            resource_path, root
+                        ):
                             continue
                         for resource in load_documents(resource_path):
                             if not isinstance(resource, dict):
@@ -3143,6 +3246,10 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
                                         root,
                                     )
                                 )
+                            failures.extend(
+                                report(resource_path, message, root)
+                                for message in mouseion_route_document_failures(resource)
+                            )
     ordered_waves = [
         waves[item["name"]]
         for item in catalog["applications"]
@@ -3317,6 +3424,100 @@ def _mouseion_resources(root: Path) -> tuple[list[tuple[Path, dict]], list[str]]
             or boundary in path.parents
         )
     return resources, failures
+
+
+def mouseion_route_document_failures(document: dict) -> list[str]:
+    """The one Mouseion HTTPRoute: host, shared Gateway and web Service."""
+    if document.get("kind") != "HTTPRoute":
+        return []
+    metadata = _workload_metadata(document)
+    if metadata.get("namespace") != "mouseion":
+        return []
+    failures: list[str] = []
+    if metadata.get("name") != MOUSEION_ROUTE_NAME:
+        failures.append(
+            f"HTTPRoute mouseion must be named {MOUSEION_ROUTE_NAME}"
+        )
+    if document.get("apiVersion") != "gateway.networking.k8s.io/v1":
+        failures.append(
+            "HTTPRoute mouseion must use gateway.networking.k8s.io/v1"
+        )
+    spec = _workload_spec(document)
+    if spec.get("hostnames") != [MOUSEION_ROUTE_HOST]:
+        failures.append(
+            f"HTTPRoute mouseion must serve only {MOUSEION_ROUTE_HOST}"
+        )
+    expected_parent = {
+        "group": "gateway.networking.k8s.io",
+        "kind": "Gateway",
+        "name": "shared",
+        "namespace": "platform-gateway",
+    }
+    if spec.get("parentRefs") != [expected_parent]:
+        failures.append(
+            "HTTPRoute mouseion must reference Gateway platform-gateway/shared only"
+        )
+    expected_rules = [
+        {
+            "backendRefs": [
+                {
+                    "group": "",
+                    "kind": "Service",
+                    "name": MOUSEION_WEB_SERVICE,
+                    "port": 8080,
+                }
+            ]
+        }
+    ]
+    if spec.get("rules") != expected_rules:
+        failures.append(
+            "HTTPRoute mouseion must route all paths to Service mouseion/mouseion-web port 8080"
+        )
+    return failures
+
+
+def check_mouseion_route(root: Path = ROOT) -> list[str]:
+    failures: list[str] = []
+    routes: list[tuple[Path, dict]] = []
+    workload_path = (root / MOUSEION_WORKLOAD_PATH).resolve()
+    for path in yaml_files(root):
+        if path.name == "kustomization.yaml":
+            continue
+        try:
+            documents = load_documents(path)
+        except ValueError as error:
+            failures.append(report(path, f"invalid YAML: {error}", root))
+            continue
+        for document in documents:
+            if not isinstance(document, dict) or document.get("kind") != "HTTPRoute":
+                continue
+            metadata = _workload_metadata(document)
+            if (
+                metadata.get("namespace") == "mouseion"
+                or path.resolve().is_relative_to(workload_path)
+            ):
+                routes.append((path, document))
+    if len(routes) != 1:
+        failures.append(
+            report(
+                root, "HTTPRoute mouseion must be declared exactly once", root
+            )
+        )
+        return failures
+    path, document = routes[0]
+    if path.resolve().parent != workload_path:
+        failures.append(
+            report(
+                path,
+                f"HTTPRoute mouseion must be in {MOUSEION_WORKLOAD_PATH}",
+                root,
+            )
+        )
+    failures.extend(
+        report(path, message, root)
+        for message in mouseion_route_document_failures(document)
+    )
+    return failures
 
 
 def check_mouseion_bindings(root: Path = ROOT) -> list[str]:
@@ -4142,6 +4343,7 @@ def main() -> int:
             + check_mouseion_project()
             + check_mouseion_bindings()
             + check_mouseion_inputs()
+            + check_mouseion_route()
             + check_mouseion_release()
         )
     else:
@@ -4169,6 +4371,7 @@ def main() -> int:
             + check_mouseion_project()
             + check_mouseion_bindings()
             + check_mouseion_inputs()
+            + check_mouseion_route()
             + check_mouseion_release()
         )
     for failure in failures:

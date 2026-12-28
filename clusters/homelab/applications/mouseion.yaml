@@ -1,0 +1,34 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: mouseion
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=confirm
+    argocd.argoproj.io/sync-wave: "15"
+spec:
+  project: mouseion
+  sources:
+    - repoURL: ghcr.io/justin-hayes/mouseion
+      chart: chart
+      targetRevision: "2.1.1"
+      helm:
+        releaseName: mouseion
+        valueFiles:
+          - $values/workloads/mouseion/values.yaml
+    - repoURL: https://github.com/justin-hayes/alexandria-platform.git
+      targetRevision: main
+      path: workloads/mouseion
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: mouseion
+  syncPolicy:
+    automated:
+      allowEmpty: false
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Prune=confirm

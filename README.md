@@ -38,7 +38,8 @@ flowchart LR
 | `kubelet-serving-cert-approver` | Approves kubelet serving certificate requests limited to the `kubernetes.io/kubelet-serving` signer. | local source | 11 |
 | `local-path-storage` | Provides the default `local-path` storage class from a directory on each Node. | local source | 12 |
 | `metrics-server` | Supplies Node and Pod CPU and memory figures to `kubectl top`. | local source | 13 |
-| `mouseion-boundary` | Creates the admitted Mouseion namespace, its limits, network policies, CA, cache claims and secrets. | local source | 14 |
+| `mouseion-boundary` | Creates the active Mouseion namespace, its limits, network policies, CA, cache claims and secrets. | local source | 14 |
+| `mouseion` | Runs Mouseion from its pinned chart, values file and route. | `2.1.1` | 15 |
 
 ## Design rules
 
@@ -129,10 +130,11 @@ allow that exact value (anchored and escaped in the regex), never a path or
 prefix.
 
 `render_sources.py` renders the catalog roots and each Application's actual
-sources (rejecting unsupported Argo source options such as Helm `parameters`,
-`valueFiles`, or source-specific Kustomize options), checks rendered policy and
-duplicate identities, and extracts kubeconform JSON schemas from the pinned
-chart CRDs into `rendered/crd-schemas/`. Gateway API `v1.6.3` and Cilium
+sources (rejecting unsupported Argo source options such as Helm `parameters` or
+source-specific Kustomize options, with the one separate values file that
+Application `mouseion` reads from `workloads/mouseion/values.yaml`), checks
+rendered policy and duplicate identities, and extracts kubeconform JSON schemas
+from the pinned chart CRDs into `rendered/crd-schemas/`. Gateway API `v1.6.3` and Cilium
 `v1.20.6` CRD schemas are committed under `validation/schemas/crd/` and
 verified against their pinned source URLs and SHA-256 digests by
 `scripts/crd_schemas.py --verify`. Kubeconform runs without
@@ -141,12 +143,12 @@ pinned Kubernetes schema commit supplies the standard `CustomResourceDefinition`
 schema, which the standalone-strict bundle omits. `validation/schema-policy.json`
 continues to require exact dotted fields for raw repository YAML.
 
-It also renders the published Mouseion chart with `workloads/mouseion/values.yaml`,
-although no Application deploys it yet. It pulls the chart anonymously and
-renders the archive named by the manifest digest that
-`workloads/mouseion/release.yaml` pins. The render fails when the registry serves
-another digest for that version, or when the result breaks the `mouseion`
-namespace's rules (see [packages](docs/packages.md)).
+Through Application `mouseion`, it pulls the published Mouseion chart
+anonymously and renders the archive named by the manifest digest that
+`workloads/mouseion/release.yaml` pins, with the values file that same
+Application names. The render fails when the registry serves another digest for
+that version, or when the result breaks the `mouseion` namespace's rules (see
+[packages](docs/packages.md)).
 
 ## Licence
 
