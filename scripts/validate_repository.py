@@ -81,7 +81,8 @@ MOUSEION_RELEASE_FIELDS = {
 MOUSEION_NLP_MEMORY_REQUEST = "3Gi"
 MOUSEION_NLP_MEMORY_LIMIT = "5Gi"
 # What the chart values must name: the inputs the boundary provides (ticket #16),
-# the chart's ServiceAccount, and LLM features left off (spec #188).
+# the chart's ServiceAccount, and LLM features on with the boundary's key
+# (ticket #63).
 MOUSEION_VALUE_REFERENCES = {
     "serviceAccountName": "mouseion",
     "nlp.stanzaClaimName": "mouseion-stanza",
@@ -92,7 +93,9 @@ MOUSEION_VALUE_REFERENCES = {
     "web.objectStore.endpoint": "https://s3.infra.justinhayes.me",
     "web.objectStore.secretAccessKeySecretName": "mouseion-object-store",
     "web.objectStore.secretAccessKeySecretKey": "secret-access-key",
-    "web.llm.enabled": False,
+    "web.llm.enabled": True,
+    "web.llm.apiKeySecretName": "mouseion-llm",
+    "web.llm.apiKeySecretKey": "api-key",
 }
 # Volume types the restricted Pod Security profile admits.
 RESTRICTED_VOLUME_TYPES = {
@@ -222,6 +225,11 @@ MOUSEION_INPUTS = {
             "secret-access-key",
             "mouseion.object-store.secret-access-key",
         ),
+        _mouseion_external_secret(
+            "mouseion-llm",
+            "api-key",
+            "mouseion.llm.api-key",
+        ),
     )
 }
 MOUSEION_INPUT_KINDS = {"PersistentVolumeClaim", "ExternalSecret", "Secret"}
@@ -271,7 +279,7 @@ def _mouseion_fqdn_egress(*hosts: str) -> list[dict]:
     return [{"toFQDNs": [{"matchName": host} for host in hosts], "toPorts": _tcp("443")}]
 
 
-MOUSEION_WEB_HOSTS = ("raw.githubusercontent.com", "zenodo.org")
+MOUSEION_WEB_HOSTS = ("raw.githubusercontent.com", "zenodo.org", "api.openai.com")
 MOUSEION_NLP_HOSTS = (
     "raw.githubusercontent.com",
     "huggingface.co",
@@ -3410,7 +3418,7 @@ def check_mouseion_bindings(root: Path = ROOT) -> list[str]:
 
 
 def check_mouseion_inputs(root: Path = ROOT) -> list[str]:
-    """Mouseion's two cache claims and two ExternalSecrets, and nothing else."""
+    """Mouseion's two cache claims and three ExternalSecrets, and nothing else."""
     boundary = root / "components/mouseion-boundary"
     failures: list[str] = []
     inputs: list[dict] = []
@@ -3879,13 +3887,37 @@ def _data_service_failures(pod_spec: dict, label: str) -> list[str]:
     return failures
 
 
+def _llm_failures(pod_spec: dict, label: str) -> list[str]:
+    """The web Pod turns LLM features on with the boundary's key (ADR 0210 section 3)."""
+    failures: list[str] = []
+    containers = _containers(pod_spec, "containers")
+    web = containers[0] if len(containers) == 1 else {}
+    environment = {
+        item.get("name"): item for item in _containers(web, "env")
+    }
+    if _mapping(environment.get("MOUSEION_LLM_ENABLED")).get("value") != "true":
+        failures.append(f"{label} MOUSEION_LLM_ENABLED must be true")
+    secret = MOUSEION_VALUE_REFERENCES["web.llm.apiKeySecretName"]
+    key = MOUSEION_VALUE_REFERENCES["web.llm.apiKeySecretKey"]
+    reference = _mapping(
+        _mapping(_mapping(environment.get("MOUSEION_LLM_API_KEY")).get("valueFrom"))
+        .get("secretKeyRef")
+    )
+    if reference.get("name") != secret or reference.get("key") != key:
+        failures.append(
+            f"{label} MOUSEION_LLM_API_KEY must come from Secret {secret} key {key}"
+        )
+    return failures
+
+
 def mouseion_chart_failures(
     documents: Iterable[object], root: Path = ROOT
 ) -> list[str]:
     """Judge the pinned chart as rendered with Mouseion's values.
 
     Only Deployments and Services, the namespace's limits, restricted settings,
-    verified data service connections and digest-only images with no pull secret.
+    verified data service connections, LLM features with the boundary's key and
+    digest-only images with no pull secret.
     """
     release, failures = load_mouseion_release(root)
     if not release:
@@ -3925,6 +3957,7 @@ def mouseion_chart_failures(
         if component == "web":
             web_pods += 1
             failures.extend(_data_service_failures(pod_spec, label))
+            failures.extend(_llm_failures(pod_spec, label))
         container_references = [
             str(container.get("image"))
             for field in ("initContainers", "containers")
