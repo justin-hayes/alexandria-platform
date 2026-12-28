@@ -242,7 +242,9 @@ tailnet-route, platform-smoke-boundary, platform-smoke, readonly-access, access,
 kubelet-serving-cert-approver, local-path-storage, metrics-server.
 Local resources in
 chart-backed packages carry resource-level `argocd.argoproj.io/sync-wave`
-annotations so they apply after their chart's CRDs and controllers. Every child
+annotations so they apply after their chart's CRDs and controllers. The
+exception is `operator-oauth`: the Tailscale operator mounts it, so it applies
+before the chart, in the wave of its Namespace. Every child
 Application sets `Prune=confirm` in both its `argocd.argoproj.io/sync-options`
 annotation and `spec.syncPolicy.syncOptions`, and carries the
 `resources-finalizer.argocd.argoproj.io` finalizer so deletion cascades.
