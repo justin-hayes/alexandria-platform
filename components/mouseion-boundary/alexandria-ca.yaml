@@ -1,0 +1,19 @@
+# Public CA copied from alexandria-infra ansible/files/postgresql-ca.crt.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alexandria-ca
+  namespace: mouseion
+data:
+  ca.crt: |
+    -----BEGIN CERTIFICATE-----
+    MIIBqzCCAVGgAwIBAgIULUmqecSHMO6UTPX6FDZhlFpMcHAwCgYIKoZIzj0EAwIw
+    IzEhMB8GA1UEAwwYYWxleGFuZHJpYSBQb3N0Z3JlU1FMIENBMB4XDTI2MTIyMzE0
+    NTk0NVoXDTM2MTIyMDE0NTk0NVowIzEhMB8GA1UEAwwYYWxleGFuZHJpYSBQb3N0
+    Z3JlU1FMIENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEPpYrMfd54DrInn8A
+    MqOh/Rkt7wRmQLS7kWectPqDUJUMM+w9DRzvfAVwNoNl/094t9XQzmC9Iv1pCCq7
+    u+LToaNjMGEwHwYDVR0jBBgwFoAU0xhKZox03xibzqg8qL/GFrNp2TAwDwYDVR0T
+    AQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFNMYSmaMdN8Ym86o
+    PKi/xhazadkwMAoGCCqGSM49BAMCA0gAMEUCIENCimgX4PAKdTg1I3wNCzlq3PKJ
+    qx8+AKsVZ4HFHq50AiEAiEyhKPWWjVGehDNj2+9a8j2zGY+NQSlunjv6bbXNBUc=
+    -----END CERTIFICATE-----

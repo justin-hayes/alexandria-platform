@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - resourcequota.yaml
+  - limitrange.yaml
+  - serviceaccount.yaml
+  - default-deny.yaml
+  - alexandria-ca.yaml
+  - allow-gateway-to-web.yaml
+  - web-to-nlp.yaml
+  - web-to-data-services.yaml
+  - dns-egress.yaml
+  - fqdn-egress.yaml
+  - claims.yaml
+  - external-secrets.yaml

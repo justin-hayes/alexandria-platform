@@ -1,0 +1,17 @@
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-gateway-to-web
+  namespace: mouseion
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: mouseion
+      app.kubernetes.io/component: web
+  ingress:
+    - fromEntities:
+        - ingress
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP

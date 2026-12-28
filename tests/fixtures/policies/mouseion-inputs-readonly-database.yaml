@@ -1,0 +1,19 @@
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: mouseion-database-readonly
+  namespace: mouseion
+spec:
+  refreshInterval: 1h0m0s
+  refreshPolicy: Periodic
+  secretStoreRef:
+    name: bitwarden-mouseion
+    kind: ClusterSecretStore
+  target:
+    name: mouseion-database-readonly
+    creationPolicy: Owner
+    deletionPolicy: Retain
+  data:
+    - secretKey: password
+      remoteRef:
+        key: mouseion.database-readonly.password

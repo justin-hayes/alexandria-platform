@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mouseion-stanza
+  namespace: mouseion
+  annotations:
+    # Stays Pending until a Pod uses it.
+    argocd.argoproj.io/ignore-healthcheck: "true"
+  labels:
+    # A downloadable cache with no backup.
+    alexandria.io/disposable: "true"
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mouseion-huggingface
+  namespace: mouseion
+  annotations:
+    # Stays Pending until a Pod uses it.
+    argocd.argoproj.io/ignore-healthcheck: "true"
+  labels:
+    # A downloadable cache with no backup.
+    alexandria.io/disposable: "true"
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 5Gi

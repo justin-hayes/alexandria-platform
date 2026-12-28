@@ -260,3 +260,130 @@ pinned image assertions in `tests/test_validate_repository.py` and the version
 and digest text in `docs/packages.md`, and compares the upstream manifests of
 both versions and applies any other changed fields by hand. The `busybox`
 helper image in the `local-path-storage` ConfigMap is still updated by hand.
+
+The `mouseion-boundary` package is a local-only catalog unit using the single
+local Git source `components/mouseion-boundary`, synced in wave 14 by an
+Application in the `platform` project with Argo prune confirmation. It creates
+the `mouseion` Namespace with the WORKLOAD-02 labels (tenancy `workload`,
+workload `mouseion`, lifecycle `admitted`) and restricted Pod Security enforce,
+audit, and warn pinned to `v1.36`, without `alexandria.io/gateway-access`. It
+also declares:
+
+- a `ResourceQuota` with the WORKLOAD-05 aggregates (requests 6 CPU, 12Gi memory
+  and 10Gi ephemeral storage; limits 10 CPU, 18Gi and 30Gi) and object ceilings
+  (30 Pods, 10 Services, 20 ConfigMaps, 20 Secrets, 20 Jobs), plus 2
+  PersistentVolumeClaims requesting at most 15Gi of storage;
+- a `LimitRange` with the WORKLOAD-06 container defaults (requests
+  100m/128Mi/256Mi ephemeral, limits 1 CPU/1Gi/2Gi) and maxima (4 CPU/8Gi/10Gi);
+- a tokenless `mouseion` `ServiceAccount` with no Kubernetes permissions;
+- a `default-deny` `CiliumNetworkPolicy` for both directions;
+- the allowances below, selecting Pods by the chart's
+  `app.kubernetes.io/name: mouseion` and `app.kubernetes.io/component` labels;
+- the `alexandria-ca` `ConfigMap`, whose key `ca.crt` holds the public CA from
+  `ansible/files/postgresql-ca.crt` in `alexandria-infra`;
+- the two cache claims and two `ExternalSecret`s below.
+
+| Claim | Size | Holds |
+| --- | --- | --- |
+| `mouseion-stanza` | 10Gi | Stanza models |
+| `mouseion-huggingface` | 5Gi | Hugging Face models |
+
+Both are `ReadWriteOnce` `local-path` claims, labelled
+`alexandria.io/disposable: "true"`: the caches can be downloaded again and have
+no backup (WORKLOAD-07). A `local-path` claim stays `Pending` until a Pod uses
+it, so both carry `argocd.argoproj.io/ignore-healthcheck: "true"`.
+
+| `ExternalSecret` and Secret | Secret key | Bitwarden name |
+| --- | --- | --- |
+| `mouseion-database` | `password` | `mouseion.database.password` |
+| `mouseion-object-store` | `secret-access-key` | `mouseion.object-store.secret-access-key` |
+
+Both read through `ClusterSecretStore bitwarden-mouseion` every hour. Following
+ADR 0210 section 2 in `mouseion`, the object store access key ID is a chart
+value rather than a Secret, and there is no read-only database login or LLM key.
+The database password must be URL-safe. Repository checks require exactly these
+claims and `ExternalSecret`s and reject any other one, or a raw Secret, in the
+namespace.
+
+| Pod | Allowed connection |
+| --- | --- |
+| web | from the Gateway on TCP 8080 |
+| web | to NLP on TCP 50051 |
+| web | to `192.168.0.15:5432` and `192.168.0.16:443` |
+| web, NLP | to cluster DNS on UDP and TCP 53, for `**.cluster.local` and that Pod's internet hosts only |
+| web | to `raw.githubusercontent.com` and `zenodo.org` on TCP 443 |
+| NLP | to `raw.githubusercontent.com`, `huggingface.co`, `cas-server.xethub.hf.co` and `us.aws.cdn.hf.co` on TCP 443 |
+
+The internet hosts are those of Mouseion's cluster contract (ADR 0210 section 3),
+by exact name; LLM hosts are left out. Hugging Face chooses its storage hosts, so
+a change there is a reviewed policy change. `db01` and `obj01` do not admit the
+Nodes yet, so their firewalls refuse those connections until Mouseion moves.
+
+Cilium's DNS-based FQDN policy enforces those names: each Pod may query only its
+own exact hosts and names under `cluster.local`, and may open TCP 443 only to the
+addresses its hosts resolved to. Both DNS policies require
+`matchPattern: "**.cluster.local"` beside the exact names, so that Service names,
+such as web's NLP Service, and search-suffix queries resolve. The leading `**.`
+matches one or more labels; `*.` would match only one.
+It does not inspect the HTTPS host name, so another host that shares one of
+those addresses, such as behind a CDN, stays reachable at the IP level.
+
+The binding `workloads/mouseion` holds chart values and release metadata, which
+repository checks do not treat as Kubernetes resources. The values map
+`postgres.infra.justinhayes.me` to `192.168.0.15` and `s3.infra.justinhayes.me`
+to `192.168.0.16` in the web Pod and name `alexandria-ca`. Repository checks
+require exactly these policies, host aliases and CA name.
+
+`release.yaml` pins the Mouseion release: the chart version and manifest digest,
+the web and NLP image digests, and the dictionary image digest and version.
+`values.yaml` is the complete set of chart values, with LLM features off.
+Repository checks require the values to use the pinned digests, the claims and
+Secrets above and the database host and object store endpoint by their verified
+names, and to fit the namespace's limits and quota.
+
+The render step then pulls the chart without credentials: it reads the manifest
+from the public registry, requires its digest to be the one `release.yaml` pins,
+and renders the chart archive that manifest names, checked against its own
+digest. Helm's registry client and Docker's stored credentials are not used. The
+result must:
+
+- hold only `Deployment`s and `Service`s, which is all the chart supplies
+  (ADR 0210 section 2); the `AppProject` separately allows the `HTTPRoute` and
+  `ExternalSecret` that the platform itself may add;
+- meet the `restricted` Pod Security Standard of Kubernetes 1.36, with
+  `RuntimeDefault` seccomp, read-only root filesystems, no added capability and
+  no projected service account token;
+- connect the web Pod to PostgreSQL with `verify-full` and to the object store
+  over HTTPS, by the names above, with the `alexandria-ca` certificate;
+- use images pinned by digest and no `imagePullSecrets`;
+- fit the quota. The check refuses shapes its sum does not model: a strategy
+  other than `Recreate`, a restartable container, Pod-level `resources`,
+  `overhead`, a `runtimeClassName`, resource claims or an ephemeral volume.
+
+The `mouseion` `AppProject` is checked both as written and as each catalog root
+renders it.
+
+To move to a new release, change `release.yaml`, `values.yaml` and the expected
+release map `MOUSEION_RELEASE` in `tests/test_validate_repository.py` in one
+reviewed change. The test repeats the pins on purpose.
+
+Mouseion has no Workload Application while `admitted`. The `mouseion` AppProject
+allows only the platform repository, the public Mouseion chart, the `mouseion`
+namespace and the `Service`, `Deployment`, `HTTPRoute` and `ExternalSecret`
+kinds; repository checks reject any other source, destination or kind.
+
+Decommissioning Mouseion follows the WORKLOAD-12 order. Each step is a reviewed
+Git change and is checked before the next one:
+
+1. Remove Gateway eligibility and routes.
+2. Verify dependency and data disposition.
+3. Remove the Workload resources and the generated Secrets.
+4. Explicitly dispose of the caches.
+5. Delete the Namespace last, in a separate approved change.
+
+Remote Bitwarden values survive Namespace deletion.
+
+To recover the boundary, revert the faulty commit so that Argo CD syncs the last
+good manifests again; pruning still needs confirmation. See
+`docs/platform/return-to-git.md` and `docs/platform/rollback-or-rebuild.md` in
+`alexandria-infra`.

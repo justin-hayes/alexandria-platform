@@ -16,6 +16,7 @@ rules:
       - limitranges
       - namespaces
       - nodes
+      - persistentvolumeclaims
       - pods
       - resourcequotas
       - serviceaccounts

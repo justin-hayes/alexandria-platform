@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
+from typing import Callable
 
 import yaml
 
@@ -18,11 +22,16 @@ if str(SCRIPT_DIR) not in sys.path:
 from crd_schemas import extract_crd_schemas, write_schemas
 from validate_repository import (
     EXACT_CHART_VERSION,
+    MOUSEION_CHART,
     check_argo_graph,
+    check_mouseion_release,
     check_rendered_documents,
     check_rendered_ownership,
     check_rendered_set,
     load_documents,
+    load_mouseion_release,
+    mouseion_chart_failures,
+    mouseion_project_failures,
     reachable_yaml_files,
     source_option_failures,
     yaml_files,
@@ -61,6 +70,128 @@ def applications(root: Path, catalog: dict) -> dict[str, dict]:
             if isinstance(metadata, dict) and isinstance(metadata.get("name"), str):
                 found[metadata["name"]] = document
     return found
+
+
+MANIFEST_TYPE = "application/vnd.oci.image.manifest.v1+json"
+CHART_LAYER_TYPE = "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
+
+
+def anonymous_fetch(url: str, headers: dict) -> bytes:
+    request = urllib.request.Request(url)
+    for name, value in headers.items():
+        # The token must not follow a blob's redirect to another host.
+        if name == "Authorization":
+            request.add_unredirected_header(name, value)
+        else:
+            request.add_header(name, value)
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return response.read()
+
+
+def _sha256(content: bytes) -> str:
+    return f"sha256:{hashlib.sha256(content).hexdigest()}"
+
+
+def pinned_chart(
+    repository: str,
+    version: str,
+    pinned: str,
+    fetch: Callable[[str, dict], bytes] = anonymous_fetch,
+) -> bytes:
+    """The chart archive of the pinned manifest, pulled anonymously.
+
+    The manifest the registry serves for the version must be the pinned one, and
+    the archive must be the one that manifest names. Helm's registry client is
+    not used, because it falls back to Docker's stored credentials. Uses
+    ghcr.io's token endpoint; a registry that differs fails the render.
+    """
+    host, _, path = repository.removeprefix("oci://").partition("/")
+    token = json.loads(
+        fetch(f"https://{host}/token?scope=repository:{path}:pull", {})
+    )["token"]
+    authorization = {"Authorization": f"Bearer {token}"}
+    manifest = fetch(
+        f"https://{host}/v2/{path}/manifests/{version}",
+        {**authorization, "Accept": MANIFEST_TYPE},
+    )
+    if _sha256(manifest) != pinned:
+        raise ValueError(
+            f"{repository}:{version} is {_sha256(manifest)}, "
+            "not the digest release.yaml pins"
+        )
+    document = json.loads(manifest)
+    layers = document.get("layers") if isinstance(document, dict) else None
+    digests = [
+        layer.get("digest")
+        for layer in layers or []
+        if isinstance(layer, dict) and layer.get("mediaType") == CHART_LAYER_TYPE
+    ]
+    if len(digests) != 1:
+        raise ValueError(f"{repository}:{version} did not return a chart manifest")
+    archive = fetch(f"https://{host}/v2/{path}/blobs/{digests[0]}", authorization)
+    if _sha256(archive) != digests[0]:
+        raise ValueError(f"{repository}:{version} chart archive does not match")
+    return archive
+
+
+def render_mouseion(
+    output: Path,
+    root: Path = ROOT,
+    fetch: Callable[[str, dict], bytes] = anonymous_fetch,
+) -> tuple[Path, list[dict]] | None:
+    """Render the pinned Mouseion chart, which no Application renders yet."""
+    failures = check_mouseion_release(root)
+    if failures:
+        for failure in failures:
+            print(f"ERROR: {failure}", file=sys.stderr)
+        return None
+    chart = load_mouseion_release(root)[0]["chart"]
+    try:
+        archive = pinned_chart(
+            MOUSEION_CHART, chart["version"], chart["digest"], fetch
+        )
+    except (OSError, ValueError, KeyError) as error:
+        print(f"ERROR: cannot pull the Mouseion chart: {error}", file=sys.stderr)
+        return None
+    with tempfile.TemporaryDirectory(dir=output) as temp:
+        archive_path = Path(temp) / "chart.tgz"
+        archive_path.write_bytes(archive)
+        result = subprocess.run(
+            [
+                "helm",
+                "template",
+                "mouseion",
+                str(archive_path),
+                "--namespace",
+                "mouseion",
+                "--include-crds",
+                "--values",
+                str(root / "workloads/mouseion/values.yaml"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    if result.returncode != 0:
+        print(
+            f"ERROR: helm template failed for Mouseion: {result.stderr.strip()}",
+            file=sys.stderr,
+        )
+        return None
+    target = output / "mouseion-chart.yaml"
+    target.write_text(result.stdout, encoding="utf-8")
+    status, documents = validate_rendered(target, require_prune=False)
+    failures = mouseion_chart_failures(documents, root)
+    for failure in failures:
+        print(f"ERROR: {target}: {failure}", file=sys.stderr)
+    return None if status != 0 or failures else (target, documents)
+
+
+def catalog_root_failures(documents: list[dict], source: str) -> list[str]:
+    """Judge a rendered catalog root: what Argo CD receives."""
+    return check_rendered_set(documents, source, require_prune=True) + [
+        f"{source}: {message}" for message in mouseion_project_failures(documents)
+    ]
 
 
 def main() -> int:
@@ -108,7 +239,7 @@ def main() -> int:
         status, docs = validate_rendered(target, require_prune=True)
         if status != 0:
             return 2
-        failures = check_rendered_set(docs, str(target), require_prune=True)
+        failures = catalog_root_failures(docs, str(target))
         for failure in failures:
             print(f"ERROR: {failure}", file=sys.stderr)
         if failures:
@@ -324,13 +455,21 @@ def main() -> int:
         rendered.append(target)
         print(target)
 
+    mouseion = render_mouseion(helm_output)
+    if mouseion is None:
+        return 2
+    mouseion_target, mouseion_docs = mouseion
+    rendered.append(mouseion_target)
+    print(mouseion_target)
+
     if not rendered:
         print("ERROR: no sources were rendered", file=sys.stderr)
         return 2
     if crd_schemas:
         write_schemas(crd_schemas, schema_output)
     failures = check_rendered_set(
-        all_child_docs,
+        # With the unreconciled chart, so its objects meet the namespace's checks.
+        all_child_docs + mouseion_docs,
         "rendered",
         require_prune=False,
         require_gateway=True,

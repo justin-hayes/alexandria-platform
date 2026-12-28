@@ -38,6 +38,7 @@ flowchart LR
 | `kubelet-serving-cert-approver` | Approves kubelet serving certificate requests limited to the `kubernetes.io/kubelet-serving` signer. | local source | 11 |
 | `local-path-storage` | Provides the default `local-path` storage class from a directory on each Node. | local source | 12 |
 | `metrics-server` | Supplies Node and Pod CPU and memory figures to `kubectl top`. | local source | 13 |
+| `mouseion-boundary` | Creates the admitted Mouseion namespace, its limits, network policies, CA, cache claims and secrets. | local source | 14 |
 
 ## Design rules
 
@@ -90,9 +91,10 @@ kubeconform -strict -summary -kubernetes-version 1.36.0 \
   rendered/helm/*.yaml rendered/kustomize/*.yaml
 ```
 
-Pull-request checks fetch only public Helm charts from public chart
-repositories without credentials. They never contact a cluster, LAN service,
-secret manager, private registry, or private package source.
+Pull-request checks fetch only public Helm charts and their public OCI
+manifests from public chart repositories without credentials. They never contact
+a cluster, LAN service, secret manager, private registry, or private package
+source.
 
 The `identifiers` check, also run by `all`, refuses private identifiers in the
 repository's files: generated tailnet names, IPv4 and IPv6 addresses in the
@@ -138,6 +140,13 @@ verified against their pinned source URLs and SHA-256 digests by
 pinned Kubernetes schema commit supplies the standard `CustomResourceDefinition`
 schema, which the standalone-strict bundle omits. `validation/schema-policy.json`
 continues to require exact dotted fields for raw repository YAML.
+
+It also renders the published Mouseion chart with `workloads/mouseion/values.yaml`,
+although no Application deploys it yet. It pulls the chart anonymously and
+renders the archive named by the manifest digest that
+`workloads/mouseion/release.yaml` pins. The render fails when the registry serves
+another digest for that version, or when the result breaks the `mouseion`
+namespace's rules (see [packages](docs/packages.md)).
 
 ## Licence
 

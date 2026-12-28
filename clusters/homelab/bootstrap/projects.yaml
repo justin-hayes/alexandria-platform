@@ -73,6 +73,8 @@ spec:
     - group: ""
       kind: Namespace
     - group: ""
+      kind: PersistentVolumeClaim
+    - group: ""
       kind: ResourceQuota
     - group: ""
       kind: Secret
@@ -121,10 +123,6 @@ spec:
       server: https://kubernetes.default.svc
   clusterResourceWhitelist: []
   namespaceResourceWhitelist:
-    - group: ""
-      kind: ConfigMap
-    - group: ""
-      kind: Secret
     - group: ""
       kind: Service
     - group: apps

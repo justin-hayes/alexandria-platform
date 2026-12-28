@@ -2,6 +2,13 @@
   "schemas": {
     "v1/ConfigMap": ["metadata.name", "metadata.namespace"],
     "v1/Namespace": ["metadata.name"],
+    "v1/PersistentVolumeClaim": [
+      "metadata.name",
+      "metadata.namespace",
+      "spec.accessModes",
+      "spec.storageClassName",
+      "spec.resources.requests.storage"
+    ],
     "v1/ServiceAccount": [
       "metadata.name",
       "metadata.namespace",
