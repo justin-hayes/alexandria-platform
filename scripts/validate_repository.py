@@ -3087,12 +3087,24 @@ def check_mouseion_bindings(root: Path = ROOT) -> list[str]:
             # An object without a namespace lands in the Application's.
             if metadata.get("namespace") != "mouseion" and boundary not in path.parents:
                 continue
-            if document.get("kind") == "CiliumNetworkPolicy":
+            kind = document.get("kind")
+            is_policy = kind == "CiliumNetworkPolicy"
+            is_ca = (
+                kind == "ConfigMap" and metadata.get("name") == MOUSEION_CA_CONFIG_MAP
+            )
+            # Only the boundary Application reconciles these.
+            if (is_policy or is_ca) and boundary not in path.parents:
+                failures.append(
+                    report(
+                        path,
+                        f"{kind} mouseion/{metadata.get('name')} must be in "
+                        "components/mouseion-boundary",
+                        root,
+                    )
+                )
+            if is_policy:
                 policies.setdefault(metadata.get("name"), []).append((path, document))
-            elif (
-                document.get("kind") == "ConfigMap"
-                and metadata.get("name") == MOUSEION_CA_CONFIG_MAP
-            ):
+            elif is_ca:
                 config_maps.append((path, document))
     for name, found in policies.items():
         path, document = found[0]
@@ -3101,6 +3113,7 @@ def check_mouseion_bindings(root: Path = ROOT) -> list[str]:
             failures.append(report(path, f"{label} is not allowed", root))
         elif (
             set(document) != {"apiVersion", "kind", "metadata", "spec"}
+            or document.get("apiVersion") != "cilium.io/v2"
             or _workload_metadata(document).get("namespace") != "mouseion"
             or document.get("spec") != MOUSEION_POLICIES[name]
         ):
@@ -3127,7 +3140,8 @@ def check_mouseion_bindings(root: Path = ROOT) -> list[str]:
         data = document.get("data")
         certificate = data.get("ca.crt") if isinstance(data, dict) else None
         if (
-            not isinstance(data, dict)
+            document.get("apiVersion") != "v1"
+            or not isinstance(data, dict)
             or set(data) != {"ca.crt"}
             or "binaryData" in document
             or not isinstance(certificate, str)

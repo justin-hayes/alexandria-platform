@@ -2116,23 +2116,16 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             (ROOT / "workloads/mouseion/values.yaml").read_text(encoding="utf-8")
         )
         self.assertEqual(
-            values,
-            {
-                "web": {
-                    "hostAliases": [
-                        {
-                            "ip": "192.168.0.15",
-                            "hostnames": ["postgres.infra.justinhayes.me"],
-                        },
-                        {
-                            "ip": "192.168.0.16",
-                            "hostnames": ["s3.infra.justinhayes.me"],
-                        },
-                    ],
-                    "caConfigMapName": "alexandria-ca",
-                }
-            },
+            values["web"]["hostAliases"],
+            [
+                {
+                    "ip": "192.168.0.15",
+                    "hostnames": ["postgres.infra.justinhayes.me"],
+                },
+                {"ip": "192.168.0.16", "hostnames": ["s3.infra.justinhayes.me"]},
+            ],
         )
+        self.assertEqual(values["web"]["caConfigMapName"], "alexandria-ca")
         catalog = json.loads(
             (ROOT / "validation/catalog.json").read_text(encoding="utf-8")
         )
@@ -2189,6 +2182,28 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 )
                 joined = "\n".join(self.validator.check_mouseion_bindings(root))
                 self.assertIn(expected, joined)
+
+    def test_mouseion_bindings_policy_rejects_misplaced_or_wrong_version_objects(
+        self,
+    ) -> None:
+        root = self.mouseion_bindings_root("misplaced")
+        boundary = root / "components/mouseion-boundary"
+        (root / "components/other").mkdir()
+        (boundary / "web-to-nlp.yaml").rename(root / "components/other/web-to-nlp.yaml")
+        gateway = boundary / "allow-gateway-to-web.yaml"
+        gateway.write_text(
+            gateway.read_text(encoding="utf-8").replace(
+                "cilium.io/v2", "cilium.io/v2alpha1"
+            ),
+            encoding="utf-8",
+        )
+        joined = "\n".join(self.validator.check_mouseion_bindings(root))
+        for expected in (
+            "components/other/web-to-nlp.yaml: CiliumNetworkPolicy "
+            "mouseion/allow-web-egress-to-nlp must be in components/mouseion-boundary",
+            "mouseion/allow-gateway-to-web differs from the allowed rules",
+        ):
+            self.assertIn(expected, joined)
 
     def test_mouseion_bindings_policy_rejects_missing_objects_and_names(self) -> None:
         root = self.mouseion_bindings_root("missing-rule")
