@@ -2567,6 +2567,11 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         }
 
         def deployment(name: str, pod: dict) -> dict:
+            component = name.removeprefix("mouseion-")
+            labels = {
+                "app.kubernetes.io/name": "mouseion",
+                "app.kubernetes.io/component": component,
+            }
             pod.update(
                 serviceAccountName="mouseion",
                 automountServiceAccountToken=False,
@@ -2578,18 +2583,12 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             return {
                 "apiVersion": "apps/v1",
                 "kind": "Deployment",
-                "metadata": {"name": name},
+                "metadata": {"name": name, "labels": dict(labels)},
                 "spec": {
                     "replicas": 1,
                     "strategy": {"type": "Recreate"},
                     "template": {
-                        "metadata": {
-                            "labels": {
-                                "app.kubernetes.io/component": name.removeprefix(
-                                    "mouseion-"
-                                )
-                            }
-                        },
+                        "metadata": {"labels": dict(labels)},
                         "spec": pod,
                     },
                 },
@@ -2663,7 +2662,16 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                             },
                         ],
                         volumeMounts=[
-                            {"name": "ca", "mountPath": "/etc/mouseion/ca"}
+                            {
+                                "name": "ca",
+                                "mountPath": "/etc/mouseion/ca",
+                                "readOnly": True,
+                            },
+                            {
+                                "name": "dictionary",
+                                "mountPath": "/opt/mouseion/dictionary",
+                                "readOnly": True,
+                            },
                         ],
                     )
                 ],
@@ -2683,7 +2691,11 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "mouseion-nlp",
             {
                 "initContainers": [
-                    container("nlp", resources=copy.deepcopy(resources))
+                    container(
+                        "nlp",
+                        name="provision",
+                        resources=copy.deepcopy(resources),
+                    )
                 ],
                 "containers": [container("nlp", resources=copy.deepcopy(resources))],
             },
@@ -3013,6 +3025,206 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "no key",
                 no_key,
                 "MOUSEION_LLM_API_KEY must come from Secret mouseion-llm key api-key",
+            ),
+        ):
+            with self.subTest(case=case):
+                self.assertIn(expected, self.chart_failures(mutate))
+
+    def test_mouseion_chart_checks_component_deployments(self) -> None:
+        def template_labels(documents: list[dict], index: int) -> dict:
+            return documents[index]["spec"]["template"]["metadata"]["labels"]
+
+        def remove_web(documents, pod, web) -> None:
+            del documents[0]
+
+        def remove_nlp(documents, pod, web) -> None:
+            del documents[1]
+
+        def duplicate_web(documents, pod, web) -> None:
+            duplicate = copy.deepcopy(documents[0])
+            duplicate["metadata"]["name"] = "mouseion-web-extra"
+            documents.append(duplicate)
+
+        def duplicate_nlp(documents, pod, web) -> None:
+            duplicate = copy.deepcopy(documents[1])
+            duplicate["metadata"]["name"] = "mouseion-nlp-extra"
+            documents.append(duplicate)
+
+        def missing_component(documents, pod, web) -> None:
+            del template_labels(documents, 0)["app.kubernetes.io/component"]
+
+        def unknown_component(documents, pod, web) -> None:
+            template_labels(documents, 1)["app.kubernetes.io/component"] = "worker"
+
+        for case, mutate, expected in (
+            (
+                "missing web Deployment",
+                remove_web,
+                "the chart must supply exactly one web Deployment",
+            ),
+            (
+                "missing nlp Deployment",
+                remove_nlp,
+                "the chart must supply exactly one nlp Deployment",
+            ),
+            (
+                "duplicate web Deployment",
+                duplicate_web,
+                "the chart must supply exactly one web Deployment",
+            ),
+            (
+                "duplicate nlp Deployment",
+                duplicate_nlp,
+                "the chart must supply exactly one nlp Deployment",
+            ),
+            (
+                "missing component label",
+                missing_component,
+                "must set app.kubernetes.io/component to web or nlp",
+            ),
+            (
+                "unknown component label",
+                unknown_component,
+                "Deployment mouseion-nlp must set app.kubernetes.io/component "
+                "to web or nlp",
+            ),
+        ):
+            with self.subTest(case=case):
+                self.assertIn(expected, self.chart_failures(mutate))
+
+    def test_mouseion_chart_checks_the_dictionary_mount(self) -> None:
+        def dictionary_mount(web: dict) -> dict:
+            return next(
+                mount
+                for mount in web["volumeMounts"]
+                if mount["name"] == "dictionary"
+            )
+
+        def unmounted(documents, pod, web) -> None:
+            web["volumeMounts"] = [
+                mount
+                for mount in web["volumeMounts"]
+                if mount["name"] != "dictionary"
+            ]
+
+        def not_read_only(documents, pod, web) -> None:
+            dictionary_mount(web)["readOnly"] = False
+
+        def missing_read_only(documents, pod, web) -> None:
+            dictionary_mount(web).pop("readOnly")
+
+        def empty_mount_path(documents, pod, web) -> None:
+            dictionary_mount(web)["mountPath"] = ""
+
+        for case, mutate in (
+            ("unmounted", unmounted),
+            ("not read-only", not_read_only),
+            ("missing readOnly", missing_read_only),
+            ("empty mountPath", empty_mount_path),
+        ):
+            with self.subTest(case=case):
+                self.assertIn(
+                    "must mount its dictionary image volume read-only",
+                    self.chart_failures(mutate),
+                )
+
+    def test_mouseion_chart_checks_nlp_containers_and_memory(self) -> None:
+        repository = "ghcr.io/justin-hayes/mouseion"
+
+        def nlp_pod(documents: list[dict]) -> dict:
+            return documents[1]["spec"]["template"]["spec"]
+
+        def init_container(documents: list[dict]) -> dict:
+            return nlp_pod(documents)["initContainers"][0]
+
+        def serving_container(documents: list[dict]) -> dict:
+            return nlp_pod(documents)["containers"][0]
+
+        def change_memory(
+            target, side: str, value: object = None, remove: bool = False
+        ):
+            def mutate(documents, pod, web) -> None:
+                resources = target(documents)["resources"]
+                if remove:
+                    resources[side].pop("memory")
+                else:
+                    resources[side]["memory"] = value
+
+            return mutate
+
+        wrong_nlp_image = f"{repository}/web@{MOUSEION_RELEASE['web']['digest']}"
+        for case, mutate, expected in (
+            (
+                "missing init container",
+                lambda d, pod, web: nlp_pod(d).pop("initContainers"),
+                "must declare an NLP init container",
+            ),
+            (
+                "missing serving container",
+                lambda d, pod, web: nlp_pod(d).pop("containers"),
+                "must declare an NLP serving container",
+            ),
+            (
+                "wrong serving image with correct init",
+                lambda d, pod, web: serving_container(d).update(
+                    image=wrong_nlp_image
+                ),
+                "must be the pinned nlp image",
+            ),
+            (
+                "wrong init image with correct serving",
+                lambda d, pod, web: init_container(d).update(
+                    image=wrong_nlp_image
+                ),
+                "must be the pinned nlp image",
+            ),
+            (
+                "init limit too high",
+                change_memory(init_container, "limits", "6Gi"),
+                "Deployment mouseion-nlp container provision "
+                "limits.memory must not exceed 5Gi",
+            ),
+            (
+                "init request wrong",
+                change_memory(init_container, "requests", "2Gi"),
+                "Deployment mouseion-nlp container provision "
+                "requests.memory must be 3Gi",
+            ),
+            (
+                "init request missing",
+                change_memory(init_container, "requests", remove=True),
+                "Deployment mouseion-nlp container provision "
+                "requests.memory must be a quantity",
+            ),
+            (
+                "init limit missing",
+                change_memory(init_container, "limits", remove=True),
+                "Deployment mouseion-nlp container provision "
+                "limits.memory must be a quantity",
+            ),
+            (
+                "serving limit too high",
+                change_memory(serving_container, "limits", "6Gi"),
+                "Deployment mouseion-nlp container nlp "
+                "limits.memory must not exceed 5Gi",
+            ),
+            (
+                "serving limit wrong",
+                change_memory(serving_container, "limits", "4Gi"),
+                "Deployment mouseion-nlp container nlp "
+                "limits.memory must be 5Gi",
+            ),
+            (
+                "serving request too high",
+                change_memory(serving_container, "requests", "4Gi"),
+                "Deployment mouseion-nlp container nlp "
+                "requests.memory must not exceed 3Gi",
+            ),
+            (
+                "serving request missing",
+                change_memory(serving_container, "requests", remove=True),
+                "Deployment mouseion-nlp container nlp "
+                "requests.memory must be a quantity",
             ),
         ):
             with self.subTest(case=case):

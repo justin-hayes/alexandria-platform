@@ -319,8 +319,9 @@ namespace.
 
 The internet hosts are those of Mouseion's cluster contract (ADR 0210 section 3),
 by exact name. Hugging Face chooses its storage hosts, so a change there is a
-reviewed policy change. `db01` and `obj01` do not admit the Nodes yet, so their
-firewalls refuse those connections until Mouseion moves.
+reviewed policy change. The Nodes are admitted by the data-service admission
+changes, applied before the move; until the operator applies those changes, the
+`db01` and `obj01` firewalls refuse those connections.
 
 Cilium's DNS-based FQDN policy enforces those names: each Pod may query only its
 own exact hosts and names under `cluster.local`, and may open TCP 443 only to the
