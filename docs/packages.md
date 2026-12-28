@@ -338,11 +338,14 @@ require exactly these policies, host aliases and CA name.
 
 `release.yaml` pins the Mouseion release: the chart version and manifest digest,
 the web and NLP image digests, and the dictionary image digest and version.
-`values.yaml` is the complete set of chart values, with LLM features off.
-Repository checks require the values to use the pinned digests, the claims and
-Secrets above and the database host and object store endpoint by their verified
-names, to give both NLP containers a memory request of 3Gi and limit of 5Gi,
-and to fit the namespace's limits and quota.
+`values.yaml` is the complete set of chart values, with LLM features off. It
+leaves the web and NLP image digests to the published chart's defaults, while
+keeping the dictionary digest because the chart has no default for it.
+Repository checks refuse `web.image` or `nlp.image` in the values, require the
+dictionary image to match the pinned digest, and require the claims and Secrets
+above and the database host and object store endpoint by their verified names,
+to give both NLP containers a memory request of 3Gi and limit of 5Gi, and to
+fit the namespace's limits and quota.
 
 The render step then pulls the chart without credentials: it reads the manifest
 from the public registry, requires its digest to be the one `release.yaml` pins,
@@ -358,7 +361,9 @@ result must:
   no projected service account token;
 - connect the web Pod to PostgreSQL with `verify-full` and to the object store
   over HTTPS, by the names above, with the `alexandria-ca` certificate;
-- use images pinned by digest and no `imagePullSecrets`;
+- use the pinned web image in the web Deployment, the pinned dictionary image
+  as its image volume, the pinned NLP image in both NLP containers, all by
+  digest, and no `imagePullSecrets`;
 - fit the quota. The check refuses shapes its sum does not model: a strategy
   other than `Recreate`, a restartable container, Pod-level `resources`,
   `overhead`, a `runtimeClassName`, resource claims or an ephemeral volume.
@@ -366,9 +371,10 @@ result must:
 The `mouseion` `AppProject` is checked both as written and as each catalog root
 renders it.
 
-To move to a new release, change `release.yaml`, `values.yaml` and the expected
-release map `MOUSEION_RELEASE` in `tests/test_validate_repository.py` in one
-reviewed change. The test repeats the pins on purpose.
+To move to a new release, change `release.yaml`, the dictionary digest in
+`values.yaml` when it changes, and the expected release map `MOUSEION_RELEASE`
+in `tests/test_validate_repository.py` in one reviewed change. The test repeats
+the pins on purpose.
 
 Mouseion has no Workload Application while `admitted`. The `mouseion` AppProject
 allows only the platform repository, the public Mouseion chart, the `mouseion`

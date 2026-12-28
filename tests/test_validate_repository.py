@@ -2322,15 +2322,17 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             values["web"]["publicUrl"], "https://mouseion.apps.justinhayes.me"
         )
 
-    def test_all_rejects_a_tag_and_an_over_quota_value(self) -> None:
+    def test_all_rejects_a_digest_in_values_and_an_over_quota_value(self) -> None:
         control = self.validate_all(self.repository_copy("control"))
         self.assertEqual(control.returncode, 0, control.stderr)
         for case, old, new, expected in (
             (
-                "tag",
-                f"digest: {MOUSEION_RELEASE['web']['digest']}",
-                'digest: "2.1.0"',
-                "web.image must be exactly the digest",
+                "web-digest",
+                "web:\n  publicUrl:",
+                "web:\n  image:\n    digest: "
+                + MOUSEION_RELEASE["web"]["digest"]
+                + "\n  publicUrl:",
+                "web.image must not be set",
             ),
             # With web's default, this request exceeds the 10Gi aggregate.
             (
@@ -2367,11 +2369,42 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
 
     def test_mouseion_release_rejects_wrong_pins_and_references(self) -> None:
         web = MOUSEION_RELEASE["web"]["digest"]
+        nlp = MOUSEION_RELEASE["nlp"]["digest"]
+        dictionary = MOUSEION_RELEASE["dictionary"]["digest"]
         for file, old, new, expected in (
             ("release.yaml", '"2.1.0"', '"^2.1.0"', "chart.version must be exact"),
             ("release.yaml", web, "latest", "web.digest must be a sha256 digest"),
-            ("release.yaml", web, "sha256:" + "0" * 64, "web.image must be exactly"),
             ("release.yaml", "nlp:", "extra: {}\nnlp:", "must hold exactly"),
+            (
+                "values.yaml",
+                "web:\n  publicUrl:",
+                f"web:\n  image:\n    digest: {web}\n  publicUrl:",
+                "web.image must not be set",
+            ),
+            (
+                "values.yaml",
+                "nlp:\n  resources:",
+                f"nlp:\n  image:\n    digest: {nlp}\n  resources:",
+                "nlp.image must not be set",
+            ),
+            (
+                "values.yaml",
+                "web:\n  publicUrl:",
+                "web:\n  image: {}\n  publicUrl:",
+                "web.image must not be set",
+            ),
+            (
+                "values.yaml",
+                "nlp:\n  resources:",
+                "nlp:\n  image: null\n  resources:",
+                "nlp.image must not be set",
+            ),
+            (
+                "values.yaml",
+                f"digest: {dictionary}",
+                "digest: " + "sha256:" + "1" * 64,
+                "dictionary.image must be exactly the digest that release.yaml pins",
+            ),
             ("values.yaml", "enabled: false", "enabled: true", "web.llm.enabled"),
             (
                 "values.yaml",
@@ -2581,6 +2614,36 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "ghcr.io/justin-hayes/mouseion/web:2.1.0"
             )
 
+        def wrong_web_digest(documents: list[dict]) -> None:
+            web_pod(documents)["containers"][0]["image"] = (
+                "ghcr.io/justin-hayes/mouseion/web@sha256:" + "0" * 64
+            )
+
+        def wrong_nlp_digest(documents: list[dict]) -> None:
+            nlp_pod(documents)["containers"][0]["image"] = (
+                "ghcr.io/justin-hayes/mouseion/nlp@sha256:" + "0" * 64
+            )
+
+        def web_uses_nlp(documents: list[dict]) -> None:
+            web_pod(documents)["containers"][0]["image"] = nlp_pod(documents)[
+                "containers"
+            ][0]["image"]
+
+        def nlp_uses_web(documents: list[dict]) -> None:
+            nlp_pod(documents)["containers"][0]["image"] = web_pod(documents)[
+                "containers"
+            ][0]["image"]
+
+        def nlp_init_uses_web(documents: list[dict]) -> None:
+            nlp_pod(documents)["initContainers"][0]["image"] = web_pod(documents)[
+                "containers"
+            ][0]["image"]
+
+        def dictionary_uses_web(documents: list[dict]) -> None:
+            web_pod(documents)["volumes"][1]["image"]["reference"] = web_pod(
+                documents
+            )["containers"][0]["image"]
+
         def pull_secret(documents: list[dict]) -> None:
             web_pod(documents)["imagePullSecrets"] = [{"name": "registry"}]
 
@@ -2628,6 +2691,12 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
 
         for mutate, expected in (
             (tag, "must be pinned by digest"),
+            (wrong_web_digest, "differs from release.yaml"),
+            (wrong_nlp_digest, "differs from release.yaml"),
+            (web_uses_nlp, "must be the pinned web image"),
+            (nlp_uses_web, "must be the pinned nlp image"),
+            (nlp_init_uses_web, "must be the pinned nlp image"),
+            (dictionary_uses_web, "must be the pinned dictionary image"),
             (pull_secret, "imagePullSecrets"),
             (secret, "must not supply /Secret"),
             (namespace, "namespace mouseion"),
