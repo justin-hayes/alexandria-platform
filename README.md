@@ -91,9 +91,10 @@ kubeconform -strict -summary -kubernetes-version 1.36.0 \
   rendered/helm/*.yaml rendered/kustomize/*.yaml
 ```
 
-Pull-request checks fetch only public Helm charts from public chart
-repositories without credentials. They never contact a cluster, LAN service,
-secret manager, private registry, or private package source.
+Pull-request checks fetch only public Helm charts and their public OCI
+manifests from public chart repositories without credentials. They never contact
+a cluster, LAN service, secret manager, private registry, or private package
+source.
 
 The `identifiers` check, also run by `all`, refuses private identifiers in the
 repository's files: generated tailnet names, IPv4 and IPv6 addresses in the
@@ -139,6 +140,12 @@ verified against their pinned source URLs and SHA-256 digests by
 pinned Kubernetes schema commit supplies the standard `CustomResourceDefinition`
 schema, which the standalone-strict bundle omits. `validation/schema-policy.json`
 continues to require exact dotted fields for raw repository YAML.
+
+It also renders the published Mouseion chart with `workloads/mouseion/values.yaml`,
+although no Application deploys it yet. The render fails when the registry serves
+a different chart digest than `workloads/mouseion/release.yaml` pins, or when the
+result does not fit the `mouseion` namespace and project (see
+[packages](docs/packages.md)).
 
 ## Licence
 

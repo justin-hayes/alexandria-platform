@@ -113,6 +113,22 @@ MOUSEION_ALLOW_POLICIES = {
         ),
     },
 }
+MOUSEION_RELEASE = {
+    "chart": {
+        "version": "2.1.0",
+        "digest": "sha256:bc3ed4ed4a6d1d6d5bd43086531ff0eebd60943b03d9b7362d5dcad4712fc0a5",
+    },
+    "web": {
+        "digest": "sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707"
+    },
+    "nlp": {
+        "digest": "sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952"
+    },
+    "dictionary": {
+        "version": "14-2026-10-30",
+        "digest": "sha256:0e80d9c7d2a07834f3121dbadd3ba275e7261938bab36723aca3925167dfc21f",
+    },
+}
 MOUSEION_CA_SHA256 = "d8afb03ddc698b79b2607ed451d2df8297e6dabad818465ca6a45f0c4051c22c"
 
 
@@ -2229,6 +2245,258 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "web.caConfigMapName must be alexandria-ca",
         ):
             self.assertIn(expected, joined)
+
+    def repository_copy(self, name: str) -> Path:
+        root = self.tmp / name
+        shutil.copytree(
+            ROOT, root, ignore=shutil.ignore_patterns(".git", "__pycache__")
+        )
+        return root
+
+    def validate_all(self, root: Path) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(root / "scripts/validate_repository.py"), "all"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_mouseion_release_pins_the_published_release(self) -> None:
+        release = yaml.safe_load(
+            (ROOT / "workloads/mouseion/release.yaml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(release, MOUSEION_RELEASE)
+        values = yaml.safe_load(
+            (ROOT / "workloads/mouseion/values.yaml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(self.validator.check_mouseion_release(ROOT), [])
+        self.assertTrue(values["web"]["objectStore"]["accessKeyId"])
+        self.assertEqual(values["nlp"]["languages"], ["de", "it", "el", "fr"])
+        self.assertEqual(
+            values["web"]["publicUrl"], "https://mouseion.apps.justinhayes.me"
+        )
+
+    def test_all_rejects_a_tag_and_an_over_quota_value(self) -> None:
+        control = self.validate_all(self.repository_copy("control"))
+        self.assertEqual(control.returncode, 0, control.stderr)
+        for fixture, expected in (
+            ("mouseion-values-tag.yaml", "web.image must be exactly the digest"),
+            (
+                "mouseion-values-over-quota.yaml",
+                "requests.ephemeral-storage exceeds ResourceQuota mouseion",
+            ),
+        ):
+            with self.subTest(fixture=fixture):
+                root = self.repository_copy(fixture)
+                shutil.copyfile(FIXTURES / fixture, root / "workloads/mouseion/values.yaml")
+                result = self.validate_all(root)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+
+    def mouseion_release_failures(self, file: str, old: str, new: str) -> str:
+        root = self.tmp / "release"
+        shutil.rmtree(root, ignore_errors=True)
+        for relative in (
+            "components/mouseion-boundary",
+            "workloads/mouseion",
+            "clusters/homelab/bootstrap",
+        ):
+            shutil.copytree(ROOT / relative, root / relative)
+        target = root / "workloads/mouseion" / file
+        text = target.read_text(encoding="utf-8")
+        self.assertIn(old, text)
+        target.write_text(text.replace(old, new, 1), encoding="utf-8")
+        return "\n".join(self.validator.check_mouseion_release(root))
+
+    def test_mouseion_release_rejects_wrong_pins_and_references(self) -> None:
+        web = MOUSEION_RELEASE["web"]["digest"]
+        for file, old, new, expected in (
+            ("release.yaml", '"2.1.0"', '"^2.1.0"', "chart.version must be exact"),
+            ("release.yaml", web, "latest", "web.digest must be a sha256 digest"),
+            ("release.yaml", web, "sha256:" + "0" * 64, "web.image must be exactly"),
+            ("release.yaml", "nlp:", "extra: {}\nnlp:", "must hold exactly"),
+            ("values.yaml", "enabled: false", "enabled: true", "web.llm.enabled"),
+            (
+                "values.yaml",
+                "passwordSecretName: mouseion-database",
+                "passwordSecretName: other",
+                "web.database.passwordSecretName must be mouseion-database",
+            ),
+            (
+                "values.yaml",
+                "stanzaClaimName: mouseion-stanza",
+                "stanzaClaimName: other",
+                "nlp.stanzaClaimName must be mouseion-stanza",
+            ),
+            (
+                "values.yaml",
+                "serviceAccountName: mouseion",
+                "serviceAccountName: default",
+                "serviceAccountName must be mouseion",
+            ),
+            ("values.yaml", 'cpu: "4"', 'cpu: "5"', "exceeds the LimitRange maximum"),
+            ("values.yaml", "cpu: 500m", "cpu: nonsense", "is not a quantity"),
+        ):
+            with self.subTest(new=new):
+                self.assertIn(expected, self.mouseion_release_failures(file, old, new))
+
+    def rendered_mouseion(self) -> list[dict]:
+        release = MOUSEION_RELEASE
+        security = {
+            "allowPrivilegeEscalation": False,
+            "capabilities": {"drop": ["ALL"]},
+        }
+        repository = "ghcr.io/justin-hayes/mouseion"
+        resources = {
+            "requests": {"cpu": "500m", "memory": "2Gi", "ephemeral-storage": "2Gi"},
+            "limits": {"cpu": "4", "memory": "8Gi", "ephemeral-storage": "10Gi"},
+        }
+
+        def deployment(name: str, pod: dict) -> dict:
+            pod.update(
+                serviceAccountName="mouseion",
+                automountServiceAccountToken=False,
+                securityContext={
+                    "runAsNonRoot": True,
+                    "seccompProfile": {"type": "RuntimeDefault"},
+                },
+            )
+            return {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": name},
+                "spec": {"replicas": 1, "template": {"spec": pod}},
+            }
+
+        def container(image: str, **extra: object) -> dict:
+            return {
+                "name": image,
+                "image": f"{repository}/{image}@{release[image]['digest']}",
+                "securityContext": copy.deepcopy(security),
+                **extra,
+            }
+
+        web = deployment(
+            "mouseion-web",
+            {
+                "containers": [container("web")],
+                "volumes": [
+                    {
+                        "name": "dictionary",
+                        "image": {
+                            "reference": f"{repository}/dictionary@"
+                            + release["dictionary"]["digest"]
+                        },
+                    }
+                ],
+            },
+        )
+        nlp = deployment(
+            "mouseion-nlp",
+            {
+                "initContainers": [
+                    container("nlp", resources=copy.deepcopy(resources))
+                ],
+                "containers": [container("nlp", resources=copy.deepcopy(resources))],
+            },
+        )
+        services = [
+            {"apiVersion": "v1", "kind": "Service", "metadata": {"name": name}}
+            for name in ("mouseion-web", "mouseion-nlp")
+        ]
+        return [web, nlp, *services]
+
+    def test_mouseion_chart_checks_accept_the_rendered_shape(self) -> None:
+        self.assertEqual(
+            self.validator.mouseion_chart_failures(self.rendered_mouseion(), ROOT), []
+        )
+
+    def test_mouseion_chart_checks_reject_violations(self) -> None:
+        def web_pod(documents: list[dict]) -> dict:
+            return documents[0]["spec"]["template"]["spec"]
+
+        def nlp_pod(documents: list[dict]) -> dict:
+            return documents[1]["spec"]["template"]["spec"]
+
+        def tag(documents: list[dict]) -> None:
+            web_pod(documents)["containers"][0]["image"] = (
+                "ghcr.io/justin-hayes/mouseion/web:2.1.0"
+            )
+
+        def pull_secret(documents: list[dict]) -> None:
+            web_pod(documents)["imagePullSecrets"] = [{"name": "registry"}]
+
+        def secret(documents: list[dict]) -> None:
+            documents.append(
+                {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "x"}}
+            )
+
+        def namespace(documents: list[dict]) -> None:
+            documents[2]["metadata"]["namespace"] = "default"
+
+        def privileged(documents: list[dict]) -> None:
+            nlp_pod(documents)["initContainers"][0]["securityContext"][
+                "privileged"
+            ] = True
+
+        def root_user(documents: list[dict]) -> None:
+            web_pod(documents)["securityContext"]["runAsNonRoot"] = False
+
+        def host_path(documents: list[dict]) -> None:
+            web_pod(documents)["volumes"].append(
+                {"name": "host", "hostPath": {"path": "/"}}
+            )
+
+        def no_dictionary(documents: list[dict]) -> None:
+            web_pod(documents)["volumes"] = []
+
+        def inverted(documents: list[dict]) -> None:
+            nlp_pod(documents)["containers"][0]["resources"]["requests"]["cpu"] = "4"
+            nlp_pod(documents)["containers"][0]["resources"]["limits"]["cpu"] = "1"
+
+        def replicas(documents: list[dict]) -> None:
+            documents[1]["spec"]["replicas"] = 3
+
+        def services(documents: list[dict]) -> None:
+            documents.extend(
+                {"apiVersion": "v1", "kind": "Service", "metadata": {"name": f"s{n}"}}
+                for n in range(9)
+            )
+
+        for mutate, expected in (
+            (tag, "must be pinned by digest"),
+            (pull_secret, "imagePullSecrets"),
+            (secret, "does not allow /Secret"),
+            (namespace, "namespace mouseion"),
+            (privileged, "privileged"),
+            (root_user, "runAsNonRoot"),
+            (host_path, "volume host"),
+            (no_dictionary, "does not use"),
+            (inverted, "request exceeds its limit"),
+            (replicas, "limits.cpu exceeds ResourceQuota"),
+            (services, "services exceeds ResourceQuota"),
+        ):
+            with self.subTest(case=mutate.__name__):
+                documents = self.rendered_mouseion()
+                mutate(documents)
+                self.assertIn(
+                    expected,
+                    "\n".join(
+                        self.validator.mouseion_chart_failures(documents, ROOT)
+                    ),
+                )
+
+    def test_mouseion_quota_takes_the_larger_of_init_and_app_containers(
+        self,
+    ) -> None:
+        documents = self.rendered_mouseion()
+        pod = documents[1]["spec"]["template"]["spec"]
+        # Summing init and app containers would exceed the 10Gi request quota.
+        for container in pod["initContainers"] + pod["containers"]:
+            container["resources"]["requests"]["ephemeral-storage"] = "6Gi"
+        self.assertEqual(
+            self.validator.mouseion_chart_failures(documents, ROOT), []
+        )
 
     def test_mouseion_boundary_declares_the_two_disposable_cache_claims(
         self,
