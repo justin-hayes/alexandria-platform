@@ -341,7 +341,8 @@ the web and NLP image digests, and the dictionary image digest and version.
 `values.yaml` is the complete set of chart values, with LLM features off.
 Repository checks require the values to use the pinned digests, the claims and
 Secrets above and the database host and object store endpoint by their verified
-names, and to fit the namespace's limits and quota.
+names, to give both NLP containers a memory request of 3Gi and limit of 5Gi,
+and to fit the namespace's limits and quota.
 
 The render step then pulls the chart without credentials: it reads the manifest
 from the public registry, requires its digest to be the one `release.yaml` pins,

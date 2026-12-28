@@ -2406,6 +2406,48 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             ("values.yaml", 'cpu: "4"', 'cpu: "5"', "exceeds the LimitRange maximum"),
             ("values.yaml", 'cpu: "4"', "cpu: 4.5", "exceeds the LimitRange maximum"),
             ("values.yaml", "cpu: 500m", "cpu: nonsense", "is not a quantity"),
+            (
+                "values.yaml",
+                "memory: 5Gi",
+                "memory: 6Gi",
+                "nlp.resources.limits.memory must not exceed 5Gi",
+            ),
+            (
+                "values.yaml",
+                "memory: 5Gi",
+                "memory: 4Gi",
+                "nlp.resources.limits.memory must be 5Gi",
+            ),
+            (
+                "values.yaml",
+                "memory: 3Gi",
+                "memory: 4Gi",
+                "nlp.resources.requests.memory must not exceed 3Gi",
+            ),
+            (
+                "values.yaml",
+                "memory: 3Gi",
+                "memory: 2Gi",
+                "nlp.resources.requests.memory must be 3Gi",
+            ),
+            (
+                "values.yaml",
+                "memory: 3Gi",
+                "memory: small",
+                "nlp.resources.requests.memory must be a quantity",
+            ),
+            (
+                "values.yaml",
+                "      memory: 3Gi\n",
+                "",
+                "nlp.resources.requests.memory must be a quantity",
+            ),
+            (
+                "values.yaml",
+                "      memory: 5Gi\n",
+                "",
+                "nlp.resources.limits.memory must be a quantity",
+            ),
         ):
             with self.subTest(new=new):
                 self.assertIn(expected, self.mouseion_release_failures(file, old, new))
@@ -2419,8 +2461,8 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         }
         repository = "ghcr.io/justin-hayes/mouseion"
         resources = {
-            "requests": {"cpu": "500m", "memory": "2Gi", "ephemeral-storage": "2Gi"},
-            "limits": {"cpu": "4", "memory": "8Gi", "ephemeral-storage": "10Gi"},
+            "requests": {"cpu": "500m", "memory": "3Gi", "ephemeral-storage": "2Gi"},
+            "limits": {"cpu": "4", "memory": "5Gi", "ephemeral-storage": "10Gi"},
         }
 
         def deployment(name: str, pod: dict) -> dict:

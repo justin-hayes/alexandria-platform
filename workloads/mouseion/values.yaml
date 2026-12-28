@@ -6,11 +6,11 @@ nlp:
   resources:
     requests:
       cpu: 500m
-      memory: 2Gi
+      memory: 3Gi
       ephemeral-storage: 2Gi
     limits:
       cpu: "4"
-      memory: 8Gi
+      memory: 5Gi
       ephemeral-storage: 10Gi
   languages: [de, it, el, fr]
   idleSeconds: 300

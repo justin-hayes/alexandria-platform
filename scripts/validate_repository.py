@@ -76,6 +76,10 @@ MOUSEION_RELEASE_FIELDS = {
     "nlp": {"digest"},
     "dictionary": {"version", "digest"},
 }
+# The memory the NLP service (serving and model download) may use; a Node
+# offers about 7.2 GiB (spec #4455, ADR 0209 measures a 2.5-3.1 GB peak).
+MOUSEION_NLP_MEMORY_REQUEST = "3Gi"
+MOUSEION_NLP_MEMORY_LIMIT = "5Gi"
 # What the chart values must name: the inputs the boundary provides (ticket #16),
 # the chart's ServiceAccount, and LLM features left off (spec #188).
 MOUSEION_VALUE_REFERENCES = {
@@ -3656,6 +3660,24 @@ def load_mouseion_release(root: Path = ROOT) -> tuple[dict, list[str]]:
     return release, failures
 
 
+def _mouseion_nlp_memory_failures(values: dict) -> list[str]:
+    """The NLP memory request and limit, shared by both NLP containers."""
+    failures = []
+    for field, expected in (
+        ("nlp.resources.requests.memory", MOUSEION_NLP_MEMORY_REQUEST),
+        ("nlp.resources.limits.memory", MOUSEION_NLP_MEMORY_LIMIT),
+    ):
+        quantity = _quantity(nested_value(values, field))
+        maximum = _quantity(expected)
+        if quantity is None:
+            failures.append(f"{field} must be a quantity")
+        elif quantity > maximum:
+            failures.append(f"{field} must not exceed {expected}")
+        elif quantity != maximum:
+            failures.append(f"{field} must be {expected}")
+    return failures
+
+
 def check_mouseion_release(root: Path = ROOT) -> list[str]:
     """The release pins, the values that use them and their quota fit.
 
@@ -3683,6 +3705,7 @@ def check_mouseion_release(root: Path = ROOT) -> list[str]:
         if type(actual) is not type(expected) or actual != expected:
             shown = str(expected).lower() if expected is False else expected
             messages.append(f"{field} must be {shown}")
+    messages.extend(_mouseion_nlp_memory_failures(values))
     nlp = {
         "name": "nlp",
         "resources": nested_value(values, "nlp.resources"),
