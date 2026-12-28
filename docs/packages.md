@@ -283,7 +283,7 @@ also declares:
   `app.kubernetes.io/name: mouseion` and `app.kubernetes.io/component` labels;
 - the `alexandria-ca` `ConfigMap`, whose key `ca.crt` holds the public CA from
   `ansible/files/postgresql-ca.crt` in `alexandria-infra`;
-- the two cache claims and two `ExternalSecret`s below.
+- the two cache claims and three `ExternalSecret`s below.
 
 | Claim | Size | Holds |
 | --- | --- | --- |
@@ -299,10 +299,11 @@ it, so both carry `argocd.argoproj.io/ignore-healthcheck: "true"`.
 | --- | --- | --- |
 | `mouseion-database` | `password` | `mouseion.database.password` |
 | `mouseion-object-store` | `secret-access-key` | `mouseion.object-store.secret-access-key` |
+| `mouseion-llm` | `api-key` | `mouseion.llm.api-key` |
 
-Both read through `ClusterSecretStore bitwarden-mouseion` every hour. Following
+All read through `ClusterSecretStore bitwarden-mouseion` every hour. Following
 ADR 0210 section 2 in `mouseion`, the object store access key ID is a chart
-value rather than a Secret, and there is no read-only database login or LLM key.
+value rather than a Secret, and there is no read-only database login.
 The database password must be URL-safe. Repository checks require exactly these
 claims and `ExternalSecret`s and reject any other one, or a raw Secret, in the
 namespace.
@@ -313,13 +314,14 @@ namespace.
 | web | to NLP on TCP 50051 |
 | web | to `192.168.0.15:5432` and `192.168.0.16:443` |
 | web, NLP | to cluster DNS on UDP and TCP 53, for `**.cluster.local` and that Pod's internet hosts only |
-| web | to `raw.githubusercontent.com` and `zenodo.org` on TCP 443 |
+| web | to `raw.githubusercontent.com`, `zenodo.org` and `api.openai.com` on TCP 443 |
 | NLP | to `raw.githubusercontent.com`, `huggingface.co`, `cas-server.xethub.hf.co` and `us.aws.cdn.hf.co` on TCP 443 |
 
 The internet hosts are those of Mouseion's cluster contract (ADR 0210 section 3),
-by exact name; LLM hosts are left out. Hugging Face chooses its storage hosts, so
-a change there is a reviewed policy change. `db01` and `obj01` do not admit the
-Nodes yet, so their firewalls refuse those connections until Mouseion moves.
+by exact name. Hugging Face chooses its storage hosts, so a change there is a
+reviewed policy change. The Nodes are admitted by the data-service admission
+changes, applied before the move; until the operator applies those changes, the
+`db01` and `obj01` firewalls refuse those connections.
 
 Cilium's DNS-based FQDN policy enforces those names: each Pod may query only its
 own exact hosts and names under `cluster.local`, and may open TCP 443 only to the
@@ -338,10 +340,18 @@ require exactly these policies, host aliases and CA name.
 
 `release.yaml` pins the Mouseion release: the chart version and manifest digest,
 the web and NLP image digests, and the dictionary image digest and version.
-`values.yaml` is the complete set of chart values, with LLM features off.
-Repository checks require the values to use the pinned digests, the claims and
-Secrets above and the database host and object store endpoint by their verified
-names, and to fit the namespace's limits and quota.
+`values.yaml` is the complete set of chart values, with LLM features on using
+model `gpt-5.6-luna`, reasoning effort `low`, idiom reasoning effort `medium`,
+reasoning effort support on, and Secret `mouseion-llm` key `api-key`; the base
+URL and timeout keep the server's defaults, and Idiom-card languages stay empty.
+It leaves the web and NLP image digests to the published chart's defaults, while
+keeping the dictionary digest because the chart has no default for it.
+Repository checks refuse `web.image` or `nlp.image` in the values, require LLM
+features on with the `mouseion-llm` key, require the dictionary image to match
+the pinned digest, and require the claims and Secrets above and the database
+host and object store endpoint by their verified names, to give both NLP
+containers a memory request of 3Gi and limit of 5Gi, and to fit the namespace's
+limits and quota.
 
 The render step then pulls the chart without credentials: it reads the manifest
 from the public registry, requires its digest to be the one `release.yaml` pins,
@@ -357,7 +367,11 @@ result must:
   no projected service account token;
 - connect the web Pod to PostgreSQL with `verify-full` and to the object store
   over HTTPS, by the names above, with the `alexandria-ca` certificate;
-- use images pinned by digest and no `imagePullSecrets`;
+- turn LLM features on in the web container, taking `MOUSEION_LLM_API_KEY` from
+  Secret `mouseion-llm` key `api-key`;
+- use the pinned web image in the web Deployment, the pinned dictionary image
+  as its image volume, the pinned NLP image in both NLP containers, all by
+  digest, and no `imagePullSecrets`;
 - fit the quota. The check refuses shapes its sum does not model: a strategy
   other than `Recreate`, a restartable container, Pod-level `resources`,
   `overhead`, a `runtimeClassName`, resource claims or an ephemeral volume.
@@ -365,9 +379,10 @@ result must:
 The `mouseion` `AppProject` is checked both as written and as each catalog root
 renders it.
 
-To move to a new release, change `release.yaml`, `values.yaml` and the expected
-release map `MOUSEION_RELEASE` in `tests/test_validate_repository.py` in one
-reviewed change. The test repeats the pins on purpose.
+To move to a new release, change `release.yaml`, the dictionary digest in
+`values.yaml` when it changes, and the expected release map `MOUSEION_RELEASE`
+in `tests/test_validate_repository.py` in one reviewed change. The test repeats
+the pins on purpose.
 
 Mouseion has no Workload Application while `admitted`. The `mouseion` AppProject
 allows only the platform repository, the public Mouseion chart, the `mouseion`

@@ -76,8 +76,13 @@ MOUSEION_RELEASE_FIELDS = {
     "nlp": {"digest"},
     "dictionary": {"version", "digest"},
 }
+# The memory the NLP service (serving and model download) may use; a Node
+# offers about 7.2 GiB (spec #4455, ADR 0209 measures a 2.5-3.1 GB peak).
+MOUSEION_NLP_MEMORY_REQUEST = "3Gi"
+MOUSEION_NLP_MEMORY_LIMIT = "5Gi"
 # What the chart values must name: the inputs the boundary provides (ticket #16),
-# the chart's ServiceAccount, and LLM features left off (spec #188).
+# the chart's ServiceAccount, and LLM features on with the boundary's key
+# (ticket #63).
 MOUSEION_VALUE_REFERENCES = {
     "serviceAccountName": "mouseion",
     "nlp.stanzaClaimName": "mouseion-stanza",
@@ -88,7 +93,9 @@ MOUSEION_VALUE_REFERENCES = {
     "web.objectStore.endpoint": "https://s3.infra.justinhayes.me",
     "web.objectStore.secretAccessKeySecretName": "mouseion-object-store",
     "web.objectStore.secretAccessKeySecretKey": "secret-access-key",
-    "web.llm.enabled": False,
+    "web.llm.enabled": True,
+    "web.llm.apiKeySecretName": "mouseion-llm",
+    "web.llm.apiKeySecretKey": "api-key",
 }
 # Volume types the restricted Pod Security profile admits.
 RESTRICTED_VOLUME_TYPES = {
@@ -218,6 +225,11 @@ MOUSEION_INPUTS = {
             "secret-access-key",
             "mouseion.object-store.secret-access-key",
         ),
+        _mouseion_external_secret(
+            "mouseion-llm",
+            "api-key",
+            "mouseion.llm.api-key",
+        ),
     )
 }
 MOUSEION_INPUT_KINDS = {"PersistentVolumeClaim", "ExternalSecret", "Secret"}
@@ -267,7 +279,7 @@ def _mouseion_fqdn_egress(*hosts: str) -> list[dict]:
     return [{"toFQDNs": [{"matchName": host} for host in hosts], "toPorts": _tcp("443")}]
 
 
-MOUSEION_WEB_HOSTS = ("raw.githubusercontent.com", "zenodo.org")
+MOUSEION_WEB_HOSTS = ("raw.githubusercontent.com", "zenodo.org", "api.openai.com")
 MOUSEION_NLP_HOSTS = (
     "raw.githubusercontent.com",
     "huggingface.co",
@@ -3406,7 +3418,7 @@ def check_mouseion_bindings(root: Path = ROOT) -> list[str]:
 
 
 def check_mouseion_inputs(root: Path = ROOT) -> list[str]:
-    """Mouseion's two cache claims and two ExternalSecrets, and nothing else."""
+    """Mouseion's two cache claims and three ExternalSecrets, and nothing else."""
     boundary = root / "components/mouseion-boundary"
     failures: list[str] = []
     inputs: list[dict] = []
@@ -3656,6 +3668,24 @@ def load_mouseion_release(root: Path = ROOT) -> tuple[dict, list[str]]:
     return release, failures
 
 
+def _mouseion_nlp_memory_failures(values: dict) -> list[str]:
+    """The NLP memory request and limit, shared by both NLP containers."""
+    failures = []
+    for field, expected in (
+        ("nlp.resources.requests.memory", MOUSEION_NLP_MEMORY_REQUEST),
+        ("nlp.resources.limits.memory", MOUSEION_NLP_MEMORY_LIMIT),
+    ):
+        quantity = _quantity(nested_value(values, field))
+        maximum = _quantity(expected)
+        if quantity is None:
+            failures.append(f"{field} must be a quantity")
+        elif quantity > maximum:
+            failures.append(f"{field} must not exceed {expected}")
+        elif quantity != maximum:
+            failures.append(f"{field} must be {expected}")
+    return failures
+
+
 def check_mouseion_release(root: Path = ROOT) -> list[str]:
     """The release pins, the values that use them and their quota fit.
 
@@ -3672,17 +3702,23 @@ def check_mouseion_release(root: Path = ROOT) -> list[str]:
         return failures + [report(path, f"invalid YAML: {error}", root)]
     values = _mapping(documents[0] if documents else None)
     messages = []
-    for name in ("web", "nlp", "dictionary"):
-        expected = {"digest": release[name]["digest"]}
-        if nested_value(values, f"{name}.image") != expected:
+    for name in ("web", "nlp"):
+        section = values.get(name)
+        if isinstance(section, dict) and "image" in section:
             messages.append(
-                f"{name}.image must be exactly the digest that release.yaml pins"
+                f"{name}.image must not be set; the published chart supplies it"
             )
+    expected = {"digest": release["dictionary"]["digest"]}
+    if nested_value(values, "dictionary.image") != expected:
+        messages.append(
+            "dictionary.image must be exactly the digest that release.yaml pins"
+        )
     for field, expected in MOUSEION_VALUE_REFERENCES.items():
         actual = nested_value(values, field)
         if type(actual) is not type(expected) or actual != expected:
             shown = str(expected).lower() if expected is False else expected
             messages.append(f"{field} must be {shown}")
+    messages.extend(_mouseion_nlp_memory_failures(values))
     nlp = {
         "name": "nlp",
         "resources": nested_value(values, "nlp.resources"),
@@ -3810,18 +3846,30 @@ def _restricted_failures(pod_spec: dict, metadata: dict, label: str) -> list[str
     return failures
 
 
+def _single_container(pod_spec: dict, field: str = "containers") -> dict:
+    containers = _containers(pod_spec, field)
+    return containers[0] if len(containers) == 1 else {}
+
+
+def _container_environment(container: dict) -> dict[object, dict]:
+    return {item.get("name"): item for item in _containers(container, "env")}
+
+
+def _environment_value(environment: dict[object, dict], name: str) -> object:
+    return _mapping(environment.get(name)).get("value")
+
+
 def _data_service_failures(pod_spec: dict, label: str) -> list[str]:
     """The web Pod reaches the data services by verified name and CA (READY-06)."""
     failures: list[str] = []
     if pod_spec.get("hostAliases") != MOUSEION_HOST_ALIASES:
         failures.append(f"{label} hostAliases must map the data service names")
-    containers = _containers(pod_spec, "containers")
-    web = containers[0] if len(containers) == 1 else {}
-    environment = {
-        item.get("name"): item.get("value") for item in _containers(web, "env")
-    }
+    web = _single_container(pod_spec)
+    environment = _container_environment(web)
     certificate = f"{MOUSEION_CA_DIRECTORY}/ca.crt"
-    database = urlsplit(str(environment.get("MOUSEION_DATABASE_URL")))
+    database = urlsplit(
+        str(_environment_value(environment, "MOUSEION_DATABASE_URL"))
+    )
     host = MOUSEION_VALUE_REFERENCES["web.database.host"]
     if (
         database.netloc.rpartition("@")[2] != f"{host}:5432"
@@ -3830,9 +3878,9 @@ def _data_service_failures(pod_spec: dict, label: str) -> list[str]:
     ):
         failures.append(f"{label} MOUSEION_DATABASE_URL must verify {host}")
     endpoint = MOUSEION_VALUE_REFERENCES["web.objectStore.endpoint"]
-    if environment.get("MOUSEION_S3_ENDPOINT") != endpoint:
+    if _environment_value(environment, "MOUSEION_S3_ENDPOINT") != endpoint:
         failures.append(f"{label} MOUSEION_S3_ENDPOINT must be {endpoint}")
-    if environment.get("AWS_CA_BUNDLE") != certificate:
+    if _environment_value(environment, "AWS_CA_BUNDLE") != certificate:
         failures.append(f"{label} AWS_CA_BUNDLE must be {certificate}")
     volumes = {
         volume.get("name")
@@ -3851,13 +3899,88 @@ def _data_service_failures(pod_spec: dict, label: str) -> list[str]:
     return failures
 
 
+def _llm_failures(pod_spec: dict, label: str) -> list[str]:
+    """The web Pod turns LLM features on with the boundary's key (ADR 0210 section 3)."""
+    failures: list[str] = []
+    web = _single_container(pod_spec)
+    environment = _container_environment(web)
+    if _mapping(environment.get("MOUSEION_LLM_ENABLED")).get("value") != "true":
+        failures.append(f"{label} MOUSEION_LLM_ENABLED must be true")
+    secret = MOUSEION_VALUE_REFERENCES["web.llm.apiKeySecretName"]
+    key = MOUSEION_VALUE_REFERENCES["web.llm.apiKeySecretKey"]
+    reference = _mapping(
+        _mapping(_mapping(environment.get("MOUSEION_LLM_API_KEY")).get("valueFrom"))
+        .get("secretKeyRef")
+    )
+    if reference.get("name") != secret or reference.get("key") != key:
+        # Constant text: CodeQL treats values looked up by a secret-like name as
+        # sensitive, and these messages are printed.
+        failures.append(
+            f"{label} MOUSEION_LLM_API_KEY must come from Secret mouseion-llm "
+            "key api-key"
+        )
+    return failures
+
+
+def _dictionary_mount_failures(
+    pod_spec: dict, web: dict, label: str, expected_reference: str
+) -> list[str]:
+    """The web container mounts the pinned dictionary image read-only."""
+    dictionary_volumes = [
+        volume
+        for volume in _containers(pod_spec, "volumes")
+        if _mapping(volume.get("image")).get("reference") == expected_reference
+    ]
+    if not dictionary_volumes:
+        return [f"{label} does not use the pinned dictionary image"]
+    failures: list[str] = []
+    mounts = _containers(web, "volumeMounts")
+    for volume in dictionary_volumes:
+        name = volume.get("name")
+        if not _non_empty_string(name):
+            failures.append(f"{label} dictionary image volume must have a name")
+            continue
+        if not any(
+            mount.get("name") == name
+            and mount.get("readOnly") is True
+            and _non_empty_string(mount.get("mountPath"))
+            for mount in mounts
+        ):
+            failures.append(
+                f"{label} must mount its dictionary image volume read-only "
+                "at a non-empty mountPath"
+            )
+    return failures
+
+
+def _mouseion_nlp_container_memory_failures(
+    container: dict, label: str
+) -> list[str]:
+    resources = _mapping(container.get("resources"))
+    failures: list[str] = []
+    for side, expected in (
+        ("requests", MOUSEION_NLP_MEMORY_REQUEST),
+        ("limits", MOUSEION_NLP_MEMORY_LIMIT),
+    ):
+        quantity = _quantity(_mapping(resources.get(side)).get("memory"))
+        maximum = _quantity(expected)
+        if quantity is None:
+            failures.append(f"{label} {side}.memory must be a quantity")
+        elif quantity > maximum:
+            failures.append(f"{label} {side}.memory must not exceed {expected}")
+        elif quantity != maximum:
+            failures.append(f"{label} {side}.memory must be {expected}")
+    return failures
+
+
 def mouseion_chart_failures(
     documents: Iterable[object], root: Path = ROOT
 ) -> list[str]:
     """Judge the pinned chart as rendered with Mouseion's values.
 
     Only Deployments and Services, the namespace's limits, restricted settings,
-    verified data service connections and digest-only images with no pull secret.
+    verified data service connections, LLM features with the boundary's key and
+    digest-only images with no pull secret.
     """
     release, failures = load_mouseion_release(root)
     if not release:
@@ -3872,7 +3995,7 @@ def mouseion_chart_failures(
         for name in ("web", "nlp", "dictionary")
     }
     used: set[str] = set()
-    web_pods = 0
+    deployment_components = {"web": 0, "nlp": 0}
     for document in resources:
         kind = document.get("kind")
         name = _workload_metadata(document).get("name")
@@ -3885,37 +4008,89 @@ def mouseion_chart_failures(
             failures.append(f"{label} must stay in namespace mouseion")
         if _has_key(document, "imagePullSecrets"):
             failures.append(f"{label} must not set imagePullSecrets")
+        template = _mapping(_workload_spec(document).get("template"))
+        metadata = _mapping(template.get("metadata"))
+        labels = _mapping(metadata.get("labels"))
+        component = labels.get("app.kubernetes.io/component")
+        if kind == "Deployment":
+            if component not in deployment_components:
+                failures.append(
+                    f"{label} must set app.kubernetes.io/component to web or nlp"
+                )
+            else:
+                deployment_components[component] += 1
         pod_spec = _workload_pod_spec(document)
         if pod_spec is None:
             continue
-        template = _mapping(_workload_spec(document).get("template"))
-        metadata = _mapping(template.get("metadata"))
         failures.extend(_restricted_failures(pod_spec, metadata, label))
-        if _mapping(metadata.get("labels")).get("app.kubernetes.io/component") == "web":
-            web_pods += 1
+        if component == "web":
             failures.extend(_data_service_failures(pod_spec, label))
-        references = [
-            container.get("image")
+            failures.extend(_llm_failures(pod_spec, label))
+        container_references = [
+            str(container.get("image"))
             for field in ("initContainers", "containers")
             for container in _containers(pod_spec, field)
-        ] + [
-            _mapping(volume.get("image")).get("reference")
+        ]
+        volume_references = [
+            str(_mapping(volume.get("image")).get("reference"))
             for volume in _containers(pod_spec, "volumes")
             if "image" in volume
         ]
-        for reference in references:
-            if not PINNED_IMAGE_DIGEST.search(str(reference)):
+        for reference in container_references + volume_references:
+            if not PINNED_IMAGE_DIGEST.search(reference):
                 failures.append(f"{label} image {reference} must be pinned by digest")
             elif reference not in images.values():
                 failures.append(
                     f"{label} image {reference} differs from release.yaml"
                 )
-            used.add(str(reference))
+            used.add(reference)
+        if component in ("web", "nlp"):
+            expected = images[component]
+            for reference in container_references:
+                if reference != expected:
+                    failures.append(
+                        f"{label} container image {reference} must be the pinned "
+                        f"{component} image"
+                    )
+            if component == "web":
+                web = _single_container(pod_spec)
+                for reference in volume_references:
+                    if reference != images["dictionary"]:
+                        failures.append(
+                            f"{label} image volume {reference} must be the pinned "
+                            "dictionary image"
+                        )
+                failures.extend(
+                    _dictionary_mount_failures(
+                        pod_spec, web, label, images["dictionary"]
+                    )
+                )
+            else:
+                init_containers = _containers(pod_spec, "initContainers")
+                serving_containers = _containers(pod_spec, "containers")
+                if not init_containers:
+                    failures.append(
+                        f"{label} must declare an NLP init container"
+                    )
+                if not serving_containers:
+                    failures.append(
+                        f"{label} must declare an NLP serving container"
+                    )
+                for container in init_containers + serving_containers:
+                    failures.extend(
+                        _mouseion_nlp_container_memory_failures(
+                            container,
+                            f"{label} container {container.get('name')}",
+                        )
+                    )
     for name, image in images.items():
         if image not in used:
             failures.append(f"the chart does not use the pinned {name} image")
-    if web_pods != 1:
-        failures.append("the chart must supply exactly one web Deployment")
+    for component in ("web", "nlp"):
+        if deployment_components[component] != 1:
+            failures.append(
+                f"the chart must supply exactly one {component} Deployment"
+            )
     failures.extend(mouseion_quota_failures(resources, _boundary_documents(root)))
     return failures
 

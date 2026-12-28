@@ -25,6 +25,7 @@ spec:
             dns:
               - matchName: raw.githubusercontent.com
               - matchName: zenodo.org
+              - matchName: api.openai.com
               - matchPattern: "**.cluster.local"
 ---
 apiVersion: cilium.io/v2

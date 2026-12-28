@@ -96,7 +96,9 @@ MOUSEION_ALLOW_POLICIES = {
     },
     "allow-web-dns-egress": {
         "endpointSelector": _mouseion_pods("web"),
-        "egress": _dns_egress("raw.githubusercontent.com", "zenodo.org"),
+        "egress": _dns_egress(
+            "raw.githubusercontent.com", "zenodo.org", "api.openai.com"
+        ),
     },
     "allow-nlp-dns-egress": {
         "endpointSelector": _mouseion_pods("nlp"),
@@ -109,7 +111,9 @@ MOUSEION_ALLOW_POLICIES = {
     },
     "allow-web-egress-to-classical-hosts": {
         "endpointSelector": _mouseion_pods("web"),
-        "egress": _fqdn_egress("raw.githubusercontent.com", "zenodo.org"),
+        "egress": _fqdn_egress(
+            "raw.githubusercontent.com", "zenodo.org", "api.openai.com"
+        ),
     },
     "allow-nlp-egress-to-model-hosts": {
         "endpointSelector": _mouseion_pods("nlp"),
@@ -2032,7 +2036,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             (document["kind"], document["metadata"]["name"]): document
             for document in documents
         }
-        self.assertEqual(len(documents), 18)
+        self.assertEqual(len(documents), 19)
         self.assertEqual(
             set(by_kind_name),
             {
@@ -2045,6 +2049,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 ("PersistentVolumeClaim", "mouseion-huggingface"),
                 ("ExternalSecret", "mouseion-database"),
                 ("ExternalSecret", "mouseion-object-store"),
+                ("ExternalSecret", "mouseion-llm"),
                 ("CiliumNetworkPolicy", "default-deny"),
                 *(("CiliumNetworkPolicy", name) for name in MOUSEION_ALLOW_POLICIES),
             },
@@ -2217,9 +2222,40 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 joined = "\n".join(self.validator.check_mouseion_bindings(root))
                 self.assertIn(expected, joined)
 
+    def test_mouseion_bindings_policy_rejects_one_more_allowed_host(self) -> None:
+        for name, relative, old, new, expected in (
+            (
+                "web-dns",
+                "components/mouseion-boundary/dns-egress.yaml",
+                "              - matchName: api.openai.com\n",
+                "              - matchName: api.openai.com\n"
+                "              - matchName: example.com\n",
+                "CiliumNetworkPolicy mouseion/allow-web-dns-egress differs",
+            ),
+            (
+                "web-fqdn",
+                "components/mouseion-boundary/fqdn-egress.yaml",
+                "        - matchName: api.openai.com\n",
+                "        - matchName: api.openai.com\n"
+                "        - matchName: example.com\n",
+                "CiliumNetworkPolicy mouseion/"
+                "allow-web-egress-to-classical-hosts differs",
+            ),
+        ):
+            with self.subTest(case=name):
+                root = self.mouseion_bindings_root(name)
+                path = root / relative
+                text = path.read_text(encoding="utf-8")
+                self.assertEqual(text.count(old), 1)
+                path.write_text(text.replace(old, new), encoding="utf-8")
+                self.assertIn(
+                    expected,
+                    "\n".join(self.validator.check_mouseion_bindings(root)),
+                )
+
     def test_mouseion_bindings_policy_requires_exact_dns_names(self) -> None:
         relative = "components/mouseion-boundary/dns-egress.yaml"
-        web_line = "              - matchName: zenodo.org\n"
+        web_line = "              - matchName: api.openai.com\n"
         nlp_line = "              - matchName: huggingface.co\n"
         cluster_line = '              - matchPattern: "**.cluster.local"\n'
         web_tail = web_line + cluster_line
@@ -2321,16 +2357,33 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertEqual(
             values["web"]["publicUrl"], "https://mouseion.apps.justinhayes.me"
         )
+        self.assertEqual(
+            values["web"]["llm"],
+            {
+                "enabled": True,
+                "model": "gpt-5.6-luna",
+                "baseUrl": "",
+                "timeout": "",
+                "reasoningEffort": "low",
+                "idiomReasoningEffort": "medium",
+                "supportsReasoningEffort": True,
+                "idiomCardLanguages": "",
+                "apiKeySecretName": "mouseion-llm",
+                "apiKeySecretKey": "api-key",
+            },
+        )
 
-    def test_all_rejects_a_tag_and_an_over_quota_value(self) -> None:
+    def test_all_rejects_a_digest_in_values_and_an_over_quota_value(self) -> None:
         control = self.validate_all(self.repository_copy("control"))
         self.assertEqual(control.returncode, 0, control.stderr)
         for case, old, new, expected in (
             (
-                "tag",
-                f"digest: {MOUSEION_RELEASE['web']['digest']}",
-                'digest: "2.1.0"',
-                "web.image must be exactly the digest",
+                "web-digest",
+                "web:\n  publicUrl:",
+                "web:\n  image:\n    digest: "
+                + MOUSEION_RELEASE["web"]["digest"]
+                + "\n  publicUrl:",
+                "web.image must not be set",
             ),
             # With web's default, this request exceeds the 10Gi aggregate.
             (
@@ -2367,12 +2420,60 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
 
     def test_mouseion_release_rejects_wrong_pins_and_references(self) -> None:
         web = MOUSEION_RELEASE["web"]["digest"]
+        nlp = MOUSEION_RELEASE["nlp"]["digest"]
+        dictionary = MOUSEION_RELEASE["dictionary"]["digest"]
         for file, old, new, expected in (
             ("release.yaml", '"2.1.0"', '"^2.1.0"', "chart.version must be exact"),
             ("release.yaml", web, "latest", "web.digest must be a sha256 digest"),
-            ("release.yaml", web, "sha256:" + "0" * 64, "web.image must be exactly"),
             ("release.yaml", "nlp:", "extra: {}\nnlp:", "must hold exactly"),
-            ("values.yaml", "enabled: false", "enabled: true", "web.llm.enabled"),
+            (
+                "values.yaml",
+                "web:\n  publicUrl:",
+                f"web:\n  image:\n    digest: {web}\n  publicUrl:",
+                "web.image must not be set",
+            ),
+            (
+                "values.yaml",
+                "nlp:\n  resources:",
+                f"nlp:\n  image:\n    digest: {nlp}\n  resources:",
+                "nlp.image must not be set",
+            ),
+            (
+                "values.yaml",
+                "web:\n  publicUrl:",
+                "web:\n  image: {}\n  publicUrl:",
+                "web.image must not be set",
+            ),
+            (
+                "values.yaml",
+                "nlp:\n  resources:",
+                "nlp:\n  image: null\n  resources:",
+                "nlp.image must not be set",
+            ),
+            (
+                "values.yaml",
+                f"digest: {dictionary}",
+                "digest: " + "sha256:" + "1" * 64,
+                "dictionary.image must be exactly the digest that release.yaml pins",
+            ),
+            (
+                "values.yaml",
+                "enabled: true",
+                "enabled: false",
+                "web.llm.enabled must be True",
+            ),
+            (
+                "values.yaml",
+                "apiKeySecretName: mouseion-llm",
+                "apiKeySecretName: other",
+                "web.llm.apiKeySecretName must be mouseion-llm",
+            ),
+            (
+                "values.yaml",
+                "apiKeySecretKey: api-key",
+                "apiKeySecretKey: other",
+                "web.llm.apiKeySecretKey must be api-key",
+            ),
             (
                 "values.yaml",
                 "passwordSecretName: mouseion-database",
@@ -2406,6 +2507,48 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             ("values.yaml", 'cpu: "4"', 'cpu: "5"', "exceeds the LimitRange maximum"),
             ("values.yaml", 'cpu: "4"', "cpu: 4.5", "exceeds the LimitRange maximum"),
             ("values.yaml", "cpu: 500m", "cpu: nonsense", "is not a quantity"),
+            (
+                "values.yaml",
+                "memory: 5Gi",
+                "memory: 6Gi",
+                "nlp.resources.limits.memory must not exceed 5Gi",
+            ),
+            (
+                "values.yaml",
+                "memory: 5Gi",
+                "memory: 4Gi",
+                "nlp.resources.limits.memory must be 5Gi",
+            ),
+            (
+                "values.yaml",
+                "memory: 3Gi",
+                "memory: 4Gi",
+                "nlp.resources.requests.memory must not exceed 3Gi",
+            ),
+            (
+                "values.yaml",
+                "memory: 3Gi",
+                "memory: 2Gi",
+                "nlp.resources.requests.memory must be 3Gi",
+            ),
+            (
+                "values.yaml",
+                "memory: 3Gi",
+                "memory: small",
+                "nlp.resources.requests.memory must be a quantity",
+            ),
+            (
+                "values.yaml",
+                "      memory: 3Gi\n",
+                "",
+                "nlp.resources.requests.memory must be a quantity",
+            ),
+            (
+                "values.yaml",
+                "      memory: 5Gi\n",
+                "",
+                "nlp.resources.limits.memory must be a quantity",
+            ),
         ):
             with self.subTest(new=new):
                 self.assertIn(expected, self.mouseion_release_failures(file, old, new))
@@ -2419,11 +2562,16 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         }
         repository = "ghcr.io/justin-hayes/mouseion"
         resources = {
-            "requests": {"cpu": "500m", "memory": "2Gi", "ephemeral-storage": "2Gi"},
-            "limits": {"cpu": "4", "memory": "8Gi", "ephemeral-storage": "10Gi"},
+            "requests": {"cpu": "500m", "memory": "3Gi", "ephemeral-storage": "2Gi"},
+            "limits": {"cpu": "4", "memory": "5Gi", "ephemeral-storage": "10Gi"},
         }
 
         def deployment(name: str, pod: dict) -> dict:
+            component = name.removeprefix("mouseion-")
+            labels = {
+                "app.kubernetes.io/name": "mouseion",
+                "app.kubernetes.io/component": component,
+            }
             pod.update(
                 serviceAccountName="mouseion",
                 automountServiceAccountToken=False,
@@ -2435,18 +2583,12 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             return {
                 "apiVersion": "apps/v1",
                 "kind": "Deployment",
-                "metadata": {"name": name},
+                "metadata": {"name": name, "labels": dict(labels)},
                 "spec": {
                     "replicas": 1,
                     "strategy": {"type": "Recreate"},
                     "template": {
-                        "metadata": {
-                            "labels": {
-                                "app.kubernetes.io/component": name.removeprefix(
-                                    "mouseion-"
-                                )
-                            }
-                        },
+                        "metadata": {"labels": dict(labels)},
                         "spec": pod,
                     },
                 },
@@ -2489,9 +2631,47 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                                 "name": "AWS_CA_BUNDLE",
                                 "value": "/etc/mouseion/ca/ca.crt",
                             },
+                            {
+                                "name": "MOUSEION_LLM_ENABLED",
+                                "value": "true",
+                            },
+                            {
+                                "name": "MOUSEION_LLM_MODEL",
+                                "value": "gpt-5.6-luna",
+                            },
+                            {
+                                "name": "MOUSEION_LLM_API_KEY",
+                                "valueFrom": {
+                                    "secretKeyRef": {
+                                        "name": "mouseion-llm",
+                                        "key": "api-key",
+                                    }
+                                },
+                            },
+                            {
+                                "name": "MOUSEION_LLM_REASONING_EFFORT",
+                                "value": "low",
+                            },
+                            {
+                                "name": "MOUSEION_LLM_IDIOM_REASONING_EFFORT",
+                                "value": "medium",
+                            },
+                            {
+                                "name": "MOUSEION_LLM_SUPPORTS_REASONING_EFFORT",
+                                "value": "true",
+                            },
                         ],
                         volumeMounts=[
-                            {"name": "ca", "mountPath": "/etc/mouseion/ca"}
+                            {
+                                "name": "ca",
+                                "mountPath": "/etc/mouseion/ca",
+                                "readOnly": True,
+                            },
+                            {
+                                "name": "dictionary",
+                                "mountPath": "/opt/mouseion/dictionary",
+                                "readOnly": True,
+                            },
                         ],
                     )
                 ],
@@ -2511,7 +2691,11 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "mouseion-nlp",
             {
                 "initContainers": [
-                    container("nlp", resources=copy.deepcopy(resources))
+                    container(
+                        "nlp",
+                        name="provision",
+                        resources=copy.deepcopy(resources),
+                    )
                 ],
                 "containers": [container("nlp", resources=copy.deepcopy(resources))],
             },
@@ -2538,6 +2722,36 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             web_pod(documents)["containers"][0]["image"] = (
                 "ghcr.io/justin-hayes/mouseion/web:2.1.0"
             )
+
+        def wrong_web_digest(documents: list[dict]) -> None:
+            web_pod(documents)["containers"][0]["image"] = (
+                "ghcr.io/justin-hayes/mouseion/web@sha256:" + "0" * 64
+            )
+
+        def wrong_nlp_digest(documents: list[dict]) -> None:
+            nlp_pod(documents)["containers"][0]["image"] = (
+                "ghcr.io/justin-hayes/mouseion/nlp@sha256:" + "0" * 64
+            )
+
+        def web_uses_nlp(documents: list[dict]) -> None:
+            web_pod(documents)["containers"][0]["image"] = nlp_pod(documents)[
+                "containers"
+            ][0]["image"]
+
+        def nlp_uses_web(documents: list[dict]) -> None:
+            nlp_pod(documents)["containers"][0]["image"] = web_pod(documents)[
+                "containers"
+            ][0]["image"]
+
+        def nlp_init_uses_web(documents: list[dict]) -> None:
+            nlp_pod(documents)["initContainers"][0]["image"] = web_pod(documents)[
+                "containers"
+            ][0]["image"]
+
+        def dictionary_uses_web(documents: list[dict]) -> None:
+            web_pod(documents)["volumes"][1]["image"]["reference"] = web_pod(
+                documents
+            )["containers"][0]["image"]
 
         def pull_secret(documents: list[dict]) -> None:
             web_pod(documents)["imagePullSecrets"] = [{"name": "registry"}]
@@ -2586,6 +2800,12 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
 
         for mutate, expected in (
             (tag, "must be pinned by digest"),
+            (wrong_web_digest, "differs from release.yaml"),
+            (wrong_nlp_digest, "differs from release.yaml"),
+            (web_uses_nlp, "must be the pinned web image"),
+            (nlp_uses_web, "must be the pinned nlp image"),
+            (nlp_init_uses_web, "must be the pinned nlp image"),
+            (dictionary_uses_web, "must be the pinned dictionary image"),
             (pull_secret, "imagePullSecrets"),
             (secret, "must not supply /Secret"),
             (namespace, "namespace mouseion"),
@@ -2757,6 +2977,259 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             with self.subTest(case=case):
                 self.assertIn(expected, self.chart_failures(mutate))
 
+    def test_mouseion_chart_verifies_the_llm_connection(self) -> None:
+        def environment(web: dict) -> dict:
+            return {item["name"]: item for item in web["env"]}
+
+        def llm_off(documents, pod, web) -> None:
+            environment(web)["MOUSEION_LLM_ENABLED"]["value"] = "false"
+
+        def no_llm_flag(documents, pod, web) -> None:
+            web["env"] = [
+                item
+                for item in web["env"]
+                if item["name"] != "MOUSEION_LLM_ENABLED"
+            ]
+
+        def wrong_secret(documents, pod, web) -> None:
+            environment(web)["MOUSEION_LLM_API_KEY"]["valueFrom"]["secretKeyRef"][
+                "name"
+            ] = "other"
+
+        def wrong_key(documents, pod, web) -> None:
+            environment(web)["MOUSEION_LLM_API_KEY"]["valueFrom"]["secretKeyRef"][
+                "key"
+            ] = "other"
+
+        def no_key(documents, pod, web) -> None:
+            web["env"] = [
+                item
+                for item in web["env"]
+                if item["name"] != "MOUSEION_LLM_API_KEY"
+            ]
+
+        for case, mutate, expected in (
+            ("llm off", llm_off, "MOUSEION_LLM_ENABLED must be true"),
+            ("no LLM flag", no_llm_flag, "MOUSEION_LLM_ENABLED must be true"),
+            (
+                "wrong secret",
+                wrong_secret,
+                "MOUSEION_LLM_API_KEY must come from Secret mouseion-llm key api-key",
+            ),
+            (
+                "wrong key",
+                wrong_key,
+                "MOUSEION_LLM_API_KEY must come from Secret mouseion-llm key api-key",
+            ),
+            (
+                "no key",
+                no_key,
+                "MOUSEION_LLM_API_KEY must come from Secret mouseion-llm key api-key",
+            ),
+        ):
+            with self.subTest(case=case):
+                self.assertIn(expected, self.chart_failures(mutate))
+
+    def test_mouseion_chart_checks_component_deployments(self) -> None:
+        def template_labels(documents: list[dict], index: int) -> dict:
+            return documents[index]["spec"]["template"]["metadata"]["labels"]
+
+        def remove_web(documents, pod, web) -> None:
+            del documents[0]
+
+        def remove_nlp(documents, pod, web) -> None:
+            del documents[1]
+
+        def duplicate_web(documents, pod, web) -> None:
+            duplicate = copy.deepcopy(documents[0])
+            duplicate["metadata"]["name"] = "mouseion-web-extra"
+            documents.append(duplicate)
+
+        def duplicate_nlp(documents, pod, web) -> None:
+            duplicate = copy.deepcopy(documents[1])
+            duplicate["metadata"]["name"] = "mouseion-nlp-extra"
+            documents.append(duplicate)
+
+        def missing_component(documents, pod, web) -> None:
+            del template_labels(documents, 0)["app.kubernetes.io/component"]
+
+        def unknown_component(documents, pod, web) -> None:
+            template_labels(documents, 1)["app.kubernetes.io/component"] = "worker"
+
+        for case, mutate, expected in (
+            (
+                "missing web Deployment",
+                remove_web,
+                "the chart must supply exactly one web Deployment",
+            ),
+            (
+                "missing nlp Deployment",
+                remove_nlp,
+                "the chart must supply exactly one nlp Deployment",
+            ),
+            (
+                "duplicate web Deployment",
+                duplicate_web,
+                "the chart must supply exactly one web Deployment",
+            ),
+            (
+                "duplicate nlp Deployment",
+                duplicate_nlp,
+                "the chart must supply exactly one nlp Deployment",
+            ),
+            (
+                "missing component label",
+                missing_component,
+                "must set app.kubernetes.io/component to web or nlp",
+            ),
+            (
+                "unknown component label",
+                unknown_component,
+                "Deployment mouseion-nlp must set app.kubernetes.io/component "
+                "to web or nlp",
+            ),
+        ):
+            with self.subTest(case=case):
+                self.assertIn(expected, self.chart_failures(mutate))
+
+    def test_mouseion_chart_checks_the_dictionary_mount(self) -> None:
+        def dictionary_mount(web: dict) -> dict:
+            return next(
+                mount
+                for mount in web["volumeMounts"]
+                if mount["name"] == "dictionary"
+            )
+
+        def unmounted(documents, pod, web) -> None:
+            web["volumeMounts"] = [
+                mount
+                for mount in web["volumeMounts"]
+                if mount["name"] != "dictionary"
+            ]
+
+        def not_read_only(documents, pod, web) -> None:
+            dictionary_mount(web)["readOnly"] = False
+
+        def missing_read_only(documents, pod, web) -> None:
+            dictionary_mount(web).pop("readOnly")
+
+        def empty_mount_path(documents, pod, web) -> None:
+            dictionary_mount(web)["mountPath"] = ""
+
+        for case, mutate in (
+            ("unmounted", unmounted),
+            ("not read-only", not_read_only),
+            ("missing readOnly", missing_read_only),
+            ("empty mountPath", empty_mount_path),
+        ):
+            with self.subTest(case=case):
+                self.assertIn(
+                    "must mount its dictionary image volume read-only",
+                    self.chart_failures(mutate),
+                )
+
+    def test_mouseion_chart_checks_nlp_containers_and_memory(self) -> None:
+        repository = "ghcr.io/justin-hayes/mouseion"
+
+        def nlp_pod(documents: list[dict]) -> dict:
+            return documents[1]["spec"]["template"]["spec"]
+
+        def init_container(documents: list[dict]) -> dict:
+            return nlp_pod(documents)["initContainers"][0]
+
+        def serving_container(documents: list[dict]) -> dict:
+            return nlp_pod(documents)["containers"][0]
+
+        def change_memory(
+            target, side: str, value: object = None, remove: bool = False
+        ):
+            def mutate(documents, pod, web) -> None:
+                resources = target(documents)["resources"]
+                if remove:
+                    resources[side].pop("memory")
+                else:
+                    resources[side]["memory"] = value
+
+            return mutate
+
+        wrong_nlp_image = f"{repository}/web@{MOUSEION_RELEASE['web']['digest']}"
+        for case, mutate, expected in (
+            (
+                "missing init container",
+                lambda d, pod, web: nlp_pod(d).pop("initContainers"),
+                "must declare an NLP init container",
+            ),
+            (
+                "missing serving container",
+                lambda d, pod, web: nlp_pod(d).pop("containers"),
+                "must declare an NLP serving container",
+            ),
+            (
+                "wrong serving image with correct init",
+                lambda d, pod, web: serving_container(d).update(
+                    image=wrong_nlp_image
+                ),
+                "must be the pinned nlp image",
+            ),
+            (
+                "wrong init image with correct serving",
+                lambda d, pod, web: init_container(d).update(
+                    image=wrong_nlp_image
+                ),
+                "must be the pinned nlp image",
+            ),
+            (
+                "init limit too high",
+                change_memory(init_container, "limits", "6Gi"),
+                "Deployment mouseion-nlp container provision "
+                "limits.memory must not exceed 5Gi",
+            ),
+            (
+                "init request wrong",
+                change_memory(init_container, "requests", "2Gi"),
+                "Deployment mouseion-nlp container provision "
+                "requests.memory must be 3Gi",
+            ),
+            (
+                "init request missing",
+                change_memory(init_container, "requests", remove=True),
+                "Deployment mouseion-nlp container provision "
+                "requests.memory must be a quantity",
+            ),
+            (
+                "init limit missing",
+                change_memory(init_container, "limits", remove=True),
+                "Deployment mouseion-nlp container provision "
+                "limits.memory must be a quantity",
+            ),
+            (
+                "serving limit too high",
+                change_memory(serving_container, "limits", "6Gi"),
+                "Deployment mouseion-nlp container nlp "
+                "limits.memory must not exceed 5Gi",
+            ),
+            (
+                "serving limit wrong",
+                change_memory(serving_container, "limits", "4Gi"),
+                "Deployment mouseion-nlp container nlp "
+                "limits.memory must be 5Gi",
+            ),
+            (
+                "serving request too high",
+                change_memory(serving_container, "requests", "4Gi"),
+                "Deployment mouseion-nlp container nlp "
+                "requests.memory must not exceed 3Gi",
+            ),
+            (
+                "serving request missing",
+                change_memory(serving_container, "requests", remove=True),
+                "Deployment mouseion-nlp container nlp "
+                "requests.memory must be a quantity",
+            ),
+        ):
+            with self.subTest(case=case):
+                self.assertIn(expected, self.chart_failures(mutate))
+
     def test_mouseion_quota_rejects_shapes_it_does_not_model(self) -> None:
         def nlp(documents: list) -> dict:
             return documents[1]["spec"]["template"]["spec"]
@@ -2849,14 +3322,15 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     },
                 )
 
-    def test_mouseion_boundary_reads_only_the_two_mouseion_secrets(self) -> None:
+    def test_mouseion_boundary_reads_only_the_three_mouseion_secrets(self) -> None:
         secrets = {
             document["metadata"]["name"]: document
             for document in self.render_component("components/mouseion-boundary")
             if document["kind"] == "ExternalSecret"
         }
         self.assertEqual(
-            set(secrets), {"mouseion-database", "mouseion-object-store"}
+            set(secrets),
+            {"mouseion-database", "mouseion-object-store", "mouseion-llm"},
         )
         for name, key, remote in (
             ("mouseion-database", "password", "mouseion.database.password"),
@@ -2865,6 +3339,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "secret-access-key",
                 "mouseion.object-store.secret-access-key",
             ),
+            ("mouseion-llm", "api-key", "mouseion.llm.api-key"),
         ):
             with self.subTest(secret=name):
                 self.assertEqual(
@@ -2974,6 +3449,19 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
         self.assertIn(
             "ExternalSecret mouseion/mouseion-database differs",
+            "\n".join(self.validator.check_mouseion_inputs(root)),
+        )
+        secrets.write_text(
+            text.replace("mouseion.llm.api-key", "mouseion.llm.other-key"),
+            encoding="utf-8",
+        )
+        self.assertIn(
+            "ExternalSecret mouseion/mouseion-llm differs",
+            "\n".join(self.validator.check_mouseion_inputs(root)),
+        )
+        secrets.write_text(text.rsplit("---\n", 1)[0], encoding="utf-8")
+        self.assertIn(
+            "ExternalSecret mouseion/mouseion-llm must be declared exactly once",
             "\n".join(self.validator.check_mouseion_inputs(root)),
         )
         secrets.write_text(text, encoding="utf-8")
