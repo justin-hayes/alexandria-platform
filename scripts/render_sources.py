@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
+from typing import Callable
 
 import yaml
 
@@ -18,11 +22,15 @@ if str(SCRIPT_DIR) not in sys.path:
 from crd_schemas import extract_crd_schemas, write_schemas
 from validate_repository import (
     EXACT_CHART_VERSION,
+    MOUSEION_CHART,
     check_argo_graph,
+    check_mouseion_release,
     check_rendered_documents,
     check_rendered_ownership,
     check_rendered_set,
     load_documents,
+    load_mouseion_release,
+    mouseion_chart_failures,
     reachable_yaml_files,
     source_option_failures,
     yaml_files,
@@ -61,6 +69,98 @@ def applications(root: Path, catalog: dict) -> dict[str, dict]:
             if isinstance(metadata, dict) and isinstance(metadata.get("name"), str):
                 found[metadata["name"]] = document
     return found
+
+
+MANIFEST_TYPE = "application/vnd.oci.image.manifest.v1+json"
+
+
+def anonymous_fetch(url: str, headers: dict) -> bytes:
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return response.read()
+
+
+def oci_manifest_digest(
+    repository: str,
+    version: str,
+    fetch: Callable[[str, dict], bytes] = anonymous_fetch,
+) -> str:
+    """The digest the public registry serves for a chart version, anonymously.
+
+    Uses ghcr.io's token endpoint; a registry that differs fails the render.
+    """
+    host, _, path = repository.removeprefix("oci://").partition("/")
+    token = json.loads(
+        fetch(f"https://{host}/token?scope=repository:{path}:pull", {})
+    )["token"]
+    manifest = fetch(
+        f"https://{host}/v2/{path}/manifests/{version}",
+        {"Authorization": f"Bearer {token}", "Accept": MANIFEST_TYPE},
+    )
+    document = json.loads(manifest)
+    if not isinstance(document, dict) or "layers" not in document:
+        raise ValueError(f"{repository}:{version} did not return a chart manifest")
+    return f"sha256:{hashlib.sha256(manifest).hexdigest()}"
+
+
+def render_mouseion(output: Path, root: Path = ROOT) -> Path | None:
+    """Render the pinned Mouseion chart, which no Application renders yet."""
+    failures = check_mouseion_release(root)
+    if failures:
+        for failure in failures:
+            print(f"ERROR: {failure}", file=sys.stderr)
+        return None
+    chart = load_mouseion_release(root)[0]["chart"]
+    try:
+        digest = oci_manifest_digest(MOUSEION_CHART, chart["version"])
+    except (OSError, ValueError, KeyError) as error:
+        print(f"ERROR: cannot read the Mouseion chart digest: {error}", file=sys.stderr)
+        return None
+    if digest != chart["digest"]:
+        print(
+            f"ERROR: Mouseion chart {chart['version']} is {digest}, "
+            "not the digest release.yaml pins",
+            file=sys.stderr,
+        )
+        return None
+    with tempfile.TemporaryDirectory(dir=output) as temp:
+        # An empty registry configuration keeps the pull anonymous.
+        environment = {
+            **os.environ,
+            "HELM_REGISTRY_CONFIG": str(Path(temp) / "registry.json"),
+        }
+        result = subprocess.run(
+            [
+                "helm",
+                "template",
+                "mouseion",
+                MOUSEION_CHART,
+                "--version",
+                chart["version"],
+                "--namespace",
+                "mouseion",
+                "--include-crds",
+                "--values",
+                str(root / "workloads/mouseion/values.yaml"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=environment,
+        )
+    if result.returncode != 0:
+        print(
+            f"ERROR: helm template failed for Mouseion: {result.stderr.strip()}",
+            file=sys.stderr,
+        )
+        return None
+    target = output / "mouseion-chart.yaml"
+    target.write_text(result.stdout, encoding="utf-8")
+    status, documents = validate_rendered(target, require_prune=False)
+    failures = mouseion_chart_failures(documents, root)
+    for failure in failures:
+        print(f"ERROR: {target}: {failure}", file=sys.stderr)
+    return None if status != 0 or failures else target
 
 
 def main() -> int:
@@ -323,6 +423,12 @@ def main() -> int:
         all_child_docs.extend(helm_docs)
         rendered.append(target)
         print(target)
+
+    mouseion_target = render_mouseion(helm_output)
+    if mouseion_target is None:
+        return 2
+    rendered.append(mouseion_target)
+    print(mouseion_target)
 
     if not rendered:
         print("ERROR: no sources were rendered", file=sys.stderr)

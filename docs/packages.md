@@ -319,11 +319,22 @@ by exact name; LLM hosts are left out. Hugging Face chooses its storage hosts, s
 a change there is a reviewed policy change. `db01` and `obj01` do not admit the
 Nodes yet, so their firewalls refuse those connections until Mouseion moves.
 
-The binding `workloads/mouseion` holds chart values, which repository checks do
-not treat as Kubernetes resources. It maps `postgres.infra.justinhayes.me` to
-`192.168.0.15` and `s3.infra.justinhayes.me` to `192.168.0.16` in the web Pod
-and names `alexandria-ca`. Repository checks require exactly these policies,
-host aliases and CA name.
+The binding `workloads/mouseion` holds chart values and release metadata, which
+repository checks do not treat as Kubernetes resources. The values map
+`postgres.infra.justinhayes.me` to `192.168.0.15` and `s3.infra.justinhayes.me`
+to `192.168.0.16` in the web Pod and name `alexandria-ca`. Repository checks
+require exactly these policies, host aliases and CA name.
+
+`release.yaml` pins the Mouseion release: the chart version and manifest digest,
+the web and NLP image digests, and the dictionary image digest and version.
+`values.yaml` is the complete set of chart values, with LLM features off.
+Repository checks require the values to use the pinned digests and the claims
+and Secrets above, and to fit the namespace's limits and quota. The render step
+then pulls the chart without credentials, compares its digest with
+`release.yaml`, and requires the result to use only the project's allowed kinds,
+restricted Pod settings with read-only root filesystems, images pinned by digest and no `imagePullSecrets`.
+
+To move to a new release, change both files in one reviewed change.
 
 Mouseion has no Workload Application while `admitted`. The `mouseion` AppProject
 allows only the platform repository, the public Mouseion chart, the `mouseion`

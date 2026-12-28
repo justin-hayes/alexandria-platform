@@ -1,5 +1,25 @@
 # Chart values for the Mouseion chart; not a Kubernetes resource.
+serviceAccountName: mouseion
+nlp:
+  image:
+    digest: sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952
+  resources:
+    requests:
+      cpu: 500m
+      memory: 2Gi
+      ephemeral-storage: 2Gi
+    limits:
+      cpu: "4"
+      memory: 8Gi
+      ephemeral-storage: 10Gi
+  languages: [de, it, el, fr]
+  idleSeconds: 300
+  stanzaClaimName: mouseion-stanza
+  huggingfaceClaimName: mouseion-huggingface
 web:
+  image:
+    digest: sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707
+  publicUrl: https://mouseion.apps.justinhayes.me
   hostAliases:
     - ip: "192.168.0.15"
       hostnames:
@@ -8,3 +28,30 @@ web:
       hostnames:
         - s3.infra.justinhayes.me
   caConfigMapName: alexandria-ca
+  database:
+    host: postgres.infra.justinhayes.me
+    name: mouseion
+    user: mouseion
+    passwordSecretName: mouseion-database
+    passwordSecretKey: password
+  objectStore:
+    endpoint: https://s3.infra.justinhayes.me
+    bucket: mouseion
+    region: garage
+    accessKeyId: "GK27e6612820bc45ac824942f2"
+    secretAccessKeySecretName: mouseion-object-store
+    secretAccessKeySecretKey: secret-access-key
+  llm:
+    enabled: false
+    model: ""
+    baseUrl: ""
+    timeout: ""
+    reasoningEffort: ""
+    idiomReasoningEffort: ""
+    supportsReasoningEffort: false
+    idiomCardLanguages: ""
+    apiKeySecretName: ""
+    apiKeySecretKey: ""
+dictionary:
+  image:
+    digest: sha256:0e80d9c7d2a07834f3121dbadd3ba275e7261938bab36723aca3925167dfc21f
