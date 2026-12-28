@@ -3904,8 +3904,11 @@ def _llm_failures(pod_spec: dict, label: str) -> list[str]:
         .get("secretKeyRef")
     )
     if reference.get("name") != secret or reference.get("key") != key:
+        # Constant text: CodeQL treats values looked up by a secret-like name as
+        # sensitive, and these messages are printed.
         failures.append(
-            f"{label} MOUSEION_LLM_API_KEY must come from Secret {secret} key {key}"
+            f"{label} MOUSEION_LLM_API_KEY must come from Secret mouseion-llm "
+            "key api-key"
         )
     return failures
 
