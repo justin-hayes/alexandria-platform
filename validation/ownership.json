@@ -16,7 +16,8 @@
     "readonly-access",
     "access",
     "kubelet-serving-cert-approver",
-    "local-path-storage"
+    "local-path-storage",
+    "metrics-server"
   ],
   "resource_claims": {
     "bootstrap": [
@@ -24,6 +25,7 @@
       "argoproj.io/v1alpha1/AppProject/argocd/mouseion"
     ],
     "reconciled": [
+      "apiregistration.k8s.io/v1/APIService//v1beta1.metrics.k8s.io",
       "argoproj.io/v1alpha1/Application/argocd/access",
       "argoproj.io/v1alpha1/Application/argocd/cert-manager",
       "argoproj.io/v1alpha1/Application/argocd/cert-manager-desec-webhook",
@@ -31,6 +33,7 @@
       "argoproj.io/v1alpha1/Application/argocd/gateway",
       "argoproj.io/v1alpha1/Application/argocd/kubelet-serving-cert-approver",
       "argoproj.io/v1alpha1/Application/argocd/local-path-storage",
+      "argoproj.io/v1alpha1/Application/argocd/metrics-server",
       "argoproj.io/v1alpha1/Application/argocd/platform-smoke",
       "argoproj.io/v1alpha1/Application/argocd/platform-smoke-boundary",
       "argoproj.io/v1alpha1/Application/argocd/private-dns",
@@ -48,6 +51,7 @@
       "v1/Namespace//cert-manager",
       "v1/Namespace//kubelet-serving-cert-approver",
       "v1/Namespace//local-path-storage",
+      "v1/Namespace//metrics-server",
       "v1/Namespace//platform-dns",
       "v1/Namespace//platform-gateway",
       "v1/Namespace//platform-smoke",
