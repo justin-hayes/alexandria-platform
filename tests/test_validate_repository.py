@@ -1378,6 +1378,11 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
         self.assertEqual(namespace["metadata"]["name"], "tailscale")
         self.assertEqual(secret["metadata"]["name"], "operator-oauth")
+        # The chart's operator (wave 0) mounts this Secret and becomes healthy only
+        # with it. In a later wave an empty cluster would wait for ever.
+        self.assertLess(
+            int(secret["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"]), 0
+        )
         self.assertEqual(secret["metadata"]["namespace"], "tailscale")
         spec = secret["spec"]
         self.assertEqual(spec["refreshInterval"], "1h0m0s")
