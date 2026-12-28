@@ -242,10 +242,13 @@ tailnet-route, platform-smoke-boundary, platform-smoke, readonly-access, access,
 kubelet-serving-cert-approver, local-path-storage, metrics-server,
 mouseion-boundary, mouseion.
 Local resources in
-chart-backed packages carry resource-level `argocd.argoproj.io/sync-wave`
-annotations so they apply after their chart's CRDs and controllers. The
-exception is `operator-oauth`: the Tailscale operator mounts it, so it applies
-before the chart, in the wave of its Namespace. Every child
+chart-backed packages carry nonzero resource-level
+`argocd.argoproj.io/sync-wave` annotations so they apply after their chart's
+CRDs and controllers. The exceptions are `operator-oauth`, which the Tailscale
+operator mounts and so applies before the chart in the wave of its Namespace,
+and Mouseion's `HTTPRoute`, which applies in wave `"0"` with the chart's
+Deployments and Services so the public route does not wait for the NLP model
+download. Every child
 Application sets `Prune=confirm` in both its `argocd.argoproj.io/sync-options`
 annotation and `spec.syncPolicy.syncOptions`, and carries the
 `resources-finalizer.argocd.argoproj.io` finalizer so deletion cascades.
@@ -335,26 +338,33 @@ those addresses, such as behind a CDN, stays reachable at the IP level.
 
 The workload folder `workloads/mouseion` holds the chart values, the release
 metadata and the `mouseion` HTTPRoute. Repository checks treat only `values.yaml`
-and `release.yaml` as chart inputs rather than Kubernetes resources, and the
-route carries a nonzero resource sync-wave. The values map
+and `release.yaml` as chart inputs rather than Kubernetes resources. The
+`HTTPRoute` `mouseion` carries resource sync-wave `"0"`, the same wave as the
+chart's Deployments and Services, so the public route applies without waiting
+for the NLP model download; the web server serves while the models download.
+Repository checks require wave `"0"` for this route and reject wave `"0"` for
+any other chart-backed local resource. The values map
 `postgres.infra.justinhayes.me` to `192.168.0.15` and `s3.infra.justinhayes.me`
 to `192.168.0.16` in the web Pod and name `alexandria-ca`. Repository checks
 require exactly these policies, host aliases and CA name.
 
 The `mouseion` Workload Application runs in the restricted `mouseion` project
 in wave 15, with the same automated sync, prune confirmation and finalizer as
-the other Applications. Its two sources are chart `chart` from
-`ghcr.io/justin-hayes/mouseion` at the exact version in `release.yaml`, with
-`helm.valueFiles: ["$values/workloads/mouseion/values.yaml"]` and release name
-`mouseion`, and the platform repository at `main`, path `workloads/mouseion`
-with `ref: values`. The second source both supplies `$values` and renders the
-folder's `HTTPRoute` `mouseion` for `mouseion.apps.justinhayes.me`, attached to
-Gateway `platform-gateway/shared` and routing all paths to Service
-`mouseion-web` port 8080. The `mouseion` AppProject allows only these sources,
-this destination and the `Service`, `Deployment`, `HTTPRoute` and
-`ExternalSecret` kinds. Repository checks allow a separate values file and
-`ref: values` only for this Application and reject inline values for it, and
-require the chart version to equal the release pin.
+the other Applications. Its two sources are the published chart at
+`oci://ghcr.io/justin-hayes/mouseion/chart` with `path: .` and no separate chart
+name, at the exact version in `release.yaml`, with release name `mouseion` and
+`helm.valueFiles: ["$values/workloads/mouseion/values.yaml"]`, and the platform
+repository at `main`, path `workloads/mouseion`, with `ref: values`. The second
+source both supplies `$values` and renders the folder's `HTTPRoute` `mouseion`
+for `mouseion.apps.justinhayes.me`, attached to Gateway
+`platform-gateway/shared` and routing all paths to Service `mouseion-web` port
+8080. The values file is the one copy of Mouseion's chart values: repository
+checks require `helm.valueFiles` to be exactly that single path and reject
+`helm.values` and `helm.valuesObject` (inline values) and any other values-file
+path, as well as a separate values file or `ref: values` for another
+Application, a `mouseion` Application in another project, a chart version,
+chart source URL or chart path differing from the pin, a release name other
+than `mouseion`, and a route to another host or with another shape.
 
 `release.yaml` pins the Mouseion release: the chart version and manifest digest,
 the web and NLP image digests, and the dictionary image digest and version.
@@ -398,17 +408,42 @@ not used. The result must:
 The `mouseion` `AppProject` is checked both as written and as each catalog root
 renders it.
 
-To move to a new release, change `release.yaml`, the dictionary digest in
-`values.yaml` when it changes, and the expected release map `MOUSEION_RELEASE`
-in `tests/test_validate_repository.py` in one reviewed change. The test repeats
-the pins on purpose.
+To move to a new release, change every pin together in one reviewed change:
 
-The `mouseion` AppProject allows only the platform repository, the public
-Mouseion chart, the `mouseion` namespace and the `Service`, `Deployment`,
-`HTTPRoute` and `ExternalSecret` kinds; repository checks reject any other
-source, destination or kind, a route to another host, any other Application
-with a values file, a `mouseion` Application in another project, and a chart
-version differing from `release.yaml`.
+- `workloads/mouseion/release.yaml`: the chart version, chart digest, web and
+  NLP image digests, and the dictionary version and digest when it changes;
+- the dictionary image digest in `workloads/mouseion/values.yaml` when it
+  changes (the chart has no default for it);
+- the expected release map `MOUSEION_RELEASE` in
+  `tests/test_validate_repository.py`, including its version and digest strings;
+- the Mouseion Application's chart `targetRevision` in
+  `clusters/homelab/applications/mouseion.yaml`;
+- the Mouseion chart `version` in `validation/catalog.json`;
+- any other version or digest literal asserted in tests, the package table in
+  `README.md`, and this document.
+
+Then run the validation and render checks:
+
+```bash
+python3 scripts/validate_repository.py all
+python3 -m unittest discover -s tests
+python3 scripts/render_sources.py --output rendered
+```
+
+The test repeats the pins on purpose.
+
+The `mouseion` AppProject allows only the platform Git repository, the exact
+chart URL `oci://ghcr.io/justin-hayes/mouseion/chart`, the `mouseion`
+destination and the `Service`, `Deployment`, `HTTPRoute` and `ExternalSecret`
+kinds. Argo CD matches a project's `sourceRepos` against a source's `repoURL`
+only, so the exact OCI chart URL is the strongest chart boundary the project
+can express without changing chart publication; the static checks and the
+reviewed Git change lock the chart path `"."`, the version equal to the release
+pin, the release name `mouseion` and the single values file. Repository checks
+reject any other source, destination or kind, a different chart URL, path,
+version or release name, a route to another host, any other Application with a
+values file or `ref: values`, a wave-0 local resource in another chart-backed
+Application, and a `mouseion` Application in another project.
 
 Decommissioning Mouseion follows the WORKLOAD-12 order. Each step is a reviewed
 Git change and is checked before the next one:
