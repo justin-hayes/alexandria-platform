@@ -2335,6 +2335,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "serviceAccountName must be mouseion",
             ),
             ("values.yaml", 'cpu: "4"', 'cpu: "5"', "exceeds the LimitRange maximum"),
+            ("values.yaml", 'cpu: "4"', "cpu: 4.5", "exceeds the LimitRange maximum"),
             ("values.yaml", "cpu: 500m", "cpu: nonsense", "is not a quantity"),
         ):
             with self.subTest(new=new):
@@ -2344,6 +2345,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         release = MOUSEION_RELEASE
         security = {
             "allowPrivilegeEscalation": False,
+            "readOnlyRootFilesystem": True,
             "capabilities": {"drop": ["ALL"]},
         }
         repository = "ghcr.io/justin-hayes/mouseion"
@@ -2442,6 +2444,11 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         def root_user(documents: list[dict]) -> None:
             web_pod(documents)["securityContext"]["runAsNonRoot"] = False
 
+        def writable_root(documents: list[dict]) -> None:
+            del web_pod(documents)["containers"][0]["securityContext"][
+                "readOnlyRootFilesystem"
+            ]
+
         def host_path(documents: list[dict]) -> None:
             web_pod(documents)["volumes"].append(
                 {"name": "host", "hostPath": {"path": "/"}}
@@ -2470,6 +2477,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             (namespace, "namespace mouseion"),
             (privileged, "privileged"),
             (root_user, "runAsNonRoot"),
+            (writable_root, "read-only root filesystem"),
             (host_path, "volume host"),
             (no_dictionary, "does not use"),
             (inverted, "request exceeds its limit"),

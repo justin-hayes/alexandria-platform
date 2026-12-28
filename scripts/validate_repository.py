@@ -3400,8 +3400,8 @@ def _mapping(value: object) -> dict:
 
 
 def _quantity(value: object) -> Decimal | None:
-    if isinstance(value, int) and not isinstance(value, bool):
-        return Decimal(value)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        value = str(value)
     match = QUANTITY.fullmatch(value) if isinstance(value, str) else None
     if match is None:
         return None
@@ -3667,6 +3667,9 @@ def _restricted_failures(pod_spec: dict, label: str) -> list[str]:
             failures.append(f"{name} must not run privileged")
         if security.get("allowPrivilegeEscalation") is not False:
             failures.append(f"{name} must disable privilege escalation")
+        # ADR 0210 section 2: the chart fixes this for every container.
+        if security.get("readOnlyRootFilesystem") is not True:
+            failures.append(f"{name} must use a read-only root filesystem")
         if "ALL" not in (capabilities.get("drop") or []) or capabilities.get("add"):
             failures.append(f"{name} must drop ALL capabilities and add none")
         if security.get("runAsNonRoot") is False:

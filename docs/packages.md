@@ -332,7 +332,7 @@ Repository checks require the values to use the pinned digests and the claims
 and Secrets above, and to fit the namespace's limits and quota. The render step
 then pulls the chart without credentials, compares its digest with
 `release.yaml`, and requires the result to use only the project's allowed kinds,
-restricted Pod settings, images pinned by digest and no `imagePullSecrets`.
+restricted Pod settings with read-only root filesystems, images pinned by digest and no `imagePullSecrets`.
 
 To move to a new release, change both files in one reviewed change.
 

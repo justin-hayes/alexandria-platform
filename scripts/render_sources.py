@@ -85,7 +85,10 @@ def oci_manifest_digest(
     version: str,
     fetch: Callable[[str, dict], bytes] = anonymous_fetch,
 ) -> str:
-    """The digest the public registry serves for a chart version, anonymously."""
+    """The digest the public registry serves for a chart version, anonymously.
+
+    Uses ghcr.io's token endpoint; a registry that differs fails the render.
+    """
     host, _, path = repository.removeprefix("oci://").partition("/")
     token = json.loads(
         fetch(f"https://{host}/token?scope=repository:{path}:pull", {})
