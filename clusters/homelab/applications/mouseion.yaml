@@ -11,8 +11,8 @@ metadata:
 spec:
   project: mouseion
   sources:
-    - repoURL: ghcr.io/justin-hayes/mouseion
-      chart: chart
+    - repoURL: oci://ghcr.io/justin-hayes/mouseion/chart
+      path: .
       targetRevision: "2.1.1"
       helm:
         releaseName: mouseion
