@@ -253,7 +253,10 @@ def _mouseion_dns_egress(*hosts: str) -> list[dict]:
                         {"port": "53", "protocol": "UDP"},
                         {"port": "53", "protocol": "TCP"},
                     ],
-                    "rules": {"dns": [{"matchName": host} for host in hosts]},
+                    "rules": {
+                        "dns": [{"matchName": host} for host in hosts]
+                        + [{"matchPattern": "**.cluster.local"}]
+                    },
                 }
             ],
         }

@@ -310,7 +310,7 @@ namespace.
 | web | from the Gateway on TCP 8080 |
 | web | to NLP on TCP 50051 |
 | web | to `192.168.0.15:5432` and `192.168.0.16:443` |
-| web, NLP | to cluster DNS on UDP and TCP 53, for that Pod's internet hosts only |
+| web, NLP | to cluster DNS on UDP and TCP 53, for `**.cluster.local` and that Pod's internet hosts only |
 | web | to `raw.githubusercontent.com` and `zenodo.org` on TCP 443 |
 | NLP | to `raw.githubusercontent.com`, `huggingface.co`, `cas-server.xethub.hf.co` and `us.aws.cdn.hf.co` on TCP 443 |
 
@@ -320,7 +320,11 @@ a change there is a reviewed policy change. `db01` and `obj01` do not admit the
 Nodes yet, so their firewalls refuse those connections until Mouseion moves.
 
 Cilium's DNS-based FQDN policy enforces those names: each Pod may query only its
-own exact hosts, and may open TCP 443 only to the addresses they resolved to.
+own exact hosts and names under `cluster.local`, and may open TCP 443 only to the
+addresses its hosts resolved to. Both DNS policies require
+`matchPattern: "**.cluster.local"` beside the exact names, so that Service names,
+such as web's NLP Service, and search-suffix queries resolve. The leading `**.`
+matches one or more labels; `*.` would match only one.
 It does not inspect the HTTPS host name, so another host that shares one of
 those addresses, such as behind a CDN, stays reachable at the IP level.
 

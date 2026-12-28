@@ -47,7 +47,10 @@ def _ports(port: str, *protocols: str) -> list[dict]:
 
 def _dns_egress(*hosts: str) -> list[dict]:
     rule = _ports("53", "UDP", "TCP")[0]
-    rule["rules"] = {"dns": [{"matchName": h} for h in hosts]}
+    rule["rules"] = {
+        "dns": [{"matchName": h} for h in hosts]
+        + [{"matchPattern": "**.cluster.local"}]
+    }
     return [
         {
             "toEndpoints": [
@@ -2213,12 +2216,21 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         relative = "components/mouseion-boundary/dns-egress.yaml"
         web_line = "              - matchName: zenodo.org\n"
         nlp_line = "              - matchName: huggingface.co\n"
+        cluster_line = '              - matchPattern: "**.cluster.local"\n'
+        web_tail = web_line + cluster_line
         cases = (
             ("web-extra", "web", web_line, web_line + nlp_line),
             ("web-missing", "web", web_line, ""),
             ("web-pattern", "web", web_line, '              - matchPattern: "*"\n'),
             ("nlp-extra", "nlp", nlp_line, nlp_line + web_line),
             ("nlp-missing", "nlp", nlp_line, ""),
+            ("web-no-cluster", "web", web_tail, web_line),
+            (
+                "web-one-label-cluster",
+                "web",
+                web_tail,
+                web_line + cluster_line.replace("**", "*"),
+            ),
         )
         for name, component, old, new in cases:
             with self.subTest(case=name):
