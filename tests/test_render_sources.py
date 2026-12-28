@@ -126,11 +126,23 @@ class MouseionChartPullTests(unittest.TestCase):
         ):
             self.assertIsNone(
                 self.renderer.render_mouseion(
-                    Path(output), ROOT, self.fetch(self.MANIFEST)
+                    Path(output),
+                    ROOT,
+                    self.fetch(self.MANIFEST),
+                    release_name="declared-release",
+                    namespace="mouseion",
+                    value_files=[ROOT / "workloads/mouseion/values.yaml"],
                 )
             )
         ((command, archive),) = rendered
-        self.assertEqual(command[:2], ["helm", "template"])
+        self.assertEqual(command[:3], ["helm", "template", "declared-release"])
+        self.assertEqual(
+            command[command.index("--namespace") + 1], "mouseion"
+        )
+        self.assertEqual(
+            command[command.index("--values") + 1],
+            str(ROOT / "workloads/mouseion/values.yaml"),
+        )
         self.assertEqual(archive, self.ARCHIVE)
         self.assertFalse([part for part in command if part.startswith("oci://")])
         self.assertNotIn("--version", command)

@@ -4,7 +4,10 @@ metadata:
   name: mouseion
   namespace: mouseion
   annotations:
-    argocd.argoproj.io/sync-wave: "1"
+    # Parent #4453: the web server is ready without NLP, so the route applies
+    # in wave 0 with the chart's Deployments and Services instead of waiting
+    # behind NLP's model-download readiness.
+    argocd.argoproj.io/sync-wave: "0"
 spec:
   parentRefs:
     - group: gateway.networking.k8s.io

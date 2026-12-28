@@ -115,9 +115,12 @@ metadata:
     argocd.argoproj.io/sync-options: Prune=confirm
 spec:
   description: The Mouseion Workload boundary
+  # Argo CD sourceRepos matches repoURL; this exact OCI chart reference limits
+  # the project to the published Mouseion chart. Platform checks lock its path,
+  # version, release name and values file, and the platform Git source.
   sourceRepos:
     - https://github.com/justin-hayes/alexandria-platform.git
-    - ghcr.io/justin-hayes/mouseion
+    - oci://ghcr.io/justin-hayes/mouseion/chart
   destinations:
     - namespace: mouseion
       server: https://kubernetes.default.svc

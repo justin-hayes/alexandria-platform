@@ -3581,8 +3581,8 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             application["spec"]["sources"],
             [
                 {
-                    "repoURL": "ghcr.io/justin-hayes/mouseion",
-                    "chart": "chart",
+                    "repoURL": "oci://ghcr.io/justin-hayes/mouseion/chart",
+                    "path": ".",
                     "targetRevision": "2.1.1",
                     "helm": {
                         "releaseName": "mouseion",
@@ -3619,8 +3619,8 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "namespace": "mouseion",
                 "wave": 15,
                 "chart": {
-                    "repoURL": "ghcr.io/justin-hayes/mouseion",
-                    "chart": "chart",
+                    "repoURL": "oci://ghcr.io/justin-hayes/mouseion/chart",
+                    "path": ".",
                     "version": "2.1.1",
                 },
             },
@@ -3641,7 +3641,41 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertEqual(route["metadata"]["namespace"], "mouseion")
         self.assertEqual(
             route["metadata"]["annotations"],
-            {"argocd.argoproj.io/sync-wave": "1"},
+            {"argocd.argoproj.io/sync-wave": "0"},
+        )
+        self.assertEqual(
+            self.validator.mouseion_route_backend_failures(
+                [
+                    route,
+                    {
+                        "apiVersion": "v1",
+                        "kind": "Service",
+                        "metadata": {"name": "mouseion-web", "namespace": "mouseion"},
+                    },
+                ]
+            ),
+            [],
+        )
+        self.assertIn(
+            "HTTPRoute mouseion backend Service mouseion-web is not among the "
+            "rendered Services",
+            "\n".join(
+                self.validator.check_rendered_set(
+                    [
+                        route,
+                        {
+                            "apiVersion": "v1",
+                            "kind": "Service",
+                            "metadata": {
+                                "name": "other-web",
+                                "namespace": "mouseion",
+                            },
+                        },
+                    ],
+                    "fixture",
+                    require_prune=False,
+                )
+            ),
         )
         self.assertEqual(
             route["spec"],
@@ -3728,6 +3762,37 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "\n".join(self.validator.check_schema_policy(root)),
         )
 
+    def test_chart_backed_local_resources_stay_out_of_wave_zero_except_mouseion(
+        self,
+    ) -> None:
+        self.assertEqual(self.validator.check_argo_graph(ROOT), [])
+        route = yaml.safe_load(
+            (ROOT / "workloads/mouseion/route.yaml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            route["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"],
+            "0",
+        )
+        application = self.load_fixture("application-multi-source.yaml")
+        root = self.make_root(application)
+        resource = root / "components/certificates/order.yaml"
+        resource.write_text(
+            "apiVersion: v1\n"
+            "kind: ConfigMap\n"
+            "metadata:\n"
+            "  name: order\n"
+            "  namespace: cert-manager\n"
+            "  annotations:\n"
+            '    argocd.argoproj.io/sync-wave: "0"\n'
+            "data: {}\n",
+            encoding="utf-8",
+        )
+        self.assertIn(
+            "cert-manager local resource ConfigMap order sync-wave must not be 0 "
+            "so it orders against chart resources",
+            "\n".join(self.validator.check_argo_graph(root)),
+        )
+
     def test_mouseion_activation_policy_rejects_route_version_project_and_values_file(
         self,
     ) -> None:
@@ -3741,22 +3806,26 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
         result = self.validate_all(route_root)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(
-            "HTTPRoute mouseion must serve only mouseion.apps.justinhayes.me",
+        self.assertEqual(
+            result.stderr.count(
+                "HTTPRoute mouseion must serve only mouseion.apps.justinhayes.me"
+            ),
+            1,
             result.stderr,
         )
 
-        wave_root = self.repository_copy("route-zero-wave")
+        wave_root = self.repository_copy("route-nonzero-wave")
         wave_route = wave_root / "workloads/mouseion/route.yaml"
         wave_route.write_text(
             wave_route.read_text(encoding="utf-8").replace(
-                'argocd.argoproj.io/sync-wave: "1"',
                 'argocd.argoproj.io/sync-wave: "0"',
+                'argocd.argoproj.io/sync-wave: "1"',
             ),
             encoding="utf-8",
         )
         self.assertIn(
-            "sync-wave must not be 0",
+            "mouseion local resource HTTPRoute mouseion sync-wave must be 0 "
+            "so it applies with the chart and does not wait for NLP",
             "\n".join(self.validator.check_argo_graph(wave_root)),
         )
 
@@ -3791,6 +3860,73 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(
             "mouseion chart version must equal the release pin 2.1.1",
+            result.stderr,
+        )
+
+        chart_root = self.repository_copy("mouseion-other-chart")
+        application_path = chart_root / "clusters/homelab/applications/mouseion.yaml"
+        application = yaml.safe_load(application_path.read_text(encoding="utf-8"))
+        application["spec"]["sources"][0][
+            "repoURL"
+        ] = "oci://ghcr.io/justin-hayes/mouseion/other"
+        application_path.write_text(
+            yaml.safe_dump(application, sort_keys=False), encoding="utf-8"
+        )
+        catalog_path = chart_root / "validation/catalog.json"
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        for entry in catalog["applications"]:
+            if entry.get("name") == "mouseion":
+                entry["chart"]["repoURL"] = "oci://ghcr.io/justin-hayes/mouseion/other"
+        catalog_path.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
+        result = self.validate_all(chart_root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "mouseion chart source must use oci://ghcr.io/justin-hayes/mouseion/chart",
+            result.stderr,
+        )
+
+        path_root = self.repository_copy("mouseion-chart-path")
+        application_path = path_root / "clusters/homelab/applications/mouseion.yaml"
+        application = yaml.safe_load(application_path.read_text(encoding="utf-8"))
+        application["spec"]["sources"][0]["path"] = "chart"
+        application_path.write_text(
+            yaml.safe_dump(application, sort_keys=False), encoding="utf-8"
+        )
+        result = self.validate_all(path_root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "mouseion chart source must set path '.'",
+            result.stderr,
+        )
+
+        name_root = self.repository_copy("mouseion-release-name")
+        application_path = name_root / "clusters/homelab/applications/mouseion.yaml"
+        application_path.write_text(
+            application_path.read_text(encoding="utf-8").replace(
+                "        releaseName: mouseion\n",
+                "        releaseName: other\n",
+            ),
+            encoding="utf-8",
+        )
+        result = self.validate_all(name_root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "mouseion helm.releaseName must be mouseion",
+            result.stderr,
+        )
+
+        missing_root = self.repository_copy("mouseion-missing-values-file")
+        application_path = missing_root / "clusters/homelab/applications/mouseion.yaml"
+        application = yaml.safe_load(application_path.read_text(encoding="utf-8"))
+        del application["spec"]["sources"][0]["helm"]["valueFiles"]
+        application_path.write_text(
+            yaml.safe_dump(application, sort_keys=False), encoding="utf-8"
+        )
+        result = self.validate_all(missing_root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "mouseion helm.valueFiles must be exactly "
+            "[$values/workloads/mouseion/values.yaml]",
             result.stderr,
         )
 
@@ -3952,6 +4088,22 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "namespaceResourceWhitelist must list exactly",
             ),
             "source": ("sourceRepos", ["*"], "sourceRepos must be exactly"),
+            "chart path source": (
+                "sourceRepos",
+                [
+                    PLATFORM_REPO_URL,
+                    "ghcr.io/justin-hayes/mouseion",
+                ],
+                "sourceRepos must be exactly",
+            ),
+            "other chart source": (
+                "sourceRepos",
+                [
+                    PLATFORM_REPO_URL,
+                    "oci://ghcr.io/justin-hayes/mouseion/other",
+                ],
+                "sourceRepos must be exactly",
+            ),
             "non-string source": (
                 "sourceRepos",
                 [*mouseion["spec"]["sourceRepos"], 1],

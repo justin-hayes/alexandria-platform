@@ -156,8 +156,8 @@
       "namespace": "mouseion",
       "wave": 15,
       "chart": {
-        "repoURL": "ghcr.io/justin-hayes/mouseion",
-        "chart": "chart",
+        "repoURL": "oci://ghcr.io/justin-hayes/mouseion/chart",
+        "path": ".",
         "version": "2.1.1"
       }
     }

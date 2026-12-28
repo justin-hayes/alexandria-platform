@@ -68,8 +68,15 @@ PINNED_ACTION = re.compile(r"uses:\s*[^\s@]+@([0-9a-f]{40})\b")
 DNS_LABEL = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
 REMOTE_KEY_PART = re.compile(r"^[A-Za-z0-9_-]+$")
 MOUSEION_APPLICATION_NAME = "mouseion"
-MOUSEION_CHART = "ghcr.io/justin-hayes/mouseion"
+# Argo CD v3.6.7 checks IsOCI() before IsHelm(); an OCI source at this exact
+# chart artifact URL extracts the published chart and renders it with Helm, so
+# the AppProject sourceRepos matches the exact chart rather than the whole
+# registry repository. The Application pins the path, version, release name
+# and values file, and the static checks below lock all of them.
+MOUSEION_CHART_REPO = "ghcr.io/justin-hayes/mouseion"
 MOUSEION_CHART_NAME = "chart"
+MOUSEION_CHART_URL = f"oci://{MOUSEION_CHART_REPO}/{MOUSEION_CHART_NAME}"
+MOUSEION_RELEASE_NAME = "mouseion"
 MOUSEION_VALUES_FILE = "$values/workloads/mouseion/values.yaml"
 MOUSEION_WORKLOAD_PATH = "workloads/mouseion"
 MOUSEION_ROUTE_NAME = "mouseion"
@@ -158,7 +165,10 @@ QUANTITY_SCALE = {
     "Gi": Decimal(1024) ** 3,
     "Ti": Decimal(1024) ** 4,
 }
-MOUSEION_PROJECT_SOURCES = {PLATFORM_REPO_URL, MOUSEION_CHART}
+# The Mouseion AppProject permits only the platform repository and the exact
+# public Mouseion OCI chart artifact URL; the chart path, version, release name
+# and values file are locked by static checks and reviewed Git.
+MOUSEION_PROJECT_SOURCES = {PLATFORM_REPO_URL, MOUSEION_CHART_URL}
 MOUSEION_PROJECT_DESTINATIONS = [
     {"namespace": "mouseion", "server": "https://kubernetes.default.svc"}
 ]
@@ -567,6 +577,15 @@ def reachable_yaml_files(root: Path, catalog: dict) -> set[Path]:
     return reachable
 
 
+def is_chart_source(source: object, application_name: object) -> bool:
+    """A chart source: a chart field, or Mouseion's OCI chart source."""
+    if not isinstance(source, dict):
+        return False
+    if "chart" in source:
+        return True
+    return application_name == MOUSEION_APPLICATION_NAME and "helm" in source
+
+
 def source_option_failures(
     source: dict, application_name: str, *, chart: bool
 ) -> list[str]:
@@ -590,51 +609,50 @@ def source_option_failures(
         )
     if chart:
         helm = source.get("helm")
-        if helm is not None:
-            if not isinstance(helm, dict):
-                failures.append(f"{application_name} helm options must be a mapping")
-            else:
-                allowed = set(SUPPORTED_HELM_OPTIONS)
-                if mouseion:
-                    allowed.add("valueFiles")
-                for key in sorted(set(helm) - allowed):
-                    failures.append(
-                        f"{application_name} Helm option {key} is not supported by the renderer"
-                    )
-                if helm.get("values") is not None and not isinstance(
-                    helm.get("values"), str
-                ):
-                    failures.append(f"{application_name} helm.values must be a string")
-                if helm.get("valuesObject") is not None and not isinstance(
-                    helm.get("valuesObject"), dict
-                ):
-                    failures.append(
-                        f"{application_name} helm.valuesObject must be a mapping"
-                    )
-                if (
-                    helm.get("values") is not None
-                    and helm.get("valuesObject") is not None
-                ):
-                    failures.append(
-                        f"{application_name} sets both values and valuesObject"
-                    )
-                if mouseion:
-                    if helm.get("valueFiles") != [MOUSEION_VALUES_FILE]:
-                        failures.append(
-                            f"{application_name} helm.valueFiles must be exactly "
-                            f"[{MOUSEION_VALUES_FILE}]"
-                        )
-                    for key in ("values", "valuesObject"):
-                        if helm.get(key) is not None:
-                            failures.append(
-                                f"{application_name} must not set helm.{key}; its "
-                                "values live in the separate values file"
-                            )
-        elif mouseion:
+        if helm is not None and not isinstance(helm, dict):
+            failures.append(f"{application_name} helm options must be a mapping")
+        helm = helm if isinstance(helm, dict) else {}
+        allowed = set(SUPPORTED_HELM_OPTIONS)
+        if mouseion:
+            allowed.add("valueFiles")
+        for key in sorted(set(helm) - allowed):
             failures.append(
-                f"{application_name} helm.valueFiles must be exactly "
-                f"[{MOUSEION_VALUES_FILE}]"
+                f"{application_name} Helm option {key} is not supported by the renderer"
             )
+        if helm.get("values") is not None and not isinstance(
+            helm.get("values"), str
+        ):
+            failures.append(f"{application_name} helm.values must be a string")
+        if helm.get("valuesObject") is not None and not isinstance(
+            helm.get("valuesObject"), dict
+        ):
+            failures.append(
+                f"{application_name} helm.valuesObject must be a mapping"
+            )
+        if (
+            helm.get("values") is not None
+            and helm.get("valuesObject") is not None
+        ):
+            failures.append(
+                f"{application_name} sets both values and valuesObject"
+            )
+        if mouseion:
+            if helm.get("releaseName") != MOUSEION_RELEASE_NAME:
+                failures.append(
+                    f"{application_name} helm.releaseName must be "
+                    f"{MOUSEION_RELEASE_NAME}"
+                )
+            if helm.get("valueFiles") != [MOUSEION_VALUES_FILE]:
+                failures.append(
+                    f"{application_name} helm.valueFiles must be exactly "
+                    f"[{MOUSEION_VALUES_FILE}]"
+                )
+            for key in ("values", "valuesObject"):
+                if helm.get(key) is not None:
+                    failures.append(
+                        f"{application_name} must not set helm.{key}; its "
+                        "values live in the separate values file"
+                    )
     elif source.get("helm") is not None:
         failures.append(
             f"{application_name} local Git source must not declare helm options"
@@ -1769,6 +1787,7 @@ def check_rendered_documents(
         if require_prune:
             messages.extend(prune_confirmation_document_failures(document))
         messages.extend(workload_document_failures(document))
+        messages.extend(mouseion_route_document_failures(document))
         for message in messages:
             failures.append(f"{source}: {message}")
     return failures
@@ -1813,6 +1832,43 @@ def check_rendered_set(
             [(Path(source), document) for document in document_list], ROOT
         )
     )
+    failures.extend(
+        f"{source}: {message}"
+        for message in mouseion_route_backend_failures(document_list)
+    )
+    return failures
+
+
+def mouseion_route_backend_failures(documents: Iterable[object]) -> list[str]:
+    """Each Mouseion route backend Service must be rendered alongside it."""
+    document_list = [
+        document for document in documents if isinstance(document, dict)
+    ]
+    services = {
+        _workload_metadata(document).get("name")
+        for document in document_list
+        if document.get("kind") == "Service"
+        and _workload_metadata(document).get("namespace") in (None, "mouseion")
+    }
+    failures: list[str] = []
+    for document in document_list:
+        if document.get("kind") != "HTTPRoute":
+            continue
+        metadata = _workload_metadata(document)
+        if metadata.get("namespace") != "mouseion":
+            continue
+        rules = _workload_spec(document).get("rules")
+        for rule in rules if isinstance(rules, list) else []:
+            refs = rule.get("backendRefs") if isinstance(rule, dict) else None
+            for ref in refs if isinstance(refs, list) else []:
+                if not isinstance(ref, dict) or ref.get("kind") != "Service":
+                    continue
+                name = ref.get("name")
+                if name not in services:
+                    failures.append(
+                        f"HTTPRoute {metadata.get('name')} backend Service {name} "
+                        "is not among the rendered Services"
+                    )
     return failures
 
 
@@ -2350,11 +2406,6 @@ def _raw_report_messages(callback) -> list[str]:
 
 
 def workload_document_failures(document: dict) -> list[str]:
-    if (
-        document.get("kind") == "HTTPRoute"
-        and _workload_metadata(document).get("namespace") == "mouseion"
-    ):
-        return mouseion_route_document_failures(document)
     if not _smoke_relevant(document):
         return []
     kind = document.get("kind")
@@ -2838,7 +2889,17 @@ def _check_chart_source(
     repo_url = source.get("repoURL")
     chart = source.get("chart")
     revision = source.get("targetRevision")
-    if source.get("path") is not None:
+    mouseion = application_name == MOUSEION_APPLICATION_NAME
+    if mouseion:
+        if source.get("path") != ".":
+            failures.append(
+                report(
+                    path,
+                    f"{application_name} chart source must set path '.'",
+                    root,
+                )
+            )
+    elif source.get("path") is not None:
         failures.append(
             report(
                 path,
@@ -2850,7 +2911,7 @@ def _check_chart_source(
         failures.append(
             report(path, f"{application_name} chart source requires repoURL", root)
         )
-    if not isinstance(chart, str) or not chart:
+    if not mouseion and (not isinstance(chart, str) or not chart):
         failures.append(
             report(path, f"{application_name} chart source requires chart", root)
         )
@@ -2890,7 +2951,16 @@ def _check_chart_source(
                 root,
             )
         )
-    if expected_chart.get("chart") != chart:
+    if mouseion:
+        if expected_chart.get("path") != source.get("path"):
+            failures.append(
+                report(
+                    path,
+                    f"{application_name} chart path does not match the catalog",
+                    root,
+                )
+            )
+    elif expected_chart.get("chart") != chart:
         failures.append(
             report(
                 path,
@@ -2906,20 +2976,12 @@ def _check_chart_source(
                 root,
             )
         )
-    if application_name == MOUSEION_APPLICATION_NAME:
-        if repo_url != MOUSEION_CHART:
+    if mouseion:
+        if repo_url != MOUSEION_CHART_URL:
             failures.append(
                 report(
                     path,
-                    f"{application_name} chart source must use {MOUSEION_CHART}",
-                    root,
-                )
-            )
-        if chart != MOUSEION_CHART_NAME:
-            failures.append(
-                report(
-                    path,
-                    f"{application_name} chart source must use chart {MOUSEION_CHART_NAME}",
+                    f"{application_name} chart source must use {MOUSEION_CHART_URL}",
                     root,
                 )
             )
@@ -3108,12 +3170,13 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
                     chart_sources = [
                         item
                         for item in sources
-                        if isinstance(item, dict) and "chart" in item
+                        if is_chart_source(item, name)
                     ]
                     local_sources = [
                         item
                         for item in sources
-                        if isinstance(item, dict) and "chart" not in item
+                        if isinstance(item, dict)
+                        and not is_chart_source(item, name)
                     ]
                     valid_entries = all(isinstance(item, dict) for item in sources)
                     if (
@@ -3237,7 +3300,7 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
                                     )
                                 )
                                 continue
-                            if parsed_resource_wave == 0:
+                            if parsed_resource_wave == 0 and name != MOUSEION_APPLICATION_NAME:
                                 failures.append(
                                     report(
                                         resource_path,
@@ -3246,10 +3309,20 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
                                         root,
                                     )
                                 )
-                            failures.extend(
-                                report(resource_path, message, root)
-                                for message in mouseion_route_document_failures(resource)
-                            )
+                            # Parent #4453: the web server is ready before NLP's
+                            # model download finishes, so Mouseion's route applies
+                            # in wave 0 with the chart instead of waiting behind
+                            # NLP's health in a later wave.
+                            if parsed_resource_wave != 0 and name == MOUSEION_APPLICATION_NAME:
+                                failures.append(
+                                    report(
+                                        resource_path,
+                                        f"{name} local resource {resource.get('kind')} "
+                                        f"{resource_metadata.get('name')} sync-wave must be 0 "
+                                        "so it applies with the chart and does not wait for NLP",
+                                        root,
+                                    )
+                                )
     ordered_waves = [
         waves[item["name"]]
         for item in catalog["applications"]
@@ -3339,7 +3412,7 @@ def _mouseion_project_failures(spec: dict) -> list[str]:
     ):
         failures.append(
             "AppProject mouseion sourceRepos must be exactly the platform "
-            "repository and the public Mouseion chart"
+            "repository and the public Mouseion Helm repository"
         )
     if spec.get("destinations") != MOUSEION_PROJECT_DESTINATIONS:
         failures.append(
