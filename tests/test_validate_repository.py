@@ -168,6 +168,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "kubelet-serving-cert-approver": 11,
             "local-path-storage": 12,
             "metrics-server": 13,
+            "mouseion-boundary": 14,
         }
         found: dict[str, int] = {}
         for path in sorted((ROOT / "clusters/homelab/applications").glob("*.yaml")):
@@ -1908,6 +1909,235 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             for document in yaml.safe_load_all(result.stdout)
             if document is not None
         ]
+
+    def test_mouseion_boundary_package_declares_exact_guardrails(self) -> None:
+        documents = self.render_component("components/mouseion-boundary")
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        self.assertEqual(len(documents), 5)
+        self.assertEqual(
+            set(by_kind_name),
+            {
+                ("Namespace", "mouseion"),
+                ("ResourceQuota", "mouseion"),
+                ("LimitRange", "mouseion"),
+                ("ServiceAccount", "mouseion"),
+                ("CiliumNetworkPolicy", "default-deny"),
+            },
+        )
+        namespace = by_kind_name[("Namespace", "mouseion")]
+        self.assertEqual(
+            namespace["metadata"]["annotations"],
+            {
+                "argocd.argoproj.io/sync-options": "Prune=confirm",
+                "argocd.argoproj.io/sync-wave": "-1",
+            },
+        )
+        self.assertEqual(
+            namespace["metadata"]["labels"],
+            {
+                "alexandria.io/tenancy": "workload",
+                "alexandria.io/workload": "mouseion",
+                "alexandria.io/lifecycle": "admitted",
+                "pod-security.kubernetes.io/enforce": "restricted",
+                "pod-security.kubernetes.io/enforce-version": "v1.36",
+                "pod-security.kubernetes.io/audit": "restricted",
+                "pod-security.kubernetes.io/audit-version": "v1.36",
+                "pod-security.kubernetes.io/warn": "restricted",
+                "pod-security.kubernetes.io/warn-version": "v1.36",
+            },
+        )
+        for key, document in by_kind_name.items():
+            if key[0] != "Namespace":
+                self.assertEqual(document["metadata"]["namespace"], "mouseion", key)
+        self.assertEqual(
+            by_kind_name[("ResourceQuota", "mouseion")]["spec"],
+            {
+                "hard": {
+                    "pods": "30",
+                    "services": "10",
+                    "configmaps": "20",
+                    "secrets": "20",
+                    "count/jobs.batch": "20",
+                    "persistentvolumeclaims": "2",
+                    "requests.storage": "15Gi",
+                    "requests.cpu": "6",
+                    "requests.memory": "12Gi",
+                    "requests.ephemeral-storage": "10Gi",
+                    "limits.cpu": "10",
+                    "limits.memory": "18Gi",
+                    "limits.ephemeral-storage": "30Gi",
+                }
+            },
+        )
+        self.assertEqual(
+            by_kind_name[("LimitRange", "mouseion")]["spec"]["limits"],
+            [
+                {
+                    "type": "Container",
+                    "defaultRequest": {
+                        "cpu": "100m",
+                        "memory": "128Mi",
+                        "ephemeral-storage": "256Mi",
+                    },
+                    "default": {
+                        "cpu": "1",
+                        "memory": "1Gi",
+                        "ephemeral-storage": "2Gi",
+                    },
+                    "max": {
+                        "cpu": "4",
+                        "memory": "8Gi",
+                        "ephemeral-storage": "10Gi",
+                    },
+                }
+            ],
+        )
+        self.assertIs(
+            by_kind_name[("ServiceAccount", "mouseion")][
+                "automountServiceAccountToken"
+            ],
+            False,
+        )
+        self.assertEqual(
+            by_kind_name[("CiliumNetworkPolicy", "default-deny")]["spec"],
+            {"endpointSelector": {}, "ingress": [{}], "egress": [{}]},
+        )
+
+    def test_mouseion_boundary_application_is_a_platform_lifecycle_unit(self) -> None:
+        application = yaml.safe_load(
+            (
+                ROOT / "clusters/homelab/applications/mouseion-boundary.yaml"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(application["metadata"]["name"], "mouseion-boundary")
+        self.assertEqual(application["metadata"]["namespace"], "argocd")
+        self.assertEqual(
+            application["metadata"]["annotations"],
+            {
+                "argocd.argoproj.io/sync-options": "Prune=confirm",
+                "argocd.argoproj.io/sync-wave": "14",
+            },
+        )
+        self.assertEqual(
+            application["spec"],
+            {
+                "project": "platform",
+                "source": {
+                    "repoURL": PLATFORM_REPO_URL,
+                    "targetRevision": "main",
+                    "path": "components/mouseion-boundary",
+                },
+                "destination": {
+                    "server": "https://kubernetes.default.svc",
+                    "namespace": "mouseion",
+                },
+                "syncPolicy": {
+                    "automated": {
+                        "allowEmpty": False,
+                        "prune": True,
+                        "selfHeal": True,
+                    },
+                    "syncOptions": ["Prune=confirm"],
+                },
+            },
+        )
+        self.assertIn("mouseion-boundary", self.validator.LOCAL_ONLY_APPLICATIONS)
+        catalog = json.loads(
+            (ROOT / "validation/catalog.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("mouseion-boundary", catalog["lifecycle_units"])
+        ownership = json.loads(
+            (ROOT / "validation/ownership.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("mouseion-boundary", ownership["reconciled"])
+        for claim in (
+            "argoproj.io/v1alpha1/Application/argocd/mouseion-boundary",
+            "v1/Namespace//mouseion",
+        ):
+            self.assertIn(claim, ownership["resource_claims"]["reconciled"])
+
+    def test_mouseion_project_policy_passes_for_repository(self) -> None:
+        self.assertEqual(self.validator.check_mouseion_project(ROOT), [])
+
+    def test_mouseion_project_negative_fixtures_are_rejected(self) -> None:
+        cases = (
+            ("mouseion-project-secret.yaml", "must not allow /Secret"),
+            (
+                "mouseion-project-role.yaml",
+                "must not allow rbac.authorization.k8s.io/Role",
+            ),
+            ("mouseion-project-namespace.yaml", "must not allow /Namespace"),
+        )
+        for fixture, expected in cases:
+            with self.subTest(fixture=fixture):
+                root = self.tmp / fixture.replace(".yaml", "")
+                target = root / "clusters/homelab/bootstrap/projects.yaml"
+                target.parent.mkdir(parents=True)
+                target.write_text(
+                    (FIXTURES / fixture).read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+                failures = self.validator.check_mouseion_project(root)
+                self.assertEqual(len(failures), 1, failures)
+                self.assertIn(expected, failures[0])
+
+    def test_mouseion_project_policy_rejects_widened_or_missing_project(self) -> None:
+        projects = list(
+            yaml.safe_load_all(
+                (ROOT / "clusters/homelab/bootstrap/projects.yaml").read_text(
+                    encoding="utf-8"
+                )
+            )
+        )
+        mouseion = next(p for p in projects if p["metadata"]["name"] == "mouseion")
+        mutations = {
+            "cluster kind": (
+                "clusterResourceWhitelist",
+                [{"group": "", "kind": "Namespace"}],
+                "must not allow /Namespace",
+            ),
+            "no kind list": (
+                "namespaceResourceWhitelist",
+                None,
+                "namespaceResourceWhitelist must list exactly",
+            ),
+            "source": ("sourceRepos", ["*"], "sourceRepos must be exactly"),
+            "non-string source": (
+                "sourceRepos",
+                [*mouseion["spec"]["sourceRepos"], 1],
+                "sourceRepos must be exactly",
+            ),
+            "junk kind entry": (
+                "namespaceResourceWhitelist",
+                [*mouseion["spec"]["namespaceResourceWhitelist"], "*"],
+                "namespaceResourceWhitelist has a malformed entry",
+            ),
+            "destination": (
+                "destinations",
+                [{"namespace": "*", "server": "*"}],
+                "destinations must be exactly",
+            ),
+        }
+        target = self.tmp / "clusters/homelab/bootstrap/projects.yaml"
+        target.parent.mkdir(parents=True)
+        for label, (field, value, expected) in mutations.items():
+            with self.subTest(label=label):
+                widened = copy.deepcopy(mouseion)
+                if value is None:
+                    del widened["spec"][field]
+                else:
+                    widened["spec"][field] = value
+                target.write_text(yaml.safe_dump(widened), encoding="utf-8")
+                joined = "\n".join(self.validator.check_mouseion_project(self.tmp))
+                self.assertIn(expected, joined)
+        target.write_text("", encoding="utf-8")
+        self.assertIn(
+            "AppProject mouseion is not declared exactly once",
+            "\n".join(self.validator.check_mouseion_project(self.tmp)),
+        )
 
     def test_platform_smoke_boundary_package_declares_exact_guardrails(self) -> None:
         documents = self.render_component("components/platform-smoke-boundary")

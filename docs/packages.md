@@ -260,3 +260,42 @@ pinned image assertions in `tests/test_validate_repository.py` and the version
 and digest text in `docs/packages.md`, and compares the upstream manifests of
 both versions and applies any other changed fields by hand. The `busybox`
 helper image in the `local-path-storage` ConfigMap is still updated by hand.
+
+The `mouseion-boundary` package is a local-only catalog unit using the single
+local Git source `components/mouseion-boundary`, synced in wave 14 by an
+Application in the `platform` project with Argo prune confirmation. It creates
+the `mouseion` Namespace with the WORKLOAD-02 labels (tenancy `workload`,
+workload `mouseion`, lifecycle `admitted`) and restricted Pod Security enforce,
+audit, and warn pinned to `v1.36`, without `alexandria.io/gateway-access`. It
+also declares:
+
+- a `ResourceQuota` with the WORKLOAD-05 aggregates (requests 6 CPU, 12Gi memory
+  and 10Gi ephemeral storage; limits 10 CPU, 18Gi and 30Gi) and object ceilings
+  (30 Pods, 10 Services, 20 ConfigMaps, 20 Secrets, 20 Jobs), plus 2
+  PersistentVolumeClaims requesting at most 15Gi of storage;
+- a `LimitRange` with the WORKLOAD-06 container defaults (requests
+  100m/128Mi/256Mi ephemeral, limits 1 CPU/1Gi/2Gi) and maxima (4 CPU/8Gi/10Gi);
+- a tokenless `mouseion` `ServiceAccount` with no Kubernetes permissions;
+- a `default-deny` `CiliumNetworkPolicy` for both directions, with no
+  allowances.
+
+Mouseion has no Workload Application while `admitted`. The `mouseion` AppProject
+allows only the platform repository, the public Mouseion chart, the `mouseion`
+namespace and the `Service`, `Deployment`, `HTTPRoute` and `ExternalSecret`
+kinds; repository checks reject any other source, destination or kind.
+
+Decommissioning Mouseion follows the WORKLOAD-12 order. Each step is a reviewed
+Git change and is checked before the next one:
+
+1. Remove Gateway eligibility and routes.
+2. Verify dependency and data disposition.
+3. Remove the Workload resources and the generated Secrets.
+4. Explicitly dispose of the caches.
+5. Delete the Namespace last, in a separate approved change.
+
+Remote Bitwarden values survive Namespace deletion.
+
+To recover the boundary, revert the faulty commit so that Argo CD syncs the last
+good manifests again; pruning still needs confirmation. See
+`docs/platform/return-to-git.md` and `docs/platform/rollback-or-rebuild.md` in
+`alexandria-infra`.

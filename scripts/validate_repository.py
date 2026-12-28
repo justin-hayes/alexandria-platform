@@ -65,6 +65,20 @@ KNOWN_BAD_SECRET_FIXTURES = frozenset(
 PINNED_ACTION = re.compile(r"uses:\s*[^\s@]+@([0-9a-f]{40})\b")
 DNS_LABEL = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
 REMOTE_KEY_PART = re.compile(r"^[A-Za-z0-9_-]+$")
+MOUSEION_PROJECT_SOURCES = {
+    PLATFORM_REPO_URL,
+    "oci://ghcr.io/justin-hayes/mouseion/chart",
+}
+MOUSEION_PROJECT_DESTINATIONS = [
+    {"namespace": "mouseion", "server": "https://kubernetes.default.svc"}
+]
+# WORKLOAD-04: what the restricted Mouseion Workload Application may own.
+MOUSEION_PROJECT_KINDS = {
+    ("", "Service"),
+    ("apps", "Deployment"),
+    ("gateway.networking.k8s.io", "HTTPRoute"),
+    ("external-secrets.io", "ExternalSecret"),
+}
 GATEWAY_ADDRESS = "192.168.0.240"
 GATEWAY_HOSTNAME = "*.apps.justinhayes.me"
 GATEWAY_CERTIFICATE_SECRET = "wildcard-apps-tls"
@@ -159,6 +173,7 @@ LOCAL_ONLY_APPLICATIONS = {
     "kubelet-serving-cert-approver",
     "local-path-storage",
     "metrics-server",
+    "mouseion-boundary",
 }
 SUPPORTED_HELM_OPTIONS = {"releaseName", "values", "valuesObject"}
 UNSUPPORTED_SOURCE_OPTIONS = ("kustomize", "directory", "plugin", "ref")
@@ -2879,6 +2894,77 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
     return failures
 
 
+def _mouseion_project_failures(spec: dict) -> list[str]:
+    failures: list[str] = []
+    sources = spec.get("sourceRepos")
+    if (
+        not isinstance(sources, list)
+        or len(sources) != len(MOUSEION_PROJECT_SOURCES)
+        or not all(source in sources for source in MOUSEION_PROJECT_SOURCES)
+    ):
+        failures.append(
+            "AppProject mouseion sourceRepos must be exactly the platform "
+            "repository and the public Mouseion chart"
+        )
+    if spec.get("destinations") != MOUSEION_PROJECT_DESTINATIONS:
+        failures.append(
+            "AppProject mouseion destinations must be exactly the in-cluster "
+            "mouseion namespace"
+        )
+    allowed: dict[str, set[tuple[object, object]]] = {}
+    for field in ("clusterResourceWhitelist", "namespaceResourceWhitelist"):
+        entries = spec.get(field)
+        allowed[field] = set()
+        for item in entries if isinstance(entries, list) else []:
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("group"), str)
+                and isinstance(item.get("kind"), str)
+            ):
+                allowed[field].add((item["group"], item["kind"]))
+            else:
+                failures.append(f"AppProject mouseion {field} has a malformed entry")
+    for field, permitted in (
+        ("clusterResourceWhitelist", set()),
+        ("namespaceResourceWhitelist", MOUSEION_PROJECT_KINDS),
+    ):
+        for group, kind in sorted(allowed[field] - permitted):
+            failures.append(
+                f"AppProject mouseion {field} must not allow {group}/{kind}"
+            )
+    if MOUSEION_PROJECT_KINDS - allowed["namespaceResourceWhitelist"]:
+        failures.append(
+            "AppProject mouseion namespaceResourceWhitelist must list exactly "
+            "Service, Deployment, HTTPRoute and ExternalSecret"
+        )
+    return failures
+
+
+def check_mouseion_project(root: Path = ROOT) -> list[str]:
+    path = root / "clusters/homelab/bootstrap/projects.yaml"
+    try:
+        documents = load_documents(path)
+    except ValueError as error:
+        return [report(path, f"invalid YAML: {error}", root)]
+    projects = [
+        document
+        for document in documents
+        if isinstance(document, dict)
+        and document.get("kind") == "AppProject"
+        and isinstance(document.get("metadata"), dict)
+        and document["metadata"].get("name") == "mouseion"
+    ]
+    if len(projects) != 1:
+        return [report(path, "AppProject mouseion is not declared exactly once", root)]
+    spec = projects[0].get("spec")
+    return [
+        report(path, message, root)
+        for message in _mouseion_project_failures(
+            spec if isinstance(spec, dict) else {}
+        )
+    ]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -2923,6 +3009,7 @@ def main() -> int:
             + check_kustomizations()
             + check_prune_confirmation()
             + check_argo_graph()
+            + check_mouseion_project()
         )
     else:
         failures = (
@@ -2946,6 +3033,7 @@ def main() -> int:
             + check_kustomizations()
             + check_prune_confirmation()
             + check_argo_graph()
+            + check_mouseion_project()
         )
     for failure in failures:
         print(f"ERROR: {failure}", file=sys.stderr)
