@@ -280,7 +280,30 @@ also declares:
 - the allowances below, selecting Pods by the chart's
   `app.kubernetes.io/name: mouseion` and `app.kubernetes.io/component` labels;
 - the `alexandria-ca` `ConfigMap`, whose key `ca.crt` holds the public CA from
-  `ansible/files/postgresql-ca.crt` in `alexandria-infra`.
+  `ansible/files/postgresql-ca.crt` in `alexandria-infra`;
+- the two cache claims and two `ExternalSecret`s below.
+
+| Claim | Size | Holds |
+| --- | --- | --- |
+| `mouseion-stanza` | 10Gi | Stanza models |
+| `mouseion-huggingface` | 5Gi | Hugging Face models |
+
+Both are `ReadWriteOnce` `local-path` claims, labelled
+`alexandria.io/disposable: "true"`: the caches can be downloaded again and have
+no backup (WORKLOAD-07). A `local-path` claim stays `Pending` until a Pod uses
+it, so both carry `argocd.argoproj.io/ignore-healthcheck: "true"`.
+
+| `ExternalSecret` and Secret | Secret key | Bitwarden name |
+| --- | --- | --- |
+| `mouseion-database` | `password` | `mouseion.database.password` |
+| `mouseion-object-store` | `secret-access-key` | `mouseion.object-store.secret-access-key` |
+
+Both read through `ClusterSecretStore bitwarden-mouseion` every hour. Following
+ADR 0210 section 2 in `mouseion`, the object store access key ID is a chart
+value rather than a Secret, and there is no read-only database login or LLM key.
+The database password must be URL-safe. Repository checks require exactly these
+claims and `ExternalSecret`s and reject any other one, or a raw Secret, in the
+namespace.
 
 | Pod | Allowed connection |
 | --- | --- |

@@ -1042,6 +1042,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                         "limitranges",
                         "namespaces",
                         "nodes",
+                        "persistentvolumeclaims",
                         "pods",
                         "resourcequotas",
                         "serviceaccounts",
@@ -2002,7 +2003,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             (document["kind"], document["metadata"]["name"]): document
             for document in documents
         }
-        self.assertEqual(len(documents), 14)
+        self.assertEqual(len(documents), 18)
         self.assertEqual(
             set(by_kind_name),
             {
@@ -2011,6 +2012,10 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 ("LimitRange", "mouseion"),
                 ("ServiceAccount", "mouseion"),
                 ("ConfigMap", "alexandria-ca"),
+                ("PersistentVolumeClaim", "mouseion-stanza"),
+                ("PersistentVolumeClaim", "mouseion-huggingface"),
+                ("ExternalSecret", "mouseion-database"),
+                ("ExternalSecret", "mouseion-object-store"),
                 ("CiliumNetworkPolicy", "default-deny"),
                 *(("CiliumNetworkPolicy", name) for name in MOUSEION_ALLOW_POLICIES),
             },
@@ -2224,6 +2229,185 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "web.caConfigMapName must be alexandria-ca",
         ):
             self.assertIn(expected, joined)
+
+    def test_mouseion_boundary_declares_the_two_disposable_cache_claims(
+        self,
+    ) -> None:
+        claims = {
+            document["metadata"]["name"]: document
+            for document in self.render_component("components/mouseion-boundary")
+            if document["kind"] == "PersistentVolumeClaim"
+        }
+        self.assertEqual(
+            set(claims), {"mouseion-stanza", "mouseion-huggingface"}
+        )
+        for name, size in (
+            ("mouseion-stanza", "10Gi"),
+            ("mouseion-huggingface", "5Gi"),
+        ):
+            with self.subTest(claim=name):
+                self.assertEqual(
+                    claims[name],
+                    {
+                        "apiVersion": "v1",
+                        "kind": "PersistentVolumeClaim",
+                        "metadata": {
+                            "name": name,
+                            "namespace": "mouseion",
+                            "annotations": {
+                                "argocd.argoproj.io/ignore-healthcheck": "true"
+                            },
+                            "labels": {"alexandria.io/disposable": "true"},
+                        },
+                        "spec": {
+                            "accessModes": ["ReadWriteOnce"],
+                            "storageClassName": "local-path",
+                            "resources": {"requests": {"storage": size}},
+                        },
+                    },
+                )
+
+    def test_mouseion_boundary_reads_only_the_two_mouseion_secrets(self) -> None:
+        secrets = {
+            document["metadata"]["name"]: document
+            for document in self.render_component("components/mouseion-boundary")
+            if document["kind"] == "ExternalSecret"
+        }
+        self.assertEqual(
+            set(secrets), {"mouseion-database", "mouseion-object-store"}
+        )
+        for name, key, remote in (
+            ("mouseion-database", "password", "mouseion.database.password"),
+            (
+                "mouseion-object-store",
+                "secret-access-key",
+                "mouseion.object-store.secret-access-key",
+            ),
+        ):
+            with self.subTest(secret=name):
+                self.assertEqual(
+                    secrets[name]["metadata"],
+                    {"name": name, "namespace": "mouseion"},
+                )
+                self.assertEqual(
+                    secrets[name]["spec"],
+                    {
+                        "refreshInterval": "1h0m0s",
+                        "refreshPolicy": "Periodic",
+                        "secretStoreRef": {
+                            "name": "bitwarden-mouseion",
+                            "kind": "ClusterSecretStore",
+                        },
+                        "target": {
+                            "name": name,
+                            "creationPolicy": "Owner",
+                            "deletionPolicy": "Retain",
+                        },
+                        "data": [{"secretKey": key, "remoteRef": {"key": remote}}],
+                    },
+                )
+
+    def mouseion_inputs_output(self, name: str, fixture: str | None) -> list[str]:
+        """Return the local-file and rendered failures with the fixture added."""
+        root = self.mouseion_bindings_root(name)
+        documents = self.render_component("components/mouseion-boundary")
+        if fixture:
+            text = (FIXTURES / fixture).read_text(encoding="utf-8")
+            (root / "components/mouseion-boundary/extra.yaml").write_text(
+                text, encoding="utf-8"
+            )
+            documents += list(yaml.safe_load_all(text))
+        return [
+            "\n".join(self.validator.check_mouseion_inputs(root)),
+            "\n".join(self.validator.check_rendered_set(documents, "fixture")),
+        ]
+
+    def test_mouseion_inputs_policy_passes_for_repository(self) -> None:
+        self.assertEqual(self.validator.check_mouseion_inputs(ROOT), [])
+        for output in self.mouseion_inputs_output("clean", None):
+            self.assertNotIn("mouseion/", output)
+
+    def test_mouseion_inputs_policy_rejects_extra_and_unlabelled_objects(
+        self,
+    ) -> None:
+        for fixture, expected in (
+            (
+                "mouseion-inputs-third-claim.yaml",
+                "PersistentVolumeClaim mouseion/mouseion-data is not allowed",
+            ),
+            (
+                "mouseion-inputs-readonly-database.yaml",
+                "ExternalSecret mouseion/mouseion-database-readonly is not allowed",
+            ),
+            (
+                "mouseion-inputs-access-key-id.yaml",
+                "ExternalSecret mouseion/mouseion-object-store-access-key "
+                "is not allowed",
+            ),
+            (
+                "mouseion-inputs-raw-secret.yaml",
+                "Secret mouseion/mouseion-database is not allowed",
+            ),
+        ):
+            for output in self.mouseion_inputs_output(fixture, fixture):
+                with self.subTest(fixture=fixture, output=output):
+                    self.assertIn(expected, output)
+
+    def test_mouseion_inputs_policy_rejects_changed_and_missing_objects(
+        self,
+    ) -> None:
+        root = self.mouseion_bindings_root("changed")
+        boundary = root / "components/mouseion-boundary"
+        claims = boundary / "claims.yaml"
+        original = claims.read_text(encoding="utf-8")
+        for label, old, new, expected in (
+            (
+                "no disposable label",
+                'alexandria.io/disposable: "true"',
+                'alexandria.io/disposable: "false"',
+                'must carry the label alexandria.io/disposable: "true"',
+            ),
+            ("size", "10Gi", "11Gi", "mouseion-stanza differs"),
+            ("class", "local-path", "other", "mouseion-stanza differs"),
+            (
+                "health check",
+                "argocd.argoproj.io/ignore-healthcheck",
+                "argocd.argoproj.io/other",
+                "mouseion-stanza differs",
+            ),
+        ):
+            with self.subTest(label=label):
+                claims.write_text(original.replace(old, new, 1), encoding="utf-8")
+                self.assertIn(
+                    expected, "\n".join(self.validator.check_mouseion_inputs(root))
+                )
+        claims.write_text(original, encoding="utf-8")
+        secrets = boundary / "external-secrets.yaml"
+        text = secrets.read_text(encoding="utf-8")
+        secrets.write_text(
+            text.replace(
+                "mouseion.database.password", "mouseion.database-readonly.password"
+            ),
+            encoding="utf-8",
+        )
+        self.assertIn(
+            "ExternalSecret mouseion/mouseion-database differs",
+            "\n".join(self.validator.check_mouseion_inputs(root)),
+        )
+        secrets.write_text(text, encoding="utf-8")
+        (root / "components/other").mkdir()
+        claims.rename(root / "components/other/claims.yaml")
+        self.assertIn(
+            "must be in components/mouseion-boundary",
+            "\n".join(self.validator.check_mouseion_inputs(root)),
+        )
+        (root / "components/other/claims.yaml").unlink()
+        joined = "\n".join(self.validator.check_mouseion_inputs(root))
+        for name in ("mouseion-stanza", "mouseion-huggingface"):
+            self.assertIn(
+                f"PersistentVolumeClaim mouseion/{name} must be declared exactly once",
+                joined,
+            )
 
     def test_mouseion_boundary_application_is_a_platform_lifecycle_unit(self) -> None:
         application = yaml.safe_load(
@@ -2878,7 +3062,8 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             {"group": "gateway.networking.k8s.io", "kind": "HTTPRoute"},
         ):
             self.assertIn(expected, kinds)
-        self.assertNotIn({"group": "", "kind": "PersistentVolumeClaim"}, kinds)
+        # Mouseion's claims need the kind; platform-smoke still forbids it.
+        self.assertIn({"group": "", "kind": "PersistentVolumeClaim"}, kinds)
 
     def test_platform_smoke_negative_fixtures_are_rejected(self) -> None:
         cases = (

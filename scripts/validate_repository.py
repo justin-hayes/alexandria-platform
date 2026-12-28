@@ -84,6 +84,69 @@ MOUSEION_PROJECT_KINDS = {
 CHART_INPUT_DIRECTORIES = ("workloads/mouseion",)
 
 
+MOUSEION_DISPOSABLE_LABEL = "alexandria.io/disposable"
+
+
+def _mouseion_claim(name: str, size: str) -> dict:
+    return {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+            "name": name,
+            "namespace": "mouseion",
+            "annotations": {"argocd.argoproj.io/ignore-healthcheck": "true"},
+            "labels": {MOUSEION_DISPOSABLE_LABEL: "true"},
+        },
+        "spec": {
+            "accessModes": ["ReadWriteOnce"],
+            "storageClassName": "local-path",
+            "resources": {"requests": {"storage": size}},
+        },
+    }
+
+
+def _mouseion_external_secret(name: str, secret_key: str, remote_key: str) -> dict:
+    return {
+        "apiVersion": "external-secrets.io/v1",
+        "kind": "ExternalSecret",
+        "metadata": {"name": name, "namespace": "mouseion"},
+        "spec": {
+            "refreshInterval": "1h0m0s",
+            "refreshPolicy": "Periodic",
+            "secretStoreRef": {
+                "name": "bitwarden-mouseion",
+                "kind": "ClusterSecretStore",
+            },
+            "target": {
+                "name": name,
+                "creationPolicy": "Owner",
+                "deletionPolicy": "Retain",
+            },
+            "data": [{"secretKey": secret_key, "remoteRef": {"key": remote_key}}],
+        },
+    }
+
+
+# The only storage and secrets Mouseion's namespace declares. Any other claim,
+# ExternalSecret or raw Secret there is refused.
+MOUSEION_INPUTS = {
+    (document["kind"], document["metadata"]["name"]): document
+    for document in (
+        _mouseion_claim("mouseion-stanza", "10Gi"),
+        _mouseion_claim("mouseion-huggingface", "5Gi"),
+        _mouseion_external_secret(
+            "mouseion-database", "password", "mouseion.database.password"
+        ),
+        _mouseion_external_secret(
+            "mouseion-object-store",
+            "secret-access-key",
+            "mouseion.object-store.secret-access-key",
+        ),
+    )
+}
+MOUSEION_INPUT_KINDS = {"PersistentVolumeClaim", "ExternalSecret", "Secret"}
+
+
 def _mouseion_pods(component: str) -> dict:
     return {
         "matchLabels": {
@@ -1480,6 +1543,64 @@ def prune_confirmation_document_failures(document: dict) -> list[str]:
     return []
 
 
+def _mouseion_input_message(document: dict) -> str | None:
+    kind = document.get("kind")
+    metadata = _workload_metadata(document)
+    key = (kind, metadata.get("name"))
+    label = f"{kind} mouseion/{metadata.get('name')}"
+    if key not in MOUSEION_INPUTS:
+        return f"{label} is not allowed"
+    if kind == "PersistentVolumeClaim":
+        labels = metadata.get("labels")
+        if (
+            not isinstance(labels, dict)
+            or labels.get(MOUSEION_DISPOSABLE_LABEL) != "true"
+        ):
+            return f'{label} must carry the label {MOUSEION_DISPOSABLE_LABEL}: "true"'
+    if document != MOUSEION_INPUTS[key]:
+        return f"{label} differs from the allowed definition"
+    return None
+
+
+def _missing_mouseion_inputs(documents: list[dict]) -> list[str]:
+    found = [
+        (document.get("kind"), _workload_metadata(document).get("name"))
+        for document in documents
+    ]
+    return [
+        f"{kind} mouseion/{name} must be declared exactly once"
+        for kind, name in MOUSEION_INPUTS
+        if found.count((kind, name)) != 1
+    ]
+
+
+def mouseion_inputs_failures(documents: Iterable[object]) -> list[str]:
+    """Judge rendered output; all inputs are required once the namespace is in it."""
+    resources = [
+        resource
+        for document in documents
+        for resource in document_resources(document)
+    ]
+    inputs = [
+        resource
+        for resource in resources
+        if resource.get("kind") in MOUSEION_INPUT_KINDS
+        and _workload_metadata(resource).get("namespace") == "mouseion"
+    ]
+    failures = [
+        message
+        for resource in inputs
+        if (message := _mouseion_input_message(resource)) is not None
+    ]
+    if any(
+        resource.get("kind") == "Namespace"
+        and _workload_metadata(resource).get("name") == "mouseion"
+        for resource in resources
+    ):
+        failures.extend(_missing_mouseion_inputs(inputs))
+    return failures
+
+
 def check_rendered_documents(
     documents: Iterable[object],
     source: str = "rendered",
@@ -1537,6 +1658,10 @@ def check_rendered_set(
     failures.extend(
         f"{source}: {message}"
         for message in default_storage_class_failures(document_list)
+    )
+    failures.extend(
+        f"{source}: {message}"
+        for message in mouseion_inputs_failures(document_list)
     )
     failures.extend(
         _workload_cross_document_failures(
@@ -3177,6 +3302,49 @@ def check_mouseion_bindings(root: Path = ROOT) -> list[str]:
     return failures
 
 
+def check_mouseion_inputs(root: Path = ROOT) -> list[str]:
+    """Mouseion's two cache claims and two ExternalSecrets, and nothing else."""
+    boundary = root / "components/mouseion-boundary"
+    failures: list[str] = []
+    inputs: list[dict] = []
+    for path in yaml_files(root):
+        if path.name == "kustomization.yaml":
+            continue
+        try:
+            documents = load_documents(path)
+        except ValueError as error:
+            failures.append(report(path, f"invalid YAML: {error}", root))
+            continue
+        for document in documents:
+            for resource in document_resources(document):
+                metadata = _workload_metadata(resource)
+                kind = resource.get("kind")
+                # An object without a namespace lands in the Application's.
+                if kind not in MOUSEION_INPUT_KINDS or (
+                    metadata.get("namespace") != "mouseion"
+                    and boundary not in path.parents
+                ):
+                    continue
+                inputs.append(resource)
+                if boundary not in path.parents:
+                    failures.append(
+                        report(
+                            path,
+                            f"{kind} mouseion/{metadata.get('name')} must be in "
+                            "components/mouseion-boundary",
+                            root,
+                        )
+                    )
+                message = _mouseion_input_message(resource)
+                if message is not None:
+                    failures.append(report(path, message, root))
+    failures.extend(
+        report(boundary, message, root)
+        for message in _missing_mouseion_inputs(inputs)
+    )
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -3223,6 +3391,7 @@ def main() -> int:
             + check_argo_graph()
             + check_mouseion_project()
             + check_mouseion_bindings()
+            + check_mouseion_inputs()
         )
     else:
         failures = (
@@ -3248,6 +3417,7 @@ def main() -> int:
             + check_argo_graph()
             + check_mouseion_project()
             + check_mouseion_bindings()
+            + check_mouseion_inputs()
         )
     for failure in failures:
         print(f"ERROR: {failure}", file=sys.stderr)
