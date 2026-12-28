@@ -1550,6 +1550,8 @@ def _mouseion_input_message(document: dict) -> str | None:
     label = f"{kind} mouseion/{metadata.get('name')}"
     if key not in MOUSEION_INPUTS:
         return f"{label} is not allowed"
+    if metadata.get("namespace") != "mouseion":
+        return f"{label} must set namespace: mouseion"
     if kind == "PersistentVolumeClaim":
         labels = metadata.get("labels")
         if (
@@ -1575,7 +1577,10 @@ def _missing_mouseion_inputs(documents: list[dict]) -> list[str]:
 
 
 def mouseion_inputs_failures(documents: Iterable[object]) -> list[str]:
-    """Judge rendered output; all inputs are required once the namespace is in it."""
+    """Judge rendered output.
+
+    All inputs are required once it holds the namespace or any of them.
+    """
     resources = [
         resource
         for document in documents
@@ -1592,7 +1597,7 @@ def mouseion_inputs_failures(documents: Iterable[object]) -> list[str]:
         for resource in inputs
         if (message := _mouseion_input_message(resource)) is not None
     ]
-    if any(
+    if inputs or any(
         resource.get("kind") == "Namespace"
         and _workload_metadata(resource).get("name") == "mouseion"
         for resource in resources

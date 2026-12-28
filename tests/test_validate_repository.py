@@ -2409,6 +2409,34 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 joined,
             )
 
+    def test_mouseion_inputs_policy_requires_all_inputs_without_the_namespace(
+        self,
+    ) -> None:
+        claim = next(
+            document
+            for document in self.render_component("components/mouseion-boundary")
+            if document["kind"] == "PersistentVolumeClaim"
+        )
+        self.assertIn(
+            "ExternalSecret mouseion/mouseion-database must be declared exactly once",
+            "\n".join(self.validator.mouseion_inputs_failures([claim])),
+        )
+
+    def test_mouseion_inputs_policy_names_a_missing_namespace(self) -> None:
+        root = self.mouseion_bindings_root("no-namespace")
+        claims = root / "components/mouseion-boundary/claims.yaml"
+        claims.write_text(
+            claims.read_text(encoding="utf-8").replace(
+                "  namespace: mouseion\n", "", 1
+            ),
+            encoding="utf-8",
+        )
+        self.assertIn(
+            "PersistentVolumeClaim mouseion/mouseion-stanza must set "
+            "namespace: mouseion",
+            "\n".join(self.validator.check_mouseion_inputs(root)),
+        )
+
     def test_mouseion_boundary_application_is_a_platform_lifecycle_unit(self) -> None:
         application = yaml.safe_load(
             (
