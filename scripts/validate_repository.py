@@ -3694,12 +3694,17 @@ def check_mouseion_release(root: Path = ROOT) -> list[str]:
         return failures + [report(path, f"invalid YAML: {error}", root)]
     values = _mapping(documents[0] if documents else None)
     messages = []
-    for name in ("web", "nlp", "dictionary"):
-        expected = {"digest": release[name]["digest"]}
-        if nested_value(values, f"{name}.image") != expected:
+    for name in ("web", "nlp"):
+        section = values.get(name)
+        if isinstance(section, dict) and "image" in section:
             messages.append(
-                f"{name}.image must be exactly the digest that release.yaml pins"
+                f"{name}.image must not be set; the published chart supplies it"
             )
+    expected = {"digest": release["dictionary"]["digest"]}
+    if nested_value(values, "dictionary.image") != expected:
+        messages.append(
+            "dictionary.image must be exactly the digest that release.yaml pins"
+        )
     for field, expected in MOUSEION_VALUE_REFERENCES.items():
         actual = nested_value(values, field)
         if type(actual) is not type(expected) or actual != expected:
@@ -3914,26 +3919,49 @@ def mouseion_chart_failures(
         template = _mapping(_workload_spec(document).get("template"))
         metadata = _mapping(template.get("metadata"))
         failures.extend(_restricted_failures(pod_spec, metadata, label))
-        if _mapping(metadata.get("labels")).get("app.kubernetes.io/component") == "web":
+        component = _mapping(metadata.get("labels")).get(
+            "app.kubernetes.io/component"
+        )
+        if component == "web":
             web_pods += 1
             failures.extend(_data_service_failures(pod_spec, label))
-        references = [
-            container.get("image")
+        container_references = [
+            str(container.get("image"))
             for field in ("initContainers", "containers")
             for container in _containers(pod_spec, field)
-        ] + [
-            _mapping(volume.get("image")).get("reference")
+        ]
+        volume_references = [
+            str(_mapping(volume.get("image")).get("reference"))
             for volume in _containers(pod_spec, "volumes")
             if "image" in volume
         ]
-        for reference in references:
-            if not PINNED_IMAGE_DIGEST.search(str(reference)):
+        for reference in container_references + volume_references:
+            if not PINNED_IMAGE_DIGEST.search(reference):
                 failures.append(f"{label} image {reference} must be pinned by digest")
             elif reference not in images.values():
                 failures.append(
                     f"{label} image {reference} differs from release.yaml"
                 )
-            used.add(str(reference))
+            used.add(reference)
+        if component in ("web", "nlp"):
+            expected = images[component]
+            for reference in container_references:
+                if reference != expected:
+                    failures.append(
+                        f"{label} container image {reference} must be the pinned "
+                        f"{component} image"
+                    )
+            if component == "web":
+                for reference in volume_references:
+                    if reference != images["dictionary"]:
+                        failures.append(
+                            f"{label} image volume {reference} must be the pinned "
+                            "dictionary image"
+                        )
+                if images["dictionary"] not in volume_references:
+                    failures.append(
+                        f"{label} does not use the pinned dictionary image"
+                    )
     for name, image in images.items():
         if image not in used:
             failures.append(f"the chart does not use the pinned {name} image")

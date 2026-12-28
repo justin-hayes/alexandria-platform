@@ -1,8 +1,6 @@
 # Chart values for the Mouseion chart; not a Kubernetes resource.
 serviceAccountName: mouseion
 nlp:
-  image:
-    digest: sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952
   resources:
     requests:
       cpu: 500m
@@ -17,8 +15,6 @@ nlp:
   stanzaClaimName: mouseion-stanza
   huggingfaceClaimName: mouseion-huggingface
 web:
-  image:
-    digest: sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707
   publicUrl: https://mouseion.apps.justinhayes.me
   hostAliases:
     - ip: "192.168.0.15"
