@@ -96,7 +96,9 @@ MOUSEION_ALLOW_POLICIES = {
     },
     "allow-web-dns-egress": {
         "endpointSelector": _mouseion_pods("web"),
-        "egress": _dns_egress("raw.githubusercontent.com", "zenodo.org"),
+        "egress": _dns_egress(
+            "raw.githubusercontent.com", "zenodo.org", "api.openai.com"
+        ),
     },
     "allow-nlp-dns-egress": {
         "endpointSelector": _mouseion_pods("nlp"),
@@ -109,7 +111,9 @@ MOUSEION_ALLOW_POLICIES = {
     },
     "allow-web-egress-to-classical-hosts": {
         "endpointSelector": _mouseion_pods("web"),
-        "egress": _fqdn_egress("raw.githubusercontent.com", "zenodo.org"),
+        "egress": _fqdn_egress(
+            "raw.githubusercontent.com", "zenodo.org", "api.openai.com"
+        ),
     },
     "allow-nlp-egress-to-model-hosts": {
         "endpointSelector": _mouseion_pods("nlp"),
@@ -2032,7 +2036,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             (document["kind"], document["metadata"]["name"]): document
             for document in documents
         }
-        self.assertEqual(len(documents), 18)
+        self.assertEqual(len(documents), 19)
         self.assertEqual(
             set(by_kind_name),
             {
@@ -2045,6 +2049,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 ("PersistentVolumeClaim", "mouseion-huggingface"),
                 ("ExternalSecret", "mouseion-database"),
                 ("ExternalSecret", "mouseion-object-store"),
+                ("ExternalSecret", "mouseion-llm"),
                 ("CiliumNetworkPolicy", "default-deny"),
                 *(("CiliumNetworkPolicy", name) for name in MOUSEION_ALLOW_POLICIES),
             },
@@ -2217,9 +2222,40 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 joined = "\n".join(self.validator.check_mouseion_bindings(root))
                 self.assertIn(expected, joined)
 
+    def test_mouseion_bindings_policy_rejects_one_more_allowed_host(self) -> None:
+        for name, relative, old, new, expected in (
+            (
+                "web-dns",
+                "components/mouseion-boundary/dns-egress.yaml",
+                "              - matchName: api.openai.com\n",
+                "              - matchName: api.openai.com\n"
+                "              - matchName: example.com\n",
+                "CiliumNetworkPolicy mouseion/allow-web-dns-egress differs",
+            ),
+            (
+                "web-fqdn",
+                "components/mouseion-boundary/fqdn-egress.yaml",
+                "        - matchName: api.openai.com\n",
+                "        - matchName: api.openai.com\n"
+                "        - matchName: example.com\n",
+                "CiliumNetworkPolicy mouseion/"
+                "allow-web-egress-to-classical-hosts differs",
+            ),
+        ):
+            with self.subTest(case=name):
+                root = self.mouseion_bindings_root(name)
+                path = root / relative
+                text = path.read_text(encoding="utf-8")
+                self.assertEqual(text.count(old), 1)
+                path.write_text(text.replace(old, new), encoding="utf-8")
+                self.assertIn(
+                    expected,
+                    "\n".join(self.validator.check_mouseion_bindings(root)),
+                )
+
     def test_mouseion_bindings_policy_requires_exact_dns_names(self) -> None:
         relative = "components/mouseion-boundary/dns-egress.yaml"
-        web_line = "              - matchName: zenodo.org\n"
+        web_line = "              - matchName: api.openai.com\n"
         nlp_line = "              - matchName: huggingface.co\n"
         cluster_line = '              - matchPattern: "**.cluster.local"\n'
         web_tail = web_line + cluster_line
@@ -2321,6 +2357,21 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertEqual(
             values["web"]["publicUrl"], "https://mouseion.apps.justinhayes.me"
         )
+        self.assertEqual(
+            values["web"]["llm"],
+            {
+                "enabled": True,
+                "model": "gpt-5.6-luna",
+                "baseUrl": "",
+                "timeout": "",
+                "reasoningEffort": "low",
+                "idiomReasoningEffort": "medium",
+                "supportsReasoningEffort": True,
+                "idiomCardLanguages": "",
+                "apiKeySecretName": "mouseion-llm",
+                "apiKeySecretKey": "api-key",
+            },
+        )
 
     def test_all_rejects_a_digest_in_values_and_an_over_quota_value(self) -> None:
         control = self.validate_all(self.repository_copy("control"))
@@ -2405,7 +2456,24 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "digest: " + "sha256:" + "1" * 64,
                 "dictionary.image must be exactly the digest that release.yaml pins",
             ),
-            ("values.yaml", "enabled: false", "enabled: true", "web.llm.enabled"),
+            (
+                "values.yaml",
+                "enabled: true",
+                "enabled: false",
+                "web.llm.enabled must be True",
+            ),
+            (
+                "values.yaml",
+                "apiKeySecretName: mouseion-llm",
+                "apiKeySecretName: other",
+                "web.llm.apiKeySecretName must be mouseion-llm",
+            ),
+            (
+                "values.yaml",
+                "apiKeySecretKey: api-key",
+                "apiKeySecretKey: other",
+                "web.llm.apiKeySecretKey must be api-key",
+            ),
             (
                 "values.yaml",
                 "passwordSecretName: mouseion-database",
@@ -2563,6 +2631,35 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                             {
                                 "name": "AWS_CA_BUNDLE",
                                 "value": "/etc/mouseion/ca/ca.crt",
+                            },
+                            {
+                                "name": "MOUSEION_LLM_ENABLED",
+                                "value": "true",
+                            },
+                            {
+                                "name": "MOUSEION_LLM_MODEL",
+                                "value": "gpt-5.6-luna",
+                            },
+                            {
+                                "name": "MOUSEION_LLM_API_KEY",
+                                "valueFrom": {
+                                    "secretKeyRef": {
+                                        "name": "mouseion-llm",
+                                        "key": "api-key",
+                                    }
+                                },
+                            },
+                            {
+                                "name": "MOUSEION_LLM_REASONING_EFFORT",
+                                "value": "low",
+                            },
+                            {
+                                "name": "MOUSEION_LLM_IDIOM_REASONING_EFFORT",
+                                "value": "medium",
+                            },
+                            {
+                                "name": "MOUSEION_LLM_SUPPORTS_REASONING_EFFORT",
+                                "value": "true",
                             },
                         ],
                         volumeMounts=[
@@ -2868,6 +2965,59 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             with self.subTest(case=case):
                 self.assertIn(expected, self.chart_failures(mutate))
 
+    def test_mouseion_chart_verifies_the_llm_connection(self) -> None:
+        def environment(web: dict) -> dict:
+            return {item["name"]: item for item in web["env"]}
+
+        def llm_off(documents, pod, web) -> None:
+            environment(web)["MOUSEION_LLM_ENABLED"]["value"] = "false"
+
+        def no_llm_flag(documents, pod, web) -> None:
+            web["env"] = [
+                item
+                for item in web["env"]
+                if item["name"] != "MOUSEION_LLM_ENABLED"
+            ]
+
+        def wrong_secret(documents, pod, web) -> None:
+            environment(web)["MOUSEION_LLM_API_KEY"]["valueFrom"]["secretKeyRef"][
+                "name"
+            ] = "other"
+
+        def wrong_key(documents, pod, web) -> None:
+            environment(web)["MOUSEION_LLM_API_KEY"]["valueFrom"]["secretKeyRef"][
+                "key"
+            ] = "other"
+
+        def no_key(documents, pod, web) -> None:
+            web["env"] = [
+                item
+                for item in web["env"]
+                if item["name"] != "MOUSEION_LLM_API_KEY"
+            ]
+
+        for case, mutate, expected in (
+            ("llm off", llm_off, "MOUSEION_LLM_ENABLED must be true"),
+            ("no LLM flag", no_llm_flag, "MOUSEION_LLM_ENABLED must be true"),
+            (
+                "wrong secret",
+                wrong_secret,
+                "MOUSEION_LLM_API_KEY must come from Secret mouseion-llm key api-key",
+            ),
+            (
+                "wrong key",
+                wrong_key,
+                "MOUSEION_LLM_API_KEY must come from Secret mouseion-llm key api-key",
+            ),
+            (
+                "no key",
+                no_key,
+                "MOUSEION_LLM_API_KEY must come from Secret mouseion-llm key api-key",
+            ),
+        ):
+            with self.subTest(case=case):
+                self.assertIn(expected, self.chart_failures(mutate))
+
     def test_mouseion_quota_rejects_shapes_it_does_not_model(self) -> None:
         def nlp(documents: list) -> dict:
             return documents[1]["spec"]["template"]["spec"]
@@ -2960,14 +3110,15 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     },
                 )
 
-    def test_mouseion_boundary_reads_only_the_two_mouseion_secrets(self) -> None:
+    def test_mouseion_boundary_reads_only_the_three_mouseion_secrets(self) -> None:
         secrets = {
             document["metadata"]["name"]: document
             for document in self.render_component("components/mouseion-boundary")
             if document["kind"] == "ExternalSecret"
         }
         self.assertEqual(
-            set(secrets), {"mouseion-database", "mouseion-object-store"}
+            set(secrets),
+            {"mouseion-database", "mouseion-object-store", "mouseion-llm"},
         )
         for name, key, remote in (
             ("mouseion-database", "password", "mouseion.database.password"),
@@ -2976,6 +3127,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "secret-access-key",
                 "mouseion.object-store.secret-access-key",
             ),
+            ("mouseion-llm", "api-key", "mouseion.llm.api-key"),
         ):
             with self.subTest(secret=name):
                 self.assertEqual(
@@ -3085,6 +3237,19 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
         self.assertIn(
             "ExternalSecret mouseion/mouseion-database differs",
+            "\n".join(self.validator.check_mouseion_inputs(root)),
+        )
+        secrets.write_text(
+            text.replace("mouseion.llm.api-key", "mouseion.llm.other-key"),
+            encoding="utf-8",
+        )
+        self.assertIn(
+            "ExternalSecret mouseion/mouseion-llm differs",
+            "\n".join(self.validator.check_mouseion_inputs(root)),
+        )
+        secrets.write_text(text.rsplit("---\n", 1)[0], encoding="utf-8")
+        self.assertIn(
+            "ExternalSecret mouseion/mouseion-llm must be declared exactly once",
             "\n".join(self.validator.check_mouseion_inputs(root)),
         )
         secrets.write_text(text, encoding="utf-8")

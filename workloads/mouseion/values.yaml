@@ -38,16 +38,16 @@ web:
     secretAccessKeySecretName: mouseion-object-store
     secretAccessKeySecretKey: secret-access-key
   llm:
-    enabled: false
-    model: ""
+    enabled: true
+    model: gpt-5.6-luna
     baseUrl: ""
     timeout: ""
-    reasoningEffort: ""
-    idiomReasoningEffort: ""
-    supportsReasoningEffort: false
+    reasoningEffort: low
+    idiomReasoningEffort: medium
+    supportsReasoningEffort: true
     idiomCardLanguages: ""
-    apiKeySecretName: ""
-    apiKeySecretKey: ""
+    apiKeySecretName: mouseion-llm
+    apiKeySecretKey: api-key
 dictionary:
   image:
     digest: sha256:0e80d9c7d2a07834f3121dbadd3ba275e7261938bab36723aca3925167dfc21f
