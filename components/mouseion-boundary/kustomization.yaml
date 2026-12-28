@@ -12,3 +12,5 @@ resources:
   - web-to-data-services.yaml
   - dns-egress.yaml
   - fqdn-egress.yaml
+  - claims.yaml
+  - external-secrets.yaml
