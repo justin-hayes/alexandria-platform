@@ -2105,6 +2105,16 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "namespaceResourceWhitelist must list exactly",
             ),
             "source": ("sourceRepos", ["*"], "sourceRepos must be exactly"),
+            "non-string source": (
+                "sourceRepos",
+                [*mouseion["spec"]["sourceRepos"], 1],
+                "sourceRepos must be exactly",
+            ),
+            "junk kind entry": (
+                "namespaceResourceWhitelist",
+                [*mouseion["spec"]["namespaceResourceWhitelist"], "*"],
+                "namespaceResourceWhitelist has a malformed entry",
+            ),
             "destination": (
                 "destinations",
                 [{"namespace": "*", "server": "*"}],

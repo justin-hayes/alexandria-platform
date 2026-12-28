@@ -2897,8 +2897,10 @@ def check_argo_graph(root: Path = ROOT) -> list[str]:
 def _mouseion_project_failures(spec: dict) -> list[str]:
     failures: list[str] = []
     sources = spec.get("sourceRepos")
-    if not isinstance(sources, list) or sorted(map(str, sources)) != sorted(
-        MOUSEION_PROJECT_SOURCES
+    if (
+        not isinstance(sources, list)
+        or len(sources) != len(MOUSEION_PROJECT_SOURCES)
+        or not all(source in sources for source in MOUSEION_PROJECT_SOURCES)
     ):
         failures.append(
             "AppProject mouseion sourceRepos must be exactly the platform "
@@ -2912,16 +2914,21 @@ def _mouseion_project_failures(spec: dict) -> list[str]:
     allowed: dict[str, set[tuple[object, object]]] = {}
     for field in ("clusterResourceWhitelist", "namespaceResourceWhitelist"):
         entries = spec.get(field)
-        allowed[field] = {
-            (item.get("group"), item.get("kind"))
-            for item in (entries if isinstance(entries, list) else [])
-            if isinstance(item, dict)
-        }
+        allowed[field] = set()
+        for item in entries if isinstance(entries, list) else []:
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("group"), str)
+                and isinstance(item.get("kind"), str)
+            ):
+                allowed[field].add((item["group"], item["kind"]))
+            else:
+                failures.append(f"AppProject mouseion {field} has a malformed entry")
     for field, permitted in (
         ("clusterResourceWhitelist", set()),
         ("namespaceResourceWhitelist", MOUSEION_PROJECT_KINDS),
     ):
-        for group, kind in sorted(allowed[field] - permitted, key=str):
+        for group, kind in sorted(allowed[field] - permitted):
             failures.append(
                 f"AppProject mouseion {field} must not allow {group}/{kind}"
             )
