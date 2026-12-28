@@ -239,7 +239,8 @@ Applications join the catalog only when built, and unique ascending sync waves
 express their lifecycle order: cert-manager, external-secrets,
 cert-manager-desec-webhook, tailscale-operator, private-dns, gateway,
 tailnet-route, platform-smoke-boundary, platform-smoke, readonly-access, access,
-kubelet-serving-cert-approver, local-path-storage, metrics-server.
+kubelet-serving-cert-approver, local-path-storage, metrics-server,
+mouseion-boundary, mouseion.
 Local resources in
 chart-backed packages carry resource-level `argocd.argoproj.io/sync-wave`
 annotations so they apply after their chart's CRDs and controllers. The
@@ -267,9 +268,9 @@ The `mouseion-boundary` package is a local-only catalog unit using the single
 local Git source `components/mouseion-boundary`, synced in wave 14 by an
 Application in the `platform` project with Argo prune confirmation. It creates
 the `mouseion` Namespace with the WORKLOAD-02 labels (tenancy `workload`,
-workload `mouseion`, lifecycle `admitted`) and restricted Pod Security enforce,
-audit, and warn pinned to `v1.36`, without `alexandria.io/gateway-access`. It
-also declares:
+workload `mouseion`, lifecycle `active`, `alexandria.io/gateway-access: "true"`)
+and restricted Pod Security enforce, audit, and warn pinned to `v1.36`. It also
+declares:
 
 - a `ResourceQuota` with the WORKLOAD-05 aggregates (requests 6 CPU, 12Gi memory
   and 10Gi ephemeral storage; limits 10 CPU, 18Gi and 30Gi) and object ceilings
@@ -332,11 +333,28 @@ matches one or more labels; `*.` would match only one.
 It does not inspect the HTTPS host name, so another host that shares one of
 those addresses, such as behind a CDN, stays reachable at the IP level.
 
-The binding `workloads/mouseion` holds chart values and release metadata, which
-repository checks do not treat as Kubernetes resources. The values map
+The workload folder `workloads/mouseion` holds the chart values, the release
+metadata and the `mouseion` HTTPRoute. Repository checks treat only `values.yaml`
+and `release.yaml` as chart inputs rather than Kubernetes resources, and the
+route carries a nonzero resource sync-wave. The values map
 `postgres.infra.justinhayes.me` to `192.168.0.15` and `s3.infra.justinhayes.me`
 to `192.168.0.16` in the web Pod and name `alexandria-ca`. Repository checks
 require exactly these policies, host aliases and CA name.
+
+The `mouseion` Workload Application runs in the restricted `mouseion` project
+in wave 15, with the same automated sync, prune confirmation and finalizer as
+the other Applications. Its two sources are chart `chart` from
+`ghcr.io/justin-hayes/mouseion` at the exact version in `release.yaml`, with
+`helm.valueFiles: ["$values/workloads/mouseion/values.yaml"]` and release name
+`mouseion`, and the platform repository at `main`, path `workloads/mouseion`
+with `ref: values`. The second source both supplies `$values` and renders the
+folder's `HTTPRoute` `mouseion` for `mouseion.apps.justinhayes.me`, attached to
+Gateway `platform-gateway/shared` and routing all paths to Service
+`mouseion-web` port 8080. The `mouseion` AppProject allows only these sources,
+this destination and the `Service`, `Deployment`, `HTTPRoute` and
+`ExternalSecret` kinds. Repository checks allow a separate values file and
+`ref: values` only for this Application and reject inline values for it, and
+require the chart version to equal the release pin.
 
 `release.yaml` pins the Mouseion release: the chart version and manifest digest,
 the web and NLP image digests, and the dictionary image digest and version.
@@ -353,11 +371,12 @@ host and object store endpoint by their verified names, to give both NLP
 containers a memory request of 3Gi and limit of 5Gi, and to fit the namespace's
 limits and quota.
 
-The render step then pulls the chart without credentials: it reads the manifest
-from the public registry, requires its digest to be the one `release.yaml` pins,
-and renders the chart archive that manifest names, checked against its own
-digest. Helm's registry client and Docker's stored credentials are not used. The
-result must:
+The render step then renders Application `mouseion`'s sources once. It pulls the
+chart without credentials, reads the manifest from the public registry, requires
+its digest to be the one `release.yaml` pins, and renders the chart archive that
+manifest names, checked against its own digest, using the values file the
+Application names. Helm's registry client and Docker's stored credentials are
+not used. The result must:
 
 - hold only `Deployment`s and `Service`s, which is all the chart supplies
   (ADR 0210 section 2); the `AppProject` separately allows the `HTTPRoute` and
@@ -384,10 +403,12 @@ To move to a new release, change `release.yaml`, the dictionary digest in
 in `tests/test_validate_repository.py` in one reviewed change. The test repeats
 the pins on purpose.
 
-Mouseion has no Workload Application while `admitted`. The `mouseion` AppProject
-allows only the platform repository, the public Mouseion chart, the `mouseion`
-namespace and the `Service`, `Deployment`, `HTTPRoute` and `ExternalSecret`
-kinds; repository checks reject any other source, destination or kind.
+The `mouseion` AppProject allows only the platform repository, the public
+Mouseion chart, the `mouseion` namespace and the `Service`, `Deployment`,
+`HTTPRoute` and `ExternalSecret` kinds; repository checks reject any other
+source, destination or kind, a route to another host, any other Application
+with a values file, a `mouseion` Application in another project, and a chart
+version differing from `release.yaml`.
 
 Decommissioning Mouseion follows the WORKLOAD-12 order. Each step is a reviewed
 Git change and is checked before the next one:

@@ -114,10 +114,10 @@ metadata:
   annotations:
     argocd.argoproj.io/sync-options: Prune=confirm
 spec:
-  description: The admitted Mouseion Workload boundary
+  description: The Mouseion Workload boundary
   sourceRepos:
     - https://github.com/justin-hayes/alexandria-platform.git
-    - oci://ghcr.io/justin-hayes/mouseion/chart
+    - ghcr.io/justin-hayes/mouseion
   destinations:
     - namespace: mouseion
       server: https://kubernetes.default.svc
