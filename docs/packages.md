@@ -310,7 +310,7 @@ namespace.
 | web | from the Gateway on TCP 8080 |
 | web | to NLP on TCP 50051 |
 | web | to `192.168.0.15:5432` and `192.168.0.16:443` |
-| web, NLP | to cluster DNS on UDP and TCP 53 |
+| web, NLP | to cluster DNS on UDP and TCP 53, for that Pod's internet hosts only |
 | web | to `raw.githubusercontent.com` and `zenodo.org` on TCP 443 |
 | NLP | to `raw.githubusercontent.com`, `huggingface.co`, `cas-server.xethub.hf.co` and `us.aws.cdn.hf.co` on TCP 443 |
 
@@ -318,6 +318,11 @@ The internet hosts are those of Mouseion's cluster contract (ADR 0210 section 3)
 by exact name; LLM hosts are left out. Hugging Face chooses its storage hosts, so
 a change there is a reviewed policy change. `db01` and `obj01` do not admit the
 Nodes yet, so their firewalls refuse those connections until Mouseion moves.
+
+Cilium's DNS-based FQDN policy enforces those names: each Pod may query only its
+own exact hosts, and may open TCP 443 only to the addresses they resolved to.
+It does not inspect the HTTPS host name, so another host that shares one of
+those addresses, such as behind a CDN, stays reachable at the IP level.
 
 The binding `workloads/mouseion` holds chart values and release metadata, which
 repository checks do not treat as Kubernetes resources. The values map

@@ -236,33 +236,41 @@ def _tcp(port: str) -> list[dict]:
     return [{"ports": [{"port": port, "protocol": "TCP"}]}]
 
 
-MOUSEION_DNS_EGRESS = [
-    {
-        "toEndpoints": [
-            {
-                "matchLabels": {
-                    "k8s:io.kubernetes.pod.namespace": "kube-system",
-                    "k8s-app": "kube-dns",
+def _mouseion_dns_egress(*hosts: str) -> list[dict]:
+    return [
+        {
+            "toEndpoints": [
+                {
+                    "matchLabels": {
+                        "k8s:io.kubernetes.pod.namespace": "kube-system",
+                        "k8s-app": "kube-dns",
+                    }
                 }
-            }
-        ],
-        "toPorts": [
-            {
-                "ports": [
-                    {"port": "53", "protocol": "UDP"},
-                    {"port": "53", "protocol": "TCP"},
-                ],
-                "rules": {"dns": [{"matchPattern": "*"}]},
-            }
-        ],
-    }
-]
+            ],
+            "toPorts": [
+                {
+                    "ports": [
+                        {"port": "53", "protocol": "UDP"},
+                        {"port": "53", "protocol": "TCP"},
+                    ],
+                    "rules": {"dns": [{"matchName": host} for host in hosts]},
+                }
+            ],
+        }
+    ]
 
 
 def _mouseion_fqdn_egress(*hosts: str) -> list[dict]:
     return [{"toFQDNs": [{"matchName": host} for host in hosts], "toPorts": _tcp("443")}]
 
 
+MOUSEION_WEB_HOSTS = ("raw.githubusercontent.com", "zenodo.org")
+MOUSEION_NLP_HOSTS = (
+    "raw.githubusercontent.com",
+    "huggingface.co",
+    "cas-server.xethub.hf.co",
+    "us.aws.cdn.hf.co",
+)
 # Every connection Mouseion may make or accept (ADR 0210 section 3). Cilium
 # selects Pods, so each process's internet hosts go to its Pod.
 MOUSEION_POLICIES = {
@@ -290,24 +298,19 @@ MOUSEION_POLICIES = {
     },
     "allow-web-dns-egress": {
         "endpointSelector": _mouseion_pods("web"),
-        "egress": MOUSEION_DNS_EGRESS,
+        "egress": _mouseion_dns_egress(*MOUSEION_WEB_HOSTS),
     },
     "allow-nlp-dns-egress": {
         "endpointSelector": _mouseion_pods("nlp"),
-        "egress": MOUSEION_DNS_EGRESS,
+        "egress": _mouseion_dns_egress(*MOUSEION_NLP_HOSTS),
     },
     "allow-web-egress-to-classical-hosts": {
         "endpointSelector": _mouseion_pods("web"),
-        "egress": _mouseion_fqdn_egress("raw.githubusercontent.com", "zenodo.org"),
+        "egress": _mouseion_fqdn_egress(*MOUSEION_WEB_HOSTS),
     },
     "allow-nlp-egress-to-model-hosts": {
         "endpointSelector": _mouseion_pods("nlp"),
-        "egress": _mouseion_fqdn_egress(
-            "raw.githubusercontent.com",
-            "huggingface.co",
-            "cas-server.xethub.hf.co",
-            "us.aws.cdn.hf.co",
-        ),
+        "egress": _mouseion_fqdn_egress(*MOUSEION_NLP_HOSTS),
     },
 }
 MOUSEION_HOST_ALIASES = [

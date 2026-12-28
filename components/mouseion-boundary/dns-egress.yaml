@@ -22,7 +22,8 @@ spec:
           # Lets Cilium learn the addresses the toFQDNs rules allow.
           rules:
             dns:
-              - matchPattern: "*"
+              - matchName: raw.githubusercontent.com
+              - matchName: zenodo.org
 ---
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
@@ -48,4 +49,7 @@ spec:
           # Lets Cilium learn the addresses the toFQDNs rules allow.
           rules:
             dns:
-              - matchPattern: "*"
+              - matchName: raw.githubusercontent.com
+              - matchName: huggingface.co
+              - matchName: cas-server.xethub.hf.co
+              - matchName: us.aws.cdn.hf.co

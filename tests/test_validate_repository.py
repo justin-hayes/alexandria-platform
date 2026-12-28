@@ -45,9 +45,9 @@ def _ports(port: str, *protocols: str) -> list[dict]:
     return [{"ports": [{"port": port, "protocol": p} for p in protocols or ("TCP",)]}]
 
 
-def _dns_egress() -> list[dict]:
+def _dns_egress(*hosts: str) -> list[dict]:
     rule = _ports("53", "UDP", "TCP")[0]
-    rule["rules"] = {"dns": [{"matchPattern": "*"}]}
+    rule["rules"] = {"dns": [{"matchName": h} for h in hosts]}
     return [
         {
             "toEndpoints": [
@@ -93,11 +93,16 @@ MOUSEION_ALLOW_POLICIES = {
     },
     "allow-web-dns-egress": {
         "endpointSelector": _mouseion_pods("web"),
-        "egress": _dns_egress(),
+        "egress": _dns_egress("raw.githubusercontent.com", "zenodo.org"),
     },
     "allow-nlp-dns-egress": {
         "endpointSelector": _mouseion_pods("nlp"),
-        "egress": _dns_egress(),
+        "egress": _dns_egress(
+            "raw.githubusercontent.com",
+            "huggingface.co",
+            "cas-server.xethub.hf.co",
+            "us.aws.cdn.hf.co",
+        ),
     },
     "allow-web-egress-to-classical-hosts": {
         "endpointSelector": _mouseion_pods("web"),
@@ -2203,6 +2208,30 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 )
                 joined = "\n".join(self.validator.check_mouseion_bindings(root))
                 self.assertIn(expected, joined)
+
+    def test_mouseion_bindings_policy_requires_exact_dns_names(self) -> None:
+        relative = "components/mouseion-boundary/dns-egress.yaml"
+        web_line = "              - matchName: zenodo.org\n"
+        nlp_line = "              - matchName: huggingface.co\n"
+        cases = (
+            ("web-extra", "web", web_line, web_line + nlp_line),
+            ("web-missing", "web", web_line, ""),
+            ("web-pattern", "web", web_line, '              - matchPattern: "*"\n'),
+            ("nlp-extra", "nlp", nlp_line, nlp_line + web_line),
+            ("nlp-missing", "nlp", nlp_line, ""),
+        )
+        for name, component, old, new in cases:
+            with self.subTest(case=name):
+                root = self.mouseion_bindings_root(name)
+                text = (root / relative).read_text(encoding="utf-8")
+                self.assertEqual(text.count(old), 1)
+                (root / relative).write_text(
+                    text.replace(old, new), encoding="utf-8"
+                )
+                self.assertIn(
+                    f"CiliumNetworkPolicy mouseion/allow-{component}-dns-egress differs",
+                    "\n".join(self.validator.check_mouseion_bindings(root)),
+                )
 
     def test_mouseion_bindings_policy_rejects_misplaced_or_wrong_version_objects(
         self,
