@@ -276,8 +276,31 @@ also declares:
 - a `LimitRange` with the WORKLOAD-06 container defaults (requests
   100m/128Mi/256Mi ephemeral, limits 1 CPU/1Gi/2Gi) and maxima (4 CPU/8Gi/10Gi);
 - a tokenless `mouseion` `ServiceAccount` with no Kubernetes permissions;
-- a `default-deny` `CiliumNetworkPolicy` for both directions, with no
-  allowances.
+- a `default-deny` `CiliumNetworkPolicy` for both directions;
+- the allowances below, selecting Pods by the chart's
+  `app.kubernetes.io/name: mouseion` and `app.kubernetes.io/component` labels;
+- the `alexandria-ca` `ConfigMap`, whose key `ca.crt` holds the public CA from
+  `ansible/files/postgresql-ca.crt` in `alexandria-infra`.
+
+| Pod | Allowed connection |
+| --- | --- |
+| web | from the Gateway on TCP 8080 |
+| web | to NLP on TCP 50051 |
+| web | to `192.168.0.15:5432` and `192.168.0.16:443` |
+| web, NLP | to cluster DNS on UDP and TCP 53 |
+| web | to `raw.githubusercontent.com` and `zenodo.org` on TCP 443 |
+| NLP | to `raw.githubusercontent.com`, `huggingface.co`, `cas-server.xethub.hf.co` and `us.aws.cdn.hf.co` on TCP 443 |
+
+The internet hosts are those of Mouseion's cluster contract (ADR 0210 section 3),
+by exact name; LLM hosts are left out. Hugging Face chooses its storage hosts, so
+a change there is a reviewed policy change. `db01` and `obj01` do not admit the
+Nodes yet, so their firewalls refuse those connections until Mouseion moves.
+
+The binding `workloads/mouseion` holds chart values, which repository checks do
+not treat as Kubernetes resources. It maps `postgres.infra.justinhayes.me` to
+`192.168.0.15` and `s3.infra.justinhayes.me` to `192.168.0.16` in the web Pod
+and names `alexandria-ca`. Repository checks require exactly these policies,
+host aliases and CA name.
 
 Mouseion has no Workload Application while `admitted`. The `mouseion` AppProject
 allows only the platform repository, the public Mouseion chart, the `mouseion`

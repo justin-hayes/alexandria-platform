@@ -20,7 +20,7 @@
     "metrics-server",
     "mouseion-boundary"
   ],
-  "workload_bindings": [],
+  "workload_bindings": ["workloads/mouseion"],
   "applications": [
     {
       "name": "cert-manager",

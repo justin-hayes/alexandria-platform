@@ -6,3 +6,9 @@ resources:
   - limitrange.yaml
   - serviceaccount.yaml
   - default-deny.yaml
+  - alexandria-ca.yaml
+  - allow-gateway-to-web.yaml
+  - web-to-nlp.yaml
+  - web-to-data-services.yaml
+  - dns-egress.yaml
+  - fqdn-egress.yaml

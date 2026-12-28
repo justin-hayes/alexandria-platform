@@ -1,0 +1,51 @@
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-web-dns-egress
+  namespace: mouseion
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: mouseion
+      app.kubernetes.io/component: web
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          # Lets Cilium learn the addresses the toFQDNs rules allow.
+          rules:
+            dns:
+              - matchPattern: "*"
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-nlp-dns-egress
+  namespace: mouseion
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: mouseion
+      app.kubernetes.io/component: nlp
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          # Lets Cilium learn the addresses the toFQDNs rules allow.
+          rules:
+            dns:
+              - matchPattern: "*"

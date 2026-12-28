@@ -1,0 +1,10 @@
+# Chart values for the Mouseion chart; not a Kubernetes resource.
+web:
+  hostAliases:
+    - ip: "192.168.0.15"
+      hostnames:
+        - postgres.infra.justinhayes.me
+    - ip: "192.168.0.16"
+      hostnames:
+        - s3.infra.justinhayes.me
+  caConfigMapName: alexandria-ca

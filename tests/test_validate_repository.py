@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,90 @@ def load_validator():
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _mouseion_pods(component: str) -> dict:
+    return {
+        "matchLabels": {
+            "app.kubernetes.io/name": "mouseion",
+            "app.kubernetes.io/component": component,
+        }
+    }
+
+
+def _ports(port: str, *protocols: str) -> list[dict]:
+    return [{"ports": [{"port": port, "protocol": p} for p in protocols or ("TCP",)]}]
+
+
+def _dns_egress() -> list[dict]:
+    rule = _ports("53", "UDP", "TCP")[0]
+    rule["rules"] = {"dns": [{"matchPattern": "*"}]}
+    return [
+        {
+            "toEndpoints": [
+                {
+                    "matchLabels": {
+                        "k8s:io.kubernetes.pod.namespace": "kube-system",
+                        "k8s-app": "kube-dns",
+                    }
+                }
+            ],
+            "toPorts": [rule],
+        }
+    ]
+
+
+def _fqdn_egress(*hosts: str) -> list[dict]:
+    return [{"toFQDNs": [{"matchName": h} for h in hosts], "toPorts": _ports("443")}]
+
+
+MOUSEION_ALLOW_POLICIES = {
+    "allow-gateway-to-web": {
+        "endpointSelector": _mouseion_pods("web"),
+        "ingress": [{"fromEntities": ["ingress"], "toPorts": _ports("8080")}],
+    },
+    "allow-web-egress-to-nlp": {
+        "endpointSelector": _mouseion_pods("web"),
+        "egress": [
+            {"toEndpoints": [_mouseion_pods("nlp")], "toPorts": _ports("50051")}
+        ],
+    },
+    "allow-nlp-ingress-from-web": {
+        "endpointSelector": _mouseion_pods("nlp"),
+        "ingress": [
+            {"fromEndpoints": [_mouseion_pods("web")], "toPorts": _ports("50051")}
+        ],
+    },
+    "allow-web-egress-to-data-services": {
+        "endpointSelector": _mouseion_pods("web"),
+        "egress": [
+            {"toCIDR": ["192.168.0.15/32"], "toPorts": _ports("5432")},
+            {"toCIDR": ["192.168.0.16/32"], "toPorts": _ports("443")},
+        ],
+    },
+    "allow-web-dns-egress": {
+        "endpointSelector": _mouseion_pods("web"),
+        "egress": _dns_egress(),
+    },
+    "allow-nlp-dns-egress": {
+        "endpointSelector": _mouseion_pods("nlp"),
+        "egress": _dns_egress(),
+    },
+    "allow-web-egress-to-classical-hosts": {
+        "endpointSelector": _mouseion_pods("web"),
+        "egress": _fqdn_egress("raw.githubusercontent.com", "zenodo.org"),
+    },
+    "allow-nlp-egress-to-model-hosts": {
+        "endpointSelector": _mouseion_pods("nlp"),
+        "egress": _fqdn_egress(
+            "raw.githubusercontent.com",
+            "huggingface.co",
+            "cas-server.xethub.hf.co",
+            "us.aws.cdn.hf.co",
+        ),
+    },
+}
+MOUSEION_CA_SHA256 = "d8afb03ddc698b79b2607ed451d2df8297e6dabad818465ca6a45f0c4051c22c"
 
 
 class PlatformRepositoryValidationTests(unittest.TestCase):
@@ -1916,7 +2002,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             (document["kind"], document["metadata"]["name"]): document
             for document in documents
         }
-        self.assertEqual(len(documents), 5)
+        self.assertEqual(len(documents), 14)
         self.assertEqual(
             set(by_kind_name),
             {
@@ -1924,7 +2010,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 ("ResourceQuota", "mouseion"),
                 ("LimitRange", "mouseion"),
                 ("ServiceAccount", "mouseion"),
+                ("ConfigMap", "alexandria-ca"),
                 ("CiliumNetworkPolicy", "default-deny"),
+                *(("CiliumNetworkPolicy", name) for name in MOUSEION_ALLOW_POLICIES),
             },
         )
         namespace = by_kind_name[("Namespace", "mouseion")]
@@ -2005,6 +2093,122 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             by_kind_name[("CiliumNetworkPolicy", "default-deny")]["spec"],
             {"endpointSelector": {}, "ingress": [{}], "egress": [{}]},
         )
+
+    def test_mouseion_boundary_allows_exactly_the_mouseion_connections(self) -> None:
+        policies = {
+            document["metadata"]["name"]: document["spec"]
+            for document in self.render_component("components/mouseion-boundary")
+            if document["kind"] == "CiliumNetworkPolicy"
+        }
+        del policies["default-deny"]
+        self.assertEqual(policies, MOUSEION_ALLOW_POLICIES)
+
+    def test_mouseion_boundary_publishes_the_platform_ca(self) -> None:
+        documents = self.render_component("components/mouseion-boundary")
+        config = next(d for d in documents if d["kind"] == "ConfigMap")
+        self.assertEqual(config["metadata"]["namespace"], "mouseion")
+        self.assertEqual(set(config["data"]), {"ca.crt"})
+        der = ssl.PEM_cert_to_DER_cert(config["data"]["ca.crt"])
+        self.assertEqual(hashlib.sha256(der).hexdigest(), MOUSEION_CA_SHA256)
+
+    def test_mouseion_values_bind_the_host_aliases_and_ca(self) -> None:
+        values = yaml.safe_load(
+            (ROOT / "workloads/mouseion/values.yaml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            values,
+            {
+                "web": {
+                    "hostAliases": [
+                        {
+                            "ip": "192.168.0.15",
+                            "hostnames": ["postgres.infra.justinhayes.me"],
+                        },
+                        {
+                            "ip": "192.168.0.16",
+                            "hostnames": ["s3.infra.justinhayes.me"],
+                        },
+                    ],
+                    "caConfigMapName": "alexandria-ca",
+                }
+            },
+        )
+        catalog = json.loads(
+            (ROOT / "validation/catalog.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(catalog["workload_bindings"], ["workloads/mouseion"])
+
+    def test_mouseion_values_are_chart_inputs_not_kubernetes_resources(self) -> None:
+        target = self.tmp / "workloads/mouseion/values.yaml"
+        target.parent.mkdir(parents=True)
+        target.write_text("web: {}\n", encoding="utf-8")
+        (self.tmp / "validation").mkdir()
+        (self.tmp / "validation/schema-policy.json").write_text(
+            '{"schemas": {}}', encoding="utf-8"
+        )
+        self.assertEqual(self.validator.check_yaml_documents(self.tmp), [])
+        self.assertEqual(self.validator.check_schema_policy(self.tmp), [])
+        elsewhere = self.tmp / "workloads/other/values.yaml"
+        elsewhere.parent.mkdir(parents=True)
+        elsewhere.write_text("web: {}\n", encoding="utf-8")
+        self.assertNotEqual(self.validator.check_yaml_documents(self.tmp), [])
+
+    def mouseion_bindings_root(self, name: str) -> Path:
+        root = self.tmp / name
+        for relative in ("components/mouseion-boundary", "workloads/mouseion"):
+            shutil.copytree(ROOT / relative, root / relative)
+        return root
+
+    def test_mouseion_bindings_policy_passes_for_repository(self) -> None:
+        self.assertEqual(self.validator.check_mouseion_bindings(ROOT), [])
+
+    def test_mouseion_bindings_policy_rejects_extra_and_widened_rules(self) -> None:
+        cases = (
+            (
+                "mouseion-policy-extra.yaml",
+                "components/mouseion-boundary/extra.yaml",
+                "CiliumNetworkPolicy mouseion/allow-web-egress-to-openai is not allowed",
+            ),
+            (
+                "mouseion-policy-broad.yaml",
+                "components/mouseion-boundary/fqdn-egress.yaml",
+                "CiliumNetworkPolicy mouseion/allow-web-egress-to-classical-hosts differs",
+            ),
+            (
+                "mouseion-values-wrong-alias.yaml",
+                "workloads/mouseion/values.yaml",
+                "web.hostAliases must map",
+            ),
+        )
+        for fixture, relative, expected in cases:
+            with self.subTest(fixture=fixture):
+                root = self.mouseion_bindings_root(fixture)
+                (root / relative).write_text(
+                    (FIXTURES / fixture).read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+                joined = "\n".join(self.validator.check_mouseion_bindings(root))
+                self.assertIn(expected, joined)
+
+    def test_mouseion_bindings_policy_rejects_missing_objects_and_names(self) -> None:
+        root = self.mouseion_bindings_root("missing-rule")
+        (root / "components/mouseion-boundary/web-to-nlp.yaml").unlink()
+        (root / "components/mouseion-boundary/alexandria-ca.yaml").unlink()
+        values = root / "workloads/mouseion/values.yaml"
+        values.write_text(
+            values.read_text(encoding="utf-8").replace(
+                "caConfigMapName: alexandria-ca", "caConfigMapName: other"
+            ),
+            encoding="utf-8",
+        )
+        joined = "\n".join(self.validator.check_mouseion_bindings(root))
+        for expected in (
+            "mouseion/allow-web-egress-to-nlp must be declared exactly once",
+            "mouseion/allow-nlp-ingress-from-web must be declared exactly once",
+            "ConfigMap mouseion/alexandria-ca must be declared exactly once",
+            "web.caConfigMapName must be alexandria-ca",
+        ):
+            self.assertIn(expected, joined)
 
     def test_mouseion_boundary_application_is_a_platform_lifecycle_unit(self) -> None:
         application = yaml.safe_load(

@@ -1,0 +1,25 @@
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-web-egress-to-data-services
+  namespace: mouseion
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: mouseion
+      app.kubernetes.io/component: web
+  egress:
+    # db01: PostgreSQL
+    - toCIDR:
+        - 192.168.0.15/32
+      toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP
+    # obj01: object store
+    - toCIDR:
+        - 192.168.0.16/32
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
