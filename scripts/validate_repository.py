@@ -79,6 +79,103 @@ MOUSEION_PROJECT_KINDS = {
     ("gateway.networking.k8s.io", "HTTPRoute"),
     ("external-secrets.io", "ExternalSecret"),
 }
+# Helm values and release metadata for the chart: not Kubernetes resources. The
+# secret and identifier scans still read them.
+CHART_INPUT_DIRECTORIES = ("workloads/mouseion",)
+
+
+def _mouseion_pods(component: str) -> dict:
+    return {
+        "matchLabels": {
+            "app.kubernetes.io/name": "mouseion",
+            "app.kubernetes.io/component": component,
+        }
+    }
+
+
+def _tcp(port: str) -> list[dict]:
+    return [{"ports": [{"port": port, "protocol": "TCP"}]}]
+
+
+MOUSEION_DNS_EGRESS = [
+    {
+        "toEndpoints": [
+            {
+                "matchLabels": {
+                    "k8s:io.kubernetes.pod.namespace": "kube-system",
+                    "k8s-app": "kube-dns",
+                }
+            }
+        ],
+        "toPorts": [
+            {
+                "ports": [
+                    {"port": "53", "protocol": "UDP"},
+                    {"port": "53", "protocol": "TCP"},
+                ],
+                "rules": {"dns": [{"matchPattern": "*"}]},
+            }
+        ],
+    }
+]
+
+
+def _mouseion_fqdn_egress(*hosts: str) -> list[dict]:
+    return [{"toFQDNs": [{"matchName": host} for host in hosts], "toPorts": _tcp("443")}]
+
+
+# Every connection Mouseion may make or accept (ADR 0210 section 3). Cilium
+# selects Pods, so each process's internet hosts go to its Pod.
+MOUSEION_POLICIES = {
+    "default-deny": {"endpointSelector": {}, "ingress": [{}], "egress": [{}]},
+    "allow-gateway-to-web": {
+        "endpointSelector": _mouseion_pods("web"),
+        "ingress": [{"fromEntities": ["ingress"], "toPorts": _tcp("8080")}],
+    },
+    "allow-web-egress-to-nlp": {
+        "endpointSelector": _mouseion_pods("web"),
+        "egress": [{"toEndpoints": [_mouseion_pods("nlp")], "toPorts": _tcp("50051")}],
+    },
+    "allow-nlp-ingress-from-web": {
+        "endpointSelector": _mouseion_pods("nlp"),
+        "ingress": [
+            {"fromEndpoints": [_mouseion_pods("web")], "toPorts": _tcp("50051")}
+        ],
+    },
+    "allow-web-egress-to-data-services": {
+        "endpointSelector": _mouseion_pods("web"),
+        "egress": [
+            {"toCIDR": ["192.168.0.15/32"], "toPorts": _tcp("5432")},
+            {"toCIDR": ["192.168.0.16/32"], "toPorts": _tcp("443")},
+        ],
+    },
+    "allow-web-dns-egress": {
+        "endpointSelector": _mouseion_pods("web"),
+        "egress": MOUSEION_DNS_EGRESS,
+    },
+    "allow-nlp-dns-egress": {
+        "endpointSelector": _mouseion_pods("nlp"),
+        "egress": MOUSEION_DNS_EGRESS,
+    },
+    "allow-web-egress-to-classical-hosts": {
+        "endpointSelector": _mouseion_pods("web"),
+        "egress": _mouseion_fqdn_egress("raw.githubusercontent.com", "zenodo.org"),
+    },
+    "allow-nlp-egress-to-model-hosts": {
+        "endpointSelector": _mouseion_pods("nlp"),
+        "egress": _mouseion_fqdn_egress(
+            "raw.githubusercontent.com",
+            "huggingface.co",
+            "cas-server.xethub.hf.co",
+            "us.aws.cdn.hf.co",
+        ),
+    },
+}
+MOUSEION_HOST_ALIASES = [
+    {"ip": "192.168.0.15", "hostnames": ["postgres.infra.justinhayes.me"]},
+    {"ip": "192.168.0.16", "hostnames": ["s3.infra.justinhayes.me"]},
+]
+MOUSEION_CA_CONFIG_MAP = "alexandria-ca"
 GATEWAY_ADDRESS = "192.168.0.240"
 GATEWAY_HOSTNAME = "*.apps.justinhayes.me"
 GATEWAY_CERTIFICATE_SECRET = "wildcard-apps-tls"
@@ -207,6 +304,10 @@ def yaml_files(root: Path = ROOT) -> Iterable[Path]:
             and ".github/workflows" not in path.as_posix()
         ):
             yield path
+
+
+def _is_chart_input(path: Path, root: Path) -> bool:
+    return path.relative_to(root).parent.as_posix() in CHART_INPUT_DIRECTORIES
 
 
 def load_documents(path: Path) -> list[dict]:
@@ -531,7 +632,7 @@ def check_yaml_documents(root: Path = ROOT) -> list[str]:
         except ValueError as error:
             failures.append(report(path, f"invalid YAML: {error}", root))
             continue
-        if path.name == "kustomization.yaml":
+        if path.name == "kustomization.yaml" or _is_chart_input(path, root):
             continue
         for document in documents:
             if not isinstance(document, dict):
@@ -567,7 +668,7 @@ def check_schema_policy(root: Path = ROOT) -> list[str]:
         return [report(policy_path, f"invalid schema policy: {error}", root)]
     schemas = policy.get("schemas", {})
     for path in yaml_files(root):
-        if path.name == "kustomization.yaml":
+        if path.name == "kustomization.yaml" or _is_chart_input(path, root):
             continue
         for document in load_documents(path):
             if not isinstance(document, dict):
@@ -2965,6 +3066,117 @@ def check_mouseion_project(root: Path = ROOT) -> list[str]:
     ]
 
 
+def check_mouseion_bindings(root: Path = ROOT) -> list[str]:
+    """Mouseion's allowed connections, CA ConfigMap and host aliases."""
+    boundary = root / "components/mouseion-boundary"
+    policies: dict[object, list[tuple[Path, dict]]] = {}
+    config_maps: list[tuple[Path, dict]] = []
+    failures: list[str] = []
+    for path in yaml_files(root):
+        if path.name == "kustomization.yaml":
+            continue
+        try:
+            documents = load_documents(path)
+        except ValueError as error:
+            failures.append(report(path, f"invalid YAML: {error}", root))
+            continue
+        for document in documents:
+            if not isinstance(document, dict):
+                continue
+            metadata = _workload_metadata(document)
+            # An object without a namespace lands in the Application's.
+            if metadata.get("namespace") != "mouseion" and boundary not in path.parents:
+                continue
+            kind = document.get("kind")
+            is_policy = kind == "CiliumNetworkPolicy"
+            is_ca = (
+                kind == "ConfigMap" and metadata.get("name") == MOUSEION_CA_CONFIG_MAP
+            )
+            # Only the boundary Application reconciles these.
+            if (is_policy or is_ca) and boundary not in path.parents:
+                failures.append(
+                    report(
+                        path,
+                        f"{kind} mouseion/{metadata.get('name')} must be in "
+                        "components/mouseion-boundary",
+                        root,
+                    )
+                )
+            if is_policy:
+                policies.setdefault(metadata.get("name"), []).append((path, document))
+            elif is_ca:
+                config_maps.append((path, document))
+    for name, found in policies.items():
+        path, document = found[0]
+        label = f"CiliumNetworkPolicy mouseion/{name}"
+        if name not in MOUSEION_POLICIES:
+            failures.append(report(path, f"{label} is not allowed", root))
+        elif (
+            set(document) != {"apiVersion", "kind", "metadata", "spec"}
+            or document.get("apiVersion") != "cilium.io/v2"
+            or _workload_metadata(document).get("namespace") != "mouseion"
+            or document.get("spec") != MOUSEION_POLICIES[name]
+        ):
+            failures.append(report(path, f"{label} differs from the allowed rules", root))
+    for name in MOUSEION_POLICIES:
+        if len(policies.get(name, [])) != 1:
+            failures.append(
+                report(
+                    boundary,
+                    f"CiliumNetworkPolicy mouseion/{name} must be declared exactly once",
+                    root,
+                )
+            )
+    if len(config_maps) != 1:
+        failures.append(
+            report(
+                boundary,
+                f"ConfigMap mouseion/{MOUSEION_CA_CONFIG_MAP} must be declared exactly once",
+                root,
+            )
+        )
+    else:
+        path, document = config_maps[0]
+        data = document.get("data")
+        certificate = data.get("ca.crt") if isinstance(data, dict) else None
+        if (
+            document.get("apiVersion") != "v1"
+            or not isinstance(data, dict)
+            or set(data) != {"ca.crt"}
+            or "binaryData" in document
+            or not isinstance(certificate, str)
+            or certificate.count("-----BEGIN CERTIFICATE-----") != 1
+        ):
+            failures.append(
+                report(path, "ca.crt must be the only key and hold one certificate", root)
+            )
+    values_path = root / "workloads/mouseion/values.yaml"
+    try:
+        values = load_documents(values_path)
+    except ValueError as error:
+        return failures + [report(values_path, f"invalid YAML: {error}", root)]
+    web = values[0].get("web") if values and isinstance(values[0], dict) else None
+    web = web if isinstance(web, dict) else {}
+    if web.get("hostAliases") != MOUSEION_HOST_ALIASES:
+        failures.append(
+            report(
+                values_path,
+                "web.hostAliases must map 192.168.0.15 to postgres.infra.justinhayes.me "
+                "and 192.168.0.16 to s3.infra.justinhayes.me",
+                root,
+            )
+        )
+    if web.get("caConfigMapName") != MOUSEION_CA_CONFIG_MAP:
+        failures.append(
+            report(
+                values_path,
+                f"web.caConfigMapName must be {MOUSEION_CA_CONFIG_MAP}",
+                root,
+            )
+        )
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -3010,6 +3222,7 @@ def main() -> int:
             + check_prune_confirmation()
             + check_argo_graph()
             + check_mouseion_project()
+            + check_mouseion_bindings()
         )
     else:
         failures = (
@@ -3034,6 +3247,7 @@ def main() -> int:
             + check_prune_confirmation()
             + check_argo_graph()
             + check_mouseion_project()
+            + check_mouseion_bindings()
         )
     for failure in failures:
         print(f"ERROR: {failure}", file=sys.stderr)

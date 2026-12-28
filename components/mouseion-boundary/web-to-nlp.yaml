@@ -1,0 +1,39 @@
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-web-egress-to-nlp
+  namespace: mouseion
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: mouseion
+      app.kubernetes.io/component: web
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            app.kubernetes.io/name: mouseion
+            app.kubernetes.io/component: nlp
+      toPorts:
+        - ports:
+            - port: "50051"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-nlp-ingress-from-web
+  namespace: mouseion
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: mouseion
+      app.kubernetes.io/component: nlp
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            app.kubernetes.io/name: mouseion
+            app.kubernetes.io/component: web
+      toPorts:
+        - ports:
+            - port: "50051"
+              protocol: TCP

@@ -1,0 +1,41 @@
+# Mouseion cluster contract ADR 0210 section 3. A Hugging Face storage host
+# change is a reviewed change here.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-web-egress-to-classical-hosts
+  namespace: mouseion
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: mouseion
+      app.kubernetes.io/component: web
+  egress:
+    - toFQDNs:
+        - matchName: raw.githubusercontent.com
+        - matchPattern: "*.zenodo.org"
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-nlp-egress-to-model-hosts
+  namespace: mouseion
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: mouseion
+      app.kubernetes.io/component: nlp
+  egress:
+    - toFQDNs:
+        - matchName: raw.githubusercontent.com
+        - matchName: huggingface.co
+        - matchName: cas-server.xethub.hf.co
+        - matchName: us.aws.cdn.hf.co
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
