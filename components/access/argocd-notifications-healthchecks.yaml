@@ -1,0 +1,23 @@
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: argocd-notifications-healthchecks
+  namespace: argocd
+spec:
+  refreshInterval: 1h0m0s
+  refreshPolicy: Periodic
+  secretStoreRef:
+    name: bitwarden-platform
+    kind: ClusterSecretStore
+  target:
+    name: argocd-notifications-healthchecks
+    creationPolicy: Owner
+    deletionPolicy: Retain
+    template:
+      metadata:
+        labels:
+          app.kubernetes.io/part-of: argocd
+  data:
+    - secretKey: healthchecks-url
+      remoteRef:
+        key: argocd.notifications.healthchecks_url
