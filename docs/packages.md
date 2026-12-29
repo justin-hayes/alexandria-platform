@@ -152,12 +152,17 @@ listens on UDP 8081, an undeclared port that the default-deny policy rejects,
 and no PersistentVolumeClaims or privileged containers are declared.
 
 `access` declares Argo CD's `HTTPRoute` for `argocd.apps.justinhayes.me`, from
-the shared Gateway's HTTPS listener to Service `argocd-server` port 80, and an
-`ExternalSecret` that creates `argocd/argocd-dex-github` with the GitHub OAuth
-App's `clientID` and `clientSecret`, labelled
-`app.kubernetes.io/part-of: argocd` so Argo CD can read it. The `argocd`
-namespace, its Gateway access label, the sign-in settings, the permissions and
-the network restriction on `argocd-server` belong to `alexandria-infra`.
+the shared Gateway's HTTPS listener to Service `argocd-server` port 80, and
+two `ExternalSecret`s labelled `app.kubernetes.io/part-of: argocd` so Argo CD
+can read them: `argocd/argocd-dex-github` with the GitHub OAuth App's
+`clientID` and `clientSecret`, and
+`argocd/argocd-notifications-healthchecks` with `healthchecks-url` from
+`argocd.notifications.healthchecks_url` in Bitwarden's `alexandria-platform`
+project. The second has its own name because Ansible's Helm release owns
+`argocd-notifications-secret`; Argo CD Notifications reads it once
+`alexandria-infra` configures the webhook service. The `argocd` namespace, its
+Gateway access label, the sign-in settings, the permissions and the network
+restriction on `argocd-server` belong to `alexandria-infra`.
 
 The `kubelet-serving-cert-approver` package is a local-only catalog unit (not a
 chart package) using the single local Git source
