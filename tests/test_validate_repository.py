@@ -127,14 +127,14 @@ MOUSEION_ALLOW_POLICIES = {
 }
 MOUSEION_RELEASE = {
     "chart": {
-        "version": "2.1.0",
-        "digest": "sha256:bc3ed4ed4a6d1d6d5bd43086531ff0eebd60943b03d9b7362d5dcad4712fc0a5",
+        "version": "2.1.1",
+        "digest": "sha256:b0a847f0d9cee60cab485d455f2c63b2585cf92117456877ee3e1276c84de4b2",
     },
     "web": {
-        "digest": "sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707"
+        "digest": "sha256:c5089625c041b0ccbcb49b5681ec964d4016d65541f6ae8af3cf630d57163b28"
     },
     "nlp": {
-        "digest": "sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952"
+        "digest": "sha256:1fb119aafc639e9cfe3c8252e32b220f2083cf17d2ebf63c3007e8b729f4fe5e"
     },
     "dictionary": {
         "version": "14-2026-10-30",
@@ -283,6 +283,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "local-path-storage": 12,
             "metrics-server": 13,
             "mouseion-boundary": 14,
+            "mouseion": 15,
         }
         found: dict[str, int] = {}
         for path in sorted((ROOT / "clusters/homelab/applications").glob("*.yaml")):
@@ -2067,7 +2068,8 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             {
                 "alexandria.io/tenancy": "workload",
                 "alexandria.io/workload": "mouseion",
-                "alexandria.io/lifecycle": "admitted",
+                "alexandria.io/lifecycle": "active",
+                "alexandria.io/gateway-access": "true",
                 "pod-security.kubernetes.io/enforce": "restricted",
                 "pod-security.kubernetes.io/enforce-version": "v1.36",
                 "pod-security.kubernetes.io/audit": "restricted",
@@ -2423,7 +2425,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         nlp = MOUSEION_RELEASE["nlp"]["digest"]
         dictionary = MOUSEION_RELEASE["dictionary"]["digest"]
         for file, old, new, expected in (
-            ("release.yaml", '"2.1.0"', '"^2.1.0"', "chart.version must be exact"),
+            ("release.yaml", '"2.1.1"', '"^2.1.1"', "chart.version must be exact"),
             ("release.yaml", web, "latest", "web.digest must be a sha256 digest"),
             ("release.yaml", "nlp:", "extra: {}\nnlp:", "must hold exactly"),
             (
@@ -2720,7 +2722,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
 
         def tag(documents: list[dict]) -> None:
             web_pod(documents)["containers"][0]["image"] = (
-                "ghcr.io/justin-hayes/mouseion/web:2.1.0"
+                "ghcr.io/justin-hayes/mouseion/web:2.1.1"
             )
 
         def wrong_web_digest(documents: list[dict]) -> None:
@@ -3560,6 +3562,486 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         ):
             self.assertIn(claim, ownership["resource_claims"]["reconciled"])
 
+    def test_mouseion_activation_declares_application_route_and_catalog(
+        self,
+    ) -> None:
+        self.assertEqual(self.validator.check_mouseion_route(ROOT), [])
+        application = yaml.safe_load(
+            (ROOT / "clusters/homelab/applications/mouseion.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(application["metadata"]["name"], "mouseion")
+        self.assertEqual(application["metadata"]["annotations"], {
+            "argocd.argoproj.io/sync-options": "Prune=confirm",
+            "argocd.argoproj.io/sync-wave": "15",
+        })
+        self.assertEqual(application["spec"]["project"], "mouseion")
+        self.assertEqual(
+            application["spec"]["sources"],
+            [
+                {
+                    "repoURL": "oci://ghcr.io/justin-hayes/mouseion/chart",
+                    "path": ".",
+                    "targetRevision": "2.1.1",
+                    "helm": {
+                        "releaseName": "mouseion",
+                        "valueFiles": ["$values/workloads/mouseion/values.yaml"],
+                    },
+                },
+                {
+                    "repoURL": PLATFORM_REPO_URL,
+                    "targetRevision": "main",
+                    "path": "workloads/mouseion",
+                    "ref": "values",
+                },
+            ],
+        )
+        self.assertEqual(
+            application["spec"]["destination"],
+            {
+                "server": "https://kubernetes.default.svc",
+                "namespace": "mouseion",
+            },
+        )
+        catalog = json.loads(
+            (ROOT / "validation/catalog.json").read_text(encoding="utf-8")
+        )
+        mouseion = next(
+            entry for entry in catalog["applications"] if entry["name"] == "mouseion"
+        )
+        self.assertEqual(
+            mouseion,
+            {
+                "name": "mouseion",
+                "path": "workloads/mouseion",
+                "project": "mouseion",
+                "namespace": "mouseion",
+                "wave": 15,
+                "chart": {
+                    "repoURL": "oci://ghcr.io/justin-hayes/mouseion/chart",
+                    "path": ".",
+                    "version": "2.1.1",
+                },
+            },
+        )
+        ownership = json.loads(
+            (ROOT / "validation/ownership.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("mouseion", ownership["reconciled"])
+        for claim in (
+            "argoproj.io/v1alpha1/Application/argocd/mouseion",
+            "gateway.networking.k8s.io/v1/HTTPRoute/mouseion/mouseion",
+        ):
+            self.assertIn(claim, ownership["resource_claims"]["reconciled"])
+        (route,) = self.render_component("workloads/mouseion")
+        self.assertEqual(route["apiVersion"], "gateway.networking.k8s.io/v1")
+        self.assertEqual(route["kind"], "HTTPRoute")
+        self.assertEqual(route["metadata"]["name"], "mouseion")
+        self.assertEqual(route["metadata"]["namespace"], "mouseion")
+        self.assertEqual(
+            route["metadata"]["annotations"],
+            {"argocd.argoproj.io/sync-wave": "0"},
+        )
+        self.assertEqual(
+            self.validator.mouseion_route_backend_failures(
+                [
+                    route,
+                    {
+                        "apiVersion": "v1",
+                        "kind": "Service",
+                        "metadata": {"name": "mouseion-web", "namespace": "mouseion"},
+                    },
+                ]
+            ),
+            [],
+        )
+        self.assertIn(
+            "HTTPRoute mouseion backend Service mouseion-web is not among the "
+            "rendered Services",
+            "\n".join(
+                self.validator.check_rendered_set(
+                    [
+                        route,
+                        {
+                            "apiVersion": "v1",
+                            "kind": "Service",
+                            "metadata": {
+                                "name": "other-web",
+                                "namespace": "mouseion",
+                            },
+                        },
+                    ],
+                    "fixture",
+                    require_prune=False,
+                )
+            ),
+        )
+        self.assertEqual(
+            route["spec"],
+            {
+                "parentRefs": [
+                    {
+                        "group": "gateway.networking.k8s.io",
+                        "kind": "Gateway",
+                        "name": "shared",
+                        "namespace": "platform-gateway",
+                    }
+                ],
+                "hostnames": ["mouseion.apps.justinhayes.me"],
+                "rules": [
+                    {
+                        "backendRefs": [
+                            {
+                                "group": "",
+                                "kind": "Service",
+                                "name": "mouseion-web",
+                                "port": 8080,
+                            }
+                        ]
+                    }
+                ],
+            },
+        )
+        self.assertEqual(
+            self.validator.mouseion_route_document_failures(route), []
+        )
+        for mutation, expected in (
+            (
+                lambda document: document["spec"]["hostnames"].__setitem__(
+                    0, "other.apps.justinhayes.me"
+                ),
+                "HTTPRoute mouseion must serve only mouseion.apps.justinhayes.me",
+            ),
+            (
+                lambda document: document["spec"]["rules"][0]["backendRefs"][0].__setitem__(
+                    "port", 80
+                ),
+                "HTTPRoute mouseion must route all paths to Service "
+                "mouseion/mouseion-web port 8080",
+            ),
+        ):
+            mutated = copy.deepcopy(route)
+            mutation(mutated)
+            joined = "\n".join(
+                self.validator.mouseion_route_document_failures(mutated)
+            )
+            self.assertIn(expected, joined)
+            self.assertIn(
+                expected,
+                "\n".join(
+                    self.validator.check_rendered_documents([mutated], "fixture")
+                ),
+            )
+
+    def test_mouseion_route_is_checked_while_chart_inputs_are_not_resources(
+        self,
+    ) -> None:
+        root = self.tmp / "mouseion-route-checks"
+        mouseion = root / "workloads/mouseion"
+        mouseion.mkdir(parents=True)
+        (mouseion / "values.yaml").write_text("web: {}\n", encoding="utf-8")
+        (mouseion / "release.yaml").write_text("chart: {}\n", encoding="utf-8")
+        (root / "validation").mkdir()
+        (root / "validation/schema-policy.json").write_text(
+            (ROOT / "validation/schema-policy.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        self.assertEqual(self.validator.check_yaml_documents(root), [])
+        self.assertEqual(self.validator.check_schema_policy(root), [])
+        (mouseion / "route.yaml").write_text(
+            "apiVersion: gateway.networking.k8s.io/v1\nkind: HTTPRoute\n",
+            encoding="utf-8",
+        )
+        self.assertIn(
+            "resource must declare metadata.name",
+            "\n".join(self.validator.check_yaml_documents(root)),
+        )
+        self.assertIn(
+            "schema requires metadata.name",
+            "\n".join(self.validator.check_schema_policy(root)),
+        )
+
+    def test_chart_backed_local_resources_stay_out_of_wave_zero_except_mouseion(
+        self,
+    ) -> None:
+        self.assertEqual(self.validator.check_argo_graph(ROOT), [])
+        route = yaml.safe_load(
+            (ROOT / "workloads/mouseion/route.yaml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            route["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"],
+            "0",
+        )
+        application = self.load_fixture("application-multi-source.yaml")
+        root = self.make_root(application)
+        resource = root / "components/certificates/order.yaml"
+        resource.write_text(
+            "apiVersion: v1\n"
+            "kind: ConfigMap\n"
+            "metadata:\n"
+            "  name: order\n"
+            "  namespace: cert-manager\n"
+            "  annotations:\n"
+            '    argocd.argoproj.io/sync-wave: "0"\n'
+            "data: {}\n",
+            encoding="utf-8",
+        )
+        self.assertIn(
+            "cert-manager local resource ConfigMap order sync-wave must not be 0 "
+            "so it orders against chart resources",
+            "\n".join(self.validator.check_argo_graph(root)),
+        )
+
+    def test_mouseion_activation_policy_rejects_route_version_project_and_values_file(
+        self,
+    ) -> None:
+        route_root = self.repository_copy("route-other-host")
+        route = route_root / "workloads/mouseion/route.yaml"
+        route.write_text(
+            route.read_text(encoding="utf-8").replace(
+                "mouseion.apps.justinhayes.me", "other.apps.justinhayes.me"
+            ),
+            encoding="utf-8",
+        )
+        result = self.validate_all(route_root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(
+            result.stderr.count(
+                "HTTPRoute mouseion must serve only mouseion.apps.justinhayes.me"
+            ),
+            1,
+            result.stderr,
+        )
+
+        wave_root = self.repository_copy("route-nonzero-wave")
+        wave_route = wave_root / "workloads/mouseion/route.yaml"
+        wave_route.write_text(
+            wave_route.read_text(encoding="utf-8").replace(
+                'argocd.argoproj.io/sync-wave: "0"',
+                'argocd.argoproj.io/sync-wave: "1"',
+            ),
+            encoding="utf-8",
+        )
+        self.assertIn(
+            "mouseion local resource HTTPRoute mouseion sync-wave must be 0 "
+            "so it applies with the chart and does not wait for NLP",
+            "\n".join(self.validator.check_argo_graph(wave_root)),
+        )
+
+        project_root = self.repository_copy("mouseion-project-platform")
+        application_path = project_root / "clusters/homelab/applications/mouseion.yaml"
+        application_path.write_text(
+            application_path.read_text(encoding="utf-8").replace(
+                "  project: mouseion\n", "  project: platform\n"
+            ),
+            encoding="utf-8",
+        )
+        result = self.validate_all(project_root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("mouseion has an unexpected AppProject", result.stderr)
+        self.assertIn("uses a source outside its AppProject", result.stderr)
+
+        pin_root = self.repository_copy("mouseion-chart-version-pin")
+        application_path = pin_root / "clusters/homelab/applications/mouseion.yaml"
+        application_path.write_text(
+            application_path.read_text(encoding="utf-8").replace(
+                'targetRevision: "2.1.1"', 'targetRevision: "2.1.2"'
+            ),
+            encoding="utf-8",
+        )
+        catalog_path = pin_root / "validation/catalog.json"
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        for entry in catalog["applications"]:
+            if entry.get("name") == "mouseion":
+                entry["chart"]["version"] = "2.1.2"
+        catalog_path.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
+        result = self.validate_all(pin_root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "mouseion chart version must equal the release pin 2.1.1",
+            result.stderr,
+        )
+
+        chart_root = self.repository_copy("mouseion-other-chart")
+        application_path = chart_root / "clusters/homelab/applications/mouseion.yaml"
+        application = yaml.safe_load(application_path.read_text(encoding="utf-8"))
+        application["spec"]["sources"][0][
+            "repoURL"
+        ] = "oci://ghcr.io/justin-hayes/mouseion/other"
+        application_path.write_text(
+            yaml.safe_dump(application, sort_keys=False), encoding="utf-8"
+        )
+        catalog_path = chart_root / "validation/catalog.json"
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        for entry in catalog["applications"]:
+            if entry.get("name") == "mouseion":
+                entry["chart"]["repoURL"] = "oci://ghcr.io/justin-hayes/mouseion/other"
+        catalog_path.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
+        result = self.validate_all(chart_root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "mouseion chart source must use oci://ghcr.io/justin-hayes/mouseion/chart",
+            result.stderr,
+        )
+
+        path_root = self.repository_copy("mouseion-chart-path")
+        application_path = path_root / "clusters/homelab/applications/mouseion.yaml"
+        application = yaml.safe_load(application_path.read_text(encoding="utf-8"))
+        application["spec"]["sources"][0]["path"] = "chart"
+        application_path.write_text(
+            yaml.safe_dump(application, sort_keys=False), encoding="utf-8"
+        )
+        result = self.validate_all(path_root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "mouseion chart source must set path '.'",
+            result.stderr,
+        )
+
+        name_root = self.repository_copy("mouseion-release-name")
+        application_path = name_root / "clusters/homelab/applications/mouseion.yaml"
+        application_path.write_text(
+            application_path.read_text(encoding="utf-8").replace(
+                "        releaseName: mouseion\n",
+                "        releaseName: other\n",
+            ),
+            encoding="utf-8",
+        )
+        result = self.validate_all(name_root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "mouseion helm.releaseName must be mouseion",
+            result.stderr,
+        )
+
+        missing_root = self.repository_copy("mouseion-missing-values-file")
+        application_path = missing_root / "clusters/homelab/applications/mouseion.yaml"
+        application = yaml.safe_load(application_path.read_text(encoding="utf-8"))
+        del application["spec"]["sources"][0]["helm"]["valueFiles"]
+        application_path.write_text(
+            yaml.safe_dump(application, sort_keys=False), encoding="utf-8"
+        )
+        result = self.validate_all(missing_root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "mouseion helm.valueFiles must be exactly "
+            "[$values/workloads/mouseion/values.yaml]",
+            result.stderr,
+        )
+
+        values_root = self.repository_copy("mouseion-inline-values")
+        application_path = values_root / "clusters/homelab/applications/mouseion.yaml"
+        application = yaml.safe_load(application_path.read_text(encoding="utf-8"))
+        chart_source = application["spec"]["sources"][0]
+        chart_source["helm"]["values"] = "web: {}\n"
+        application_path.write_text(
+            yaml.safe_dump(application, sort_keys=False), encoding="utf-8"
+        )
+        result = self.validate_all(values_root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "mouseion must not set helm.values; its values live in the separate values file",
+            result.stderr,
+        )
+
+        path_root = self.repository_copy("mouseion-other-values-file")
+        application_path = path_root / "clusters/homelab/applications/mouseion.yaml"
+        application = yaml.safe_load(application_path.read_text(encoding="utf-8"))
+        application["spec"]["sources"][0]["helm"]["valueFiles"] = [
+            "$values/workloads/mouseion/other.yaml"
+        ]
+        application_path.write_text(
+            yaml.safe_dump(application, sort_keys=False), encoding="utf-8"
+        )
+        result = self.validate_all(path_root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "mouseion helm.valueFiles must be exactly "
+            "[$values/workloads/mouseion/values.yaml]",
+            result.stderr,
+        )
+
+        extra_root = self.repository_copy("second-application-values-file")
+        extra = {
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Application",
+            "metadata": {
+                "name": "extra",
+                "namespace": "argocd",
+                "finalizers": ["resources-finalizer.argocd.argoproj.io"],
+                "annotations": {
+                    "argocd.argoproj.io/sync-options": "Prune=confirm",
+                    "argocd.argoproj.io/sync-wave": "16",
+                },
+            },
+            "spec": {
+                "project": "platform",
+                "sources": [
+                    {
+                        "repoURL": "https://charts.jetstack.io",
+                        "chart": "cert-manager",
+                        "targetRevision": "v1.22.0",
+                        "helm": {
+                            "releaseName": "cert-manager",
+                            "valueFiles": [
+                                "$values/workloads/mouseion/values.yaml"
+                            ],
+                        },
+                    },
+                    {
+                        "repoURL": PLATFORM_REPO_URL,
+                        "targetRevision": "main",
+                        "path": "components/certificates",
+                    },
+                ],
+                "destination": {
+                    "server": "https://kubernetes.default.svc",
+                    "namespace": "cert-manager",
+                },
+                "syncPolicy": {
+                    "automated": {
+                        "allowEmpty": False,
+                        "prune": True,
+                        "selfHeal": True,
+                    },
+                    "syncOptions": ["Prune=confirm"],
+                },
+            },
+        }
+        (extra_root / "clusters/homelab/applications/extra.yaml").write_text(
+            yaml.safe_dump(extra, sort_keys=False), encoding="utf-8"
+        )
+        kustomization = extra_root / "clusters/homelab/kustomization.yaml"
+        kustomization.write_text(
+            kustomization.read_text(encoding="utf-8")
+            + "  - applications/extra.yaml\n",
+            encoding="utf-8",
+        )
+        catalog_path = extra_root / "validation/catalog.json"
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        catalog["applications"].append(
+            {
+                "name": "extra",
+                "path": "components/certificates",
+                "project": "platform",
+                "namespace": "cert-manager",
+                "wave": 16,
+                "chart": {
+                    "repoURL": "https://charts.jetstack.io",
+                    "chart": "cert-manager",
+                    "version": "v1.22.0",
+                },
+            }
+        )
+        catalog_path.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
+        result = self.validate_all(extra_root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "extra Helm option valueFiles is not supported by the renderer",
+            result.stderr,
+        )
+
     def test_mouseion_project_policy_passes_for_repository(self) -> None:
         self.assertEqual(self.validator.check_mouseion_project(ROOT), [])
 
@@ -3606,6 +4088,22 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "namespaceResourceWhitelist must list exactly",
             ),
             "source": ("sourceRepos", ["*"], "sourceRepos must be exactly"),
+            "chart path source": (
+                "sourceRepos",
+                [
+                    PLATFORM_REPO_URL,
+                    "ghcr.io/justin-hayes/mouseion",
+                ],
+                "sourceRepos must be exactly",
+            ),
+            "other chart source": (
+                "sourceRepos",
+                [
+                    PLATFORM_REPO_URL,
+                    "oci://ghcr.io/justin-hayes/mouseion/other",
+                ],
+                "sourceRepos must be exactly",
+            ),
             "non-string source": (
                 "sourceRepos",
                 [*mouseion["spec"]["sourceRepos"], 1],

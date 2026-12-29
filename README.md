@@ -38,7 +38,26 @@ flowchart LR
 | `kubelet-serving-cert-approver` | Approves kubelet serving certificate requests limited to the `kubernetes.io/kubelet-serving` signer. | local source | 11 |
 | `local-path-storage` | Provides the default `local-path` storage class from a directory on each Node. | local source | 12 |
 | `metrics-server` | Supplies Node and Pod CPU and memory figures to `kubectl top`. | local source | 13 |
-| `mouseion-boundary` | Creates the admitted Mouseion namespace, its limits, network policies, CA, cache claims and secrets. | local source | 14 |
+| `mouseion-boundary` | Creates the active Mouseion namespace, with gateway access, limits, network policies, CA, cache claims and secrets. | local source | 14 |
+| `mouseion` | Runs Mouseion from its pinned published chart, one values file and wave-0 route. | `2.1.1` | 15 |
+
+Application `mouseion` is the active Mouseion Workload Application in the
+restricted `mouseion` project (wave 15). Its chart source is the published OCI
+chart `oci://ghcr.io/justin-hayes/mouseion/chart` with `path: .` and no
+separate chart name, at the exact version pinned in
+`workloads/mouseion/release.yaml`, with release name `mouseion`. It reads its
+one values file from the platform source `workloads/mouseion` (`ref: values`)
+and that source renders the wave-0 `HTTPRoute` for
+`mouseion.apps.justinhayes.me` (all paths to Service `mouseion-web` port 8080)
+so the public route applies with the chart instead of waiting for NLP model
+downloads. The `mouseion` AppProject allows only that exact OCI chart URL and
+the platform Git repository; because Argo CD matches `sourceRepos` against
+`repoURL` only, static checks and reviewed Git lock the chart path, release pin,
+release name and values file. Checks reject inline values, another values-file
+path or a separate values file for any other Application, another chart source
+URL, path, version or release name, another route host, a `mouseion`
+Application in another project, and a wave-0 local resource in another
+chart-backed Application.
 
 ## Design rules
 
@@ -57,7 +76,7 @@ flowchart LR
 
 - [`alexandria-platform`](https://github.com/justin-hayes/alexandria-platform) — the Desired-state repository for the Reconciled platform.
 - [`alexandria-infra`](https://github.com/justin-hayes/alexandria-infra) — the Bootstrap substrate and infrastructure-as-code for the homelab.
-- [`mouseion`](https://github.com/justin-hayes/mouseion) — the application the platform is being prepared for.
+- [`mouseion`](https://github.com/justin-hayes/mouseion) — the application the platform runs from its pinned published release.
 
 ## Local validation
 
@@ -129,10 +148,11 @@ allow that exact value (anchored and escaped in the regex), never a path or
 prefix.
 
 `render_sources.py` renders the catalog roots and each Application's actual
-sources (rejecting unsupported Argo source options such as Helm `parameters`,
-`valueFiles`, or source-specific Kustomize options), checks rendered policy and
-duplicate identities, and extracts kubeconform JSON schemas from the pinned
-chart CRDs into `rendered/crd-schemas/`. Gateway API `v1.6.3` and Cilium
+sources (rejecting unsupported Argo source options such as Helm `parameters` or
+source-specific Kustomize options, with the one separate values file that
+Application `mouseion` reads from `workloads/mouseion/values.yaml`), checks
+rendered policy and duplicate identities, and extracts kubeconform JSON schemas
+from the pinned chart CRDs into `rendered/crd-schemas/`. Gateway API `v1.6.3` and Cilium
 `v1.20.6` CRD schemas are committed under `validation/schemas/crd/` and
 verified against their pinned source URLs and SHA-256 digests by
 `scripts/crd_schemas.py --verify`. Kubeconform runs without
@@ -141,12 +161,13 @@ pinned Kubernetes schema commit supplies the standard `CustomResourceDefinition`
 schema, which the standalone-strict bundle omits. `validation/schema-policy.json`
 continues to require exact dotted fields for raw repository YAML.
 
-It also renders the published Mouseion chart with `workloads/mouseion/values.yaml`,
-although no Application deploys it yet. It pulls the chart anonymously and
-renders the archive named by the manifest digest that
-`workloads/mouseion/release.yaml` pins. The render fails when the registry serves
-another digest for that version, or when the result breaks the `mouseion`
-namespace's rules (see [packages](docs/packages.md)).
+Through Application `mouseion`, it pulls the published Mouseion chart
+anonymously and renders the archive named by the manifest digest that
+`workloads/mouseion/release.yaml` pins, using the Application's declared
+release name and the values file that same Application names, alongside the
+local source's route. The render fails when the registry serves another digest
+for that version, or when the result breaks the `mouseion` namespace's rules
+(see [packages](docs/packages.md)).
 
 ## Licence
 

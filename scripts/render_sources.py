@@ -22,12 +22,15 @@ if str(SCRIPT_DIR) not in sys.path:
 from crd_schemas import extract_crd_schemas, write_schemas
 from validate_repository import (
     EXACT_CHART_VERSION,
-    MOUSEION_CHART,
+    MOUSEION_APPLICATION_NAME,
+    MOUSEION_CHART_NAME,
+    MOUSEION_CHART_REPO,
     check_argo_graph,
     check_mouseion_release,
     check_rendered_documents,
     check_rendered_ownership,
     check_rendered_set,
+    is_chart_source,
     load_documents,
     load_mouseion_release,
     mouseion_chart_failures,
@@ -134,12 +137,45 @@ def pinned_chart(
     return archive
 
 
+def value_file_paths(
+    value_files: object, root: Path = ROOT
+) -> list[Path] | None:
+    """Resolve the chart source's value files, with $values at the repo root."""
+    if not isinstance(value_files, list) or not value_files:
+        print(
+            "ERROR: chart source valueFiles must be a non-empty list",
+            file=sys.stderr,
+        )
+        return None
+    paths: list[Path] = []
+    for entry in value_files:
+        if not isinstance(entry, str) or not entry.startswith("$values/"):
+            print(
+                f"ERROR: unsupported Helm value file {entry!r}; only $values/ paths are supported",
+                file=sys.stderr,
+            )
+            return None
+        candidate = (root / entry.removeprefix("$values/")).resolve()
+        if not candidate.is_relative_to(root.resolve()) or not candidate.is_file():
+            print(
+                f"ERROR: Helm value file {entry!r} is missing or outside the repository",
+                file=sys.stderr,
+            )
+            return None
+        paths.append(candidate)
+    return paths
+
+
 def render_mouseion(
     output: Path,
     root: Path = ROOT,
     fetch: Callable[[str, dict], bytes] = anonymous_fetch,
+    *,
+    release_name: str,
+    namespace: str,
+    value_files: list[Path],
 ) -> tuple[Path, list[dict]] | None:
-    """Render the pinned Mouseion chart, which no Application renders yet."""
+    """Render the pinned Mouseion chart once, for its Application."""
     failures = check_mouseion_release(root)
     if failures:
         for failure in failures:
@@ -148,26 +184,34 @@ def render_mouseion(
     chart = load_mouseion_release(root)[0]["chart"]
     try:
         archive = pinned_chart(
-            MOUSEION_CHART, chart["version"], chart["digest"], fetch
+            f"{MOUSEION_CHART_REPO}/{MOUSEION_CHART_NAME}",
+            chart["version"],
+            chart["digest"],
+            fetch,
         )
     except (OSError, ValueError, KeyError) as error:
         print(f"ERROR: cannot pull the Mouseion chart: {error}", file=sys.stderr)
         return None
+    command = [
+        "helm",
+        "template",
+        release_name,
+    ]
     with tempfile.TemporaryDirectory(dir=output) as temp:
         archive_path = Path(temp) / "chart.tgz"
         archive_path.write_bytes(archive)
-        result = subprocess.run(
+        command.extend(
             [
-                "helm",
-                "template",
-                "mouseion",
                 str(archive_path),
                 "--namespace",
-                "mouseion",
+                namespace,
                 "--include-crds",
-                "--values",
-                str(root / "workloads/mouseion/values.yaml"),
-            ],
+            ]
+        )
+        for values_path in value_files:
+            command.extend(["--values", str(values_path)])
+        result = subprocess.run(
+            command,
             capture_output=True,
             text=True,
             check=False,
@@ -178,7 +222,7 @@ def render_mouseion(
             file=sys.stderr,
         )
         return None
-    target = output / "mouseion-chart.yaml"
+    target = output / f"{release_name}-chart.yaml"
     target.write_text(result.stdout, encoding="utf-8")
     status, documents = validate_rendered(target, require_prune=False)
     failures = mouseion_chart_failures(documents, root)
@@ -293,12 +337,13 @@ def main() -> int:
             chart_sources = [
                 source
                 for source in sources
-                if isinstance(source, dict) and "chart" in source
+                if is_chart_source(source, name)
             ]
             local_sources = [
                 source
                 for source in sources
-                if isinstance(source, dict) and "chart" not in source
+                if isinstance(source, dict)
+                and not is_chart_source(source, name)
             ]
             if len(chart_sources) != 1 or len(local_sources) != 1:
                 print(
@@ -361,11 +406,12 @@ def main() -> int:
         repo_url = chart_source.get("repoURL")
         chart = chart_source.get("chart")
         revision = chart_source.get("targetRevision")
+        mouseion = name == MOUSEION_APPLICATION_NAME
+        chart_valid = mouseion or (isinstance(chart, str) and bool(chart))
         if (
             not isinstance(repo_url, str)
             or not repo_url
-            or not isinstance(chart, str)
-            or not chart
+            or not chart_valid
             or not isinstance(revision, str)
             or not EXACT_CHART_VERSION.match(revision)
         ):
@@ -374,11 +420,20 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 2
-        if not isinstance(expected, dict) or (
-            expected.get("repoURL") != repo_url
-            or expected.get("chart") != chart
-            or expected.get("version") != revision
-        ):
+        if mouseion:
+            matches_catalog = (
+                isinstance(expected, dict)
+                and expected.get("repoURL") == repo_url
+                and expected.get("path") == chart_source.get("path")
+                and expected.get("version") == revision
+            )
+        else:
+            matches_catalog = isinstance(expected, dict) and (
+                expected.get("repoURL") == repo_url
+                and expected.get("chart") == chart
+                and expected.get("version") == revision
+            )
+        if not matches_catalog:
             print(
                 f"ERROR: Application {name!r} chart source does not match the catalog",
                 file=sys.stderr,
@@ -404,6 +459,17 @@ def main() -> int:
                 )
                 return 2
             values_text = yaml.safe_dump(helm["valuesObject"])
+        resolved_value_files: list[Path] | None = None
+        if helm.get("valueFiles") is not None:
+            if values_text is not None:
+                print(
+                    f"ERROR: Application {name!r} sets both inline values and valueFiles",
+                    file=sys.stderr,
+                )
+                return 2
+            resolved_value_files = value_file_paths(helm["valueFiles"], ROOT)
+            if resolved_value_files is None:
+                return 2
         destination = spec.get("destination")
         namespace = destination.get("namespace") if isinstance(destination, dict) else None
         if not isinstance(namespace, str) or not namespace:
@@ -412,55 +478,61 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 2
-        command = ["helm", "template", str(release)]
-        if repo_url.startswith("oci://") or "://" not in repo_url:
-            oci_repo = repo_url if repo_url.startswith("oci://") else f"oci://{repo_url}"
-            command.append(f"{oci_repo.rstrip('/')}/{chart}")
+        if name == MOUSEION_APPLICATION_NAME:
+            mouseion = render_mouseion(
+                helm_output,
+                ROOT,
+                anonymous_fetch,
+                release_name=release,
+                namespace=namespace,
+                value_files=resolved_value_files,
+            )
+            if mouseion is None:
+                return 2
+            target, helm_docs = mouseion
         else:
-            command.extend([str(chart), "--repo", repo_url])
-        command.extend(
-            [
-                "--version",
-                revision,
-                "--namespace",
-                namespace,
-                "--include-crds",
-            ]
-        )
-        with tempfile.TemporaryDirectory(dir=output) as temp:
-            if values_text is not None:
-                values_file = Path(temp) / "values.yaml"
-                values_file.write_text(values_text, encoding="utf-8")
-                command.extend(["--values", str(values_file)])
-            result = subprocess.run(command, capture_output=True, text=True, check=False)
-        if result.returncode != 0:
-            print(
-                f"ERROR: helm template failed for {name!r}: {result.stderr.strip()}",
-                file=sys.stderr,
+            command = ["helm", "template", str(release)]
+            if repo_url.startswith("oci://") or "://" not in repo_url:
+                oci_repo = repo_url if repo_url.startswith("oci://") else f"oci://{repo_url}"
+                command.append(f"{oci_repo.rstrip('/')}/{chart}")
+            else:
+                command.extend([str(chart), "--repo", repo_url])
+            command.extend(
+                [
+                    "--version",
+                    revision,
+                    "--namespace",
+                    namespace,
+                    "--include-crds",
+                ]
             )
-            return 2
-        target = helm_output / f"{name}-{chart}.yaml"
-        target.write_text(result.stdout, encoding="utf-8")
-        status, helm_docs = validate_rendered(target, require_prune=False)
-        if status != 0:
-            return 2
-        if not helm_docs:
-            print(
-                f"ERROR: Application {name!r} chart source rendered no resources",
-                file=sys.stderr,
-            )
-            return 2
+            with tempfile.TemporaryDirectory(dir=output) as temp:
+                if values_text is not None:
+                    values_file = Path(temp) / "values.yaml"
+                    values_file.write_text(values_text, encoding="utf-8")
+                    command.extend(["--values", str(values_file)])
+                result = subprocess.run(command, capture_output=True, text=True, check=False)
+            if result.returncode != 0:
+                print(
+                    f"ERROR: helm template failed for {name!r}: {result.stderr.strip()}",
+                    file=sys.stderr,
+                )
+                return 2
+            target = helm_output / f"{name}-{chart}.yaml"
+            target.write_text(result.stdout, encoding="utf-8")
+            status, helm_docs = validate_rendered(target, require_prune=False)
+            if status != 0:
+                return 2
+            if not helm_docs:
+                print(
+                    f"ERROR: Application {name!r} chart source rendered no resources",
+                    file=sys.stderr,
+                )
+                return 2
         crd_schemas.update(extract_crd_schemas(helm_docs))
         all_child_docs.extend(helm_docs)
         rendered.append(target)
         print(target)
-
-    mouseion = render_mouseion(helm_output)
-    if mouseion is None:
-        return 2
-    mouseion_target, mouseion_docs = mouseion
-    rendered.append(mouseion_target)
-    print(mouseion_target)
 
     if not rendered:
         print("ERROR: no sources were rendered", file=sys.stderr)
@@ -468,8 +540,7 @@ def main() -> int:
     if crd_schemas:
         write_schemas(crd_schemas, schema_output)
     failures = check_rendered_set(
-        # With the unreconciled chart, so its objects meet the namespace's checks.
-        all_child_docs + mouseion_docs,
+        all_child_docs,
         "rendered",
         require_prune=False,
         require_gateway=True,
