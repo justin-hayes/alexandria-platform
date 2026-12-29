@@ -230,7 +230,7 @@ express their lifecycle order: cert-manager, external-secrets,
 cert-manager-desec-webhook, tailscale-operator, private-dns, gateway,
 tailnet-route, platform-smoke-boundary, platform-smoke, readonly-access, access,
 kubelet-serving-cert-approver, local-path-storage, metrics-server,
-mouseion-boundary, mouseion.
+mouseion-boundary, mouseion, monitoring.
 Local resources in
 chart-backed packages carry nonzero resource-level
 `argocd.argoproj.io/sync-wave` annotations so they apply after their chart's
@@ -450,3 +450,30 @@ To recover the boundary, revert the faulty commit so that Argo CD syncs the last
 good manifests again; pruning still needs confirmation. See
 `docs/platform/return-to-git.md` and `docs/platform/rollback-or-rebuild.md` in
 `alexandria-infra`.
+
+The `monitoring` package installs `kube-prometheus-stack` chart `96.11.2` from
+`https://prometheus-community.github.io/helm-charts` in wave 16, with release
+name and `fullnameOverride` `monitoring` and the required
+`ServerSideApply=true` sync option. Its local `components/monitoring` source
+declares Namespace `monitoring` with restricted Pod Security and Namespace
+`monitoring-node` with privileged Pod Security, both in resource sync-wave
+`-1` with prune confirmation. Grafana and Alertmanager are disabled. Prometheus
+runs on `node03` with a 20 GiB `ReadWriteOnce` `local-path` claim, 30 days
+retention and a 16GB `retentionSize`, and selects ServiceMonitors, PodMonitors
+and rules without Helm release labels. Node Exporter runs alone in
+`monitoring-node` and exposes host network and process metrics; its Service
+and ServiceMonitor live there too. Prometheus verifies kubelet certificates,
+and the operator's admission webhook certificate comes from cert-manager with
+the chart's hook patch job disabled, so the chart renders no Helm hooks.
+kube-state-metrics collects an explicit list of resources that excludes
+Secrets, leaving only the Prometheus operator's chart ClusterRole with
+cluster-wide Secret access. Metrics for etcd, the scheduler, the controller
+manager and kube-proxy are disabled, while the chart's remaining default
+rules stay unchanged. Prometheus, the operator, kube-state-metrics and Node
+Exporter set CPU and memory requests and memory limits without CPU limits;
+Prometheus requests 250m and 1Gi with a 2Gi memory limit, the operator and
+kube-state-metrics request 50m and 128Mi with a 256Mi memory limit, and Node
+Exporter requests 25m and 32Mi with a 64Mi memory limit. The `monitoring`
+Application owns only the chart resources, the two Namespaces and its catalog
+entry; Alertmanager, Grafana, their Secrets, and the namespace network
+policies are added by later packages.
