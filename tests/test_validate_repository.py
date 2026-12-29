@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import configparser
 import copy
 import hashlib
 import importlib.util
@@ -210,6 +211,20 @@ MONITORING_POLICIES = {
             {
                 "fromEntities": ["kube-apiserver", "remote-node"],
                 "toPorts": [{"ports": [{"port": "10250", "protocol": "TCP"}]}],
+            }
+        ],
+    },
+    ("monitoring", "allow-gateway-to-grafana"): {
+        "endpointSelector": {
+            "matchLabels": {
+                "app.kubernetes.io/name": "grafana",
+                "app.kubernetes.io/instance": "monitoring",
+            }
+        },
+        "ingress": [
+            {
+                "fromEntities": ["ingress"],
+                "toPorts": [{"ports": [{"port": "3000", "protocol": "TCP"}]}],
             }
         ],
     },
@@ -5707,14 +5722,23 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             if document["kind"] == "Namespace"
         }
         self.assertEqual(set(namespaces), {"monitoring", "monitoring-node"})
-        for name, enforce in (
-            ("monitoring", "restricted"),
-            ("monitoring-node", "privileged"),
+        for name, labels in (
+            (
+                "monitoring",
+                {
+                    "alexandria.io/gateway-access": "true",
+                    "pod-security.kubernetes.io/enforce": "restricted",
+                },
+            ),
+            (
+                "monitoring-node",
+                {"pod-security.kubernetes.io/enforce": "privileged"},
+            ),
         ):
             namespace = namespaces[name]
             self.assertEqual(
                 namespace["metadata"]["labels"],
-                {"pod-security.kubernetes.io/enforce": enforce},
+                labels,
             )
             self.assertEqual(
                 namespace["metadata"]["annotations"],
@@ -5819,7 +5843,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 for document in self.render_component("components/monitoring")
                 if document["kind"] == "ExternalSecret"
             ],
-            ["alertmanager-config"],
+            ["alertmanager-config", "grafana-github"],
         )
         rendered, config = self.monitoring_alertmanager_rendered_config()
         self.assertEqual(config["global"], {"resolve_timeout": "5m"})
@@ -5936,6 +5960,90 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 receiver = alertmanager_route_receiver(route, labels)
                 self.assertEqual(receiver, expected)
 
+    def test_monitoring_grafana_oauth_secret_and_route(self) -> None:
+        secret = yaml.safe_load(
+            (ROOT / "components/monitoring/grafana-github.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(secret["kind"], "ExternalSecret")
+        self.assertEqual(secret["metadata"]["name"], "grafana-github")
+        self.assertEqual(secret["metadata"]["namespace"], "monitoring")
+        self.assertEqual(
+            secret["metadata"]["annotations"],
+            {"argocd.argoproj.io/sync-wave": "-1"},
+        )
+        spec = secret["spec"]
+        self.assertEqual(spec["refreshInterval"], "1h0m0s")
+        self.assertEqual(spec["refreshPolicy"], "Periodic")
+        self.assertEqual(
+            spec["secretStoreRef"],
+            {"name": "bitwarden-platform", "kind": "ClusterSecretStore"},
+        )
+        self.assertEqual(
+            spec["target"],
+            {
+                "name": "grafana-github",
+                "creationPolicy": "Owner",
+                "deletionPolicy": "Retain",
+            },
+        )
+        self.assertNotIn("dataFrom", spec)
+        self.assertEqual(
+            {
+                item["secretKey"]: item["remoteRef"]["key"]
+                for item in spec["data"]
+            },
+            {
+                "GF_AUTH_GITHUB_CLIENT_ID": "monitoring.grafana-github.client_id",
+                "GF_AUTH_GITHUB_CLIENT_SECRET": "monitoring.grafana-github.client_secret",
+            },
+        )
+        self.assertEqual(self.validator._check_external_secret(secret), [])
+        self.assertEqual(
+            self.validator.secret_policy_document_failures(secret), []
+        )
+        documents = self.render_component("components/monitoring")
+        routes = [
+            document
+            for document in documents
+            if document["kind"] == "HTTPRoute"
+        ]
+        self.assertEqual(len(routes), 1)
+        route = routes[0]
+        self.assertEqual(route["metadata"]["name"], "grafana")
+        self.assertEqual(route["metadata"]["namespace"], "monitoring")
+        self.assertEqual(
+            route["metadata"]["annotations"],
+            {"argocd.argoproj.io/sync-wave": "1"},
+        )
+        self.assertEqual(
+            route["spec"],
+            {
+                "parentRefs": [
+                    {
+                        "group": "gateway.networking.k8s.io",
+                        "kind": "Gateway",
+                        "name": "shared",
+                        "namespace": "platform-gateway",
+                    }
+                ],
+                "hostnames": ["grafana.apps.justinhayes.me"],
+                "rules": [
+                    {
+                        "backendRefs": [
+                            {
+                                "group": "",
+                                "kind": "Service",
+                                "name": "monitoring-grafana",
+                                "port": 80,
+                            }
+                        ]
+                    }
+                ],
+            },
+        )
+
     def test_monitoring_application_is_catalogued(self) -> None:
         application = yaml.safe_load(
             (ROOT / "clusters/homelab/applications/monitoring.yaml").read_text(
@@ -5976,7 +6084,42 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
         values = yaml.safe_load(chart["helm"]["values"])
         self.assertEqual(values["fullnameOverride"], "monitoring")
-        self.assertIs(values["grafana"]["enabled"], False)
+        self.assertEqual(
+            values["grafana"],
+            {
+                "enabled": True,
+                "persistence": {"enabled": False},
+                "envFromSecret": "grafana-github",
+                "env": {"GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION": "true"},
+                "grafana.ini": {
+                    "server": {
+                        "domain": "grafana.apps.justinhayes.me",
+                        "root_url": "https://grafana.apps.justinhayes.me",
+                    },
+                    "auth": {"disable_login_form": True},
+                    "auth.anonymous": {"enabled": False},
+                    "auth.github": {
+                        "enabled": True,
+                        "allow_sign_up": True,
+                        "role_attribute_path": (
+                            "[id==`1644362`][0] && 'GrafanaAdmin'"
+                        ),
+                        "role_attribute_strict": True,
+                    },
+                },
+                "rbac": {"namespaced": True},
+                "sidecar": {
+                    "dashboards": {"resource": "configmap"},
+                    "datasources": {"resource": "configmap"},
+                },
+                "testFramework": {"enabled": False},
+                "resources": {
+                    "requests": {"cpu": "100m", "memory": "256Mi"},
+                    "limits": {"memory": "512Mi"},
+                },
+            },
+        )
+        self.assertNotIn("admin", values["grafana"])
         self.assertEqual(
             values["alertmanager"],
             {
@@ -6137,20 +6280,117 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 ],
                 "monitoring/monitoring-admission",
             )
+        grafana_config = by_kind_name[("ConfigMap", "monitoring-grafana")]
+        self.assertEqual(
+            set(grafana_config["data"]),
+            {"grafana.ini"},
+        )
+        ini = configparser.ConfigParser(interpolation=None)
+        ini.read_string(grafana_config["data"]["grafana.ini"])
+        self.assertEqual(
+            ini["server"]["domain"],
+            "grafana.apps.justinhayes.me",
+        )
+        self.assertEqual(
+            ini["server"]["root_url"],
+            "https://grafana.apps.justinhayes.me",
+        )
+        self.assertEqual(ini["auth"]["disable_login_form"], "true")
+        self.assertEqual(ini["auth.anonymous"]["enabled"], "false")
+        self.assertEqual(ini["auth.github"]["enabled"], "true")
+        self.assertEqual(ini["auth.github"]["allow_sign_up"], "true")
+        self.assertEqual(ini["auth.github"]["role_attribute_strict"], "true")
+        self.assertEqual(
+            ini["auth.github"]["role_attribute_path"],
+            "[id==`1644362`][0] && 'GrafanaAdmin'",
+        )
+        self.assertNotIn("login", ini["auth.github"]["role_attribute_path"])
+        grafana_deployment = by_kind_name[("Deployment", "monitoring-grafana")]
+        self.assertEqual(grafana_deployment["metadata"]["namespace"], "monitoring")
+        grafana_pod = grafana_deployment["spec"]["template"]["spec"]
+        grafana_containers = {
+            container["name"]: container
+            for container in grafana_pod["containers"]
+        }
+        grafana_container = grafana_containers["grafana"]
+        self.assertEqual(
+            grafana_container["envFrom"],
+            [{"secretRef": {"name": "grafana-github"}}],
+        )
+        grafana_environment = {
+            variable["name"]: variable.get("value")
+            for variable in grafana_container.get("env") or []
+        }
+        self.assertEqual(
+            grafana_environment.get(
+                "GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION"
+            ),
+            "true",
+        )
+        self.assertNotIn("GF_SECURITY_ADMIN_USER", grafana_environment)
+        self.assertNotIn("GF_SECURITY_ADMIN_PASSWORD", grafana_environment)
+        self.assertEqual(
+            grafana_container["resources"],
+            {
+                "requests": {"cpu": "100m", "memory": "256Mi"},
+                "limits": {"memory": "512Mi"},
+            },
+        )
+        self.assertNotIn("cpu", grafana_container["resources"]["limits"])
+        for container in grafana_pod["containers"]:
+            for variable in container.get("env") or []:
+                self.assertNotIn(
+                    "secretKeyRef",
+                    variable.get("valueFrom") or {},
+                    f"{container['name']} reads an admin Secret",
+                )
+        for sidecar in ("grafana-sc-dashboard", "grafana-sc-datasources"):
+            sidecar_environment = {
+                variable["name"]: variable.get("value")
+                for variable in grafana_containers[sidecar].get("env") or []
+            }
+            self.assertEqual(sidecar_environment["RESOURCE"], "configmap")
         self.assertFalse(
             any(
-                (
-                    document["kind"] == "Deployment"
-                    and "grafana"
-                    in document["metadata"]["name"]
-                )
-                or (
-                    document["kind"] == "Service"
-                    and document["metadata"]["name"] == "monitoring-grafana"
-                )
-                for document in documents
-            )
+                "secret" in volume
+                for volume in grafana_pod.get("volumes") or []
+            ),
         )
+        self.assertFalse(
+            any(
+                "persistentVolumeClaim" in volume
+                for volume in grafana_pod.get("volumes") or []
+            ),
+        )
+        grafana_service = by_kind_name[("Service", "monitoring-grafana")]
+        self.assertEqual(grafana_service["metadata"]["namespace"], "monitoring")
+        self.assertIn(80, [port["port"] for port in grafana_service["spec"]["ports"]])
+        grafana_role = by_kind_name[("Role", "monitoring-grafana")]
+        self.assertEqual(grafana_role["metadata"]["namespace"], "monitoring")
+        self.assertEqual(
+            grafana_role["rules"],
+            [
+                {
+                    "apiGroups": [""],
+                    "resources": ["configmaps"],
+                    "verbs": ["get", "watch", "list"],
+                }
+            ],
+        )
+        for document in documents:
+            if document["kind"] == "PersistentVolumeClaim":
+                self.assertNotIn("grafana", document["metadata"]["name"])
+            if document["kind"] == "Secret":
+                self.assertNotIn("grafana", document["metadata"]["name"])
+            if "grafana" in document["metadata"]["name"] and document[
+                "kind"
+            ] in {"Role", "RoleBinding"}:
+                self.assertEqual(document["metadata"]["namespace"], "monitoring")
+            if "grafana" in document["metadata"]["name"]:
+                self.assertNotIn(
+                    document["kind"],
+                    {"ClusterRole", "ClusterRoleBinding"},
+                )
         self.assertNotIn(
             ("Secret", "alertmanager-monitoring-alertmanager"),
             by_kind_name,
