@@ -135,6 +135,40 @@ MOUSEION_ALLOW_POLICIES = {
         ),
     },
 }
+MONITORING_POLICIES = {
+    ("monitoring", "default-deny"): {
+        "endpointSelector": {},
+        "ingress": [{}],
+    },
+    ("monitoring-node", "default-deny"): {
+        "endpointSelector": {},
+        "ingress": [{}],
+    },
+    ("monitoring", "allow-monitoring-internal"): {
+        "endpointSelector": {},
+        "ingress": [
+            {
+                "fromEndpoints": [
+                    {"matchLabels": {"k8s:io.kubernetes.pod.namespace": "monitoring"}}
+                ]
+            }
+        ],
+    },
+    ("monitoring", "allow-apiserver-to-operator"): {
+        "endpointSelector": {
+            "matchLabels": {
+                "app.kubernetes.io/name": "kube-prometheus-stack-prometheus-operator",
+                "app.kubernetes.io/component": "prometheus-operator",
+            }
+        },
+        "ingress": [
+            {
+                "fromEntities": ["kube-apiserver", "remote-node"],
+                "toPorts": [{"ports": [{"port": "10250", "protocol": "TCP"}]}],
+            }
+        ],
+    },
+}
 MOUSEION_RELEASE = {
     "chart": {
         "version": "2.1.1",
@@ -5621,16 +5655,17 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
 
     def test_monitoring_namespaces_declare_pod_security_and_wave(self) -> None:
         documents = self.render_component("components/monitoring")
-        by_kind_name = {
-            (document["kind"], document["metadata"]["name"]): document
+        namespaces = {
+            document["metadata"]["name"]: document
             for document in documents
+            if document["kind"] == "Namespace"
         }
-        self.assertEqual(len(documents), 2)
+        self.assertEqual(set(namespaces), {"monitoring", "monitoring-node"})
         for name, enforce in (
             ("monitoring", "restricted"),
             ("monitoring-node", "privileged"),
         ):
-            namespace = by_kind_name[("Namespace", name)]
+            namespace = namespaces[name]
             self.assertEqual(
                 namespace["metadata"]["labels"],
                 {"pod-security.kubernetes.io/enforce": enforce},
@@ -5642,6 +5677,33 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     "argocd.argoproj.io/sync-wave": "-1",
                 },
             )
+
+    def test_monitoring_network_policies_declare_exact_rules(self) -> None:
+        documents = self.render_component("components/monitoring")
+        policies = [
+            document
+            for document in documents
+            if document["kind"] == "CiliumNetworkPolicy"
+        ]
+        self.assertEqual(
+            sorted(
+                (document["metadata"].get("namespace"), document["metadata"]["name"])
+                for document in policies
+            ),
+            sorted(MONITORING_POLICIES),
+        )
+        for document in policies:
+            key = (
+                document["metadata"].get("namespace"),
+                document["metadata"]["name"],
+            )
+            with self.subTest(policy=key):
+                self.assertEqual(document["spec"], MONITORING_POLICIES[key])
+                self.assertEqual(
+                    document["metadata"].get("annotations"),
+                    {"argocd.argoproj.io/sync-wave": "1"},
+                )
+                self.assertNotIn("egress", document["spec"])
 
     def test_monitoring_application_is_catalogued(self) -> None:
         application = yaml.safe_load(
