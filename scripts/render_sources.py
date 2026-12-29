@@ -31,7 +31,6 @@ from validate_repository import (
     check_rendered_ownership,
     check_rendered_set,
     is_chart_source,
-    load_documents,
     load_mouseion_release,
     mouseion_chart_failures,
     mouseion_project_failures,
@@ -42,6 +41,27 @@ from validate_repository import (
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class ValueSafeLoader(yaml.SafeLoader):
+    """A safe loader that reads a bare `=` as the string it is."""
+
+
+def _construct_value(loader: yaml.SafeLoader, node: yaml.ScalarNode) -> str:
+    return loader.construct_scalar(node)
+
+
+ValueSafeLoader.add_constructor("tag:yaml.org,2002:value", _construct_value)
+
+
+def load_documents(path: Path) -> list[dict]:
+    try:
+        documents = list(
+            yaml.load_all(path.read_text(encoding="utf-8"), Loader=ValueSafeLoader)
+        )
+    except (OSError, yaml.YAMLError) as error:
+        raise ValueError(str(error)) from error
+    return [document for document in documents if document is not None]
 
 
 def validate_rendered(
