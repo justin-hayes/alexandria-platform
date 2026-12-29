@@ -1,0 +1,53 @@
+name: Update Mouseion pins
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: update-mouseion
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      HEAD_BRANCH: automation/mouseion
+    steps:
+      - name: Check out main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Change one comment line in the release pin file
+        run: |
+          sed -i "1s|^# The Mouseion release these values pin; not a Kubernetes resource\.$|# The Mouseion release these values pin; not a Kubernetes resource. Proof run ${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}.|" workloads/mouseion/release.yaml
+          git config user.name "github-actions[bot]"
+          email_local="41898282+github-actions[bot]"
+          email_domain="users.noreply.github.com"
+          git config user.email "${email_local}@${email_domain}"
+          git switch -c "$HEAD_BRANCH"
+          git add workloads/mouseion/release.yaml
+          git commit -m "chore(mouseion): touch release pin comment"
+          git push --force origin "HEAD:refs/heads/$HEAD_BRANCH"
+
+      - name: Open the pull request, start validation and enable auto-merge
+        run: |
+          pr_number="$(gh pr list --head "$HEAD_BRANCH" --base main --state open --json number --jq '.[0].number // ""')"
+          if [ -z "$pr_number" ]; then
+            pr_url="$(gh pr create \
+              --base main \
+              --head "$HEAD_BRANCH" \
+              --title "chore(mouseion): prove the updater pull request merges itself" \
+              --body "Changes one comment line in workloads/mouseion/release.yaml and deploys nothing. Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")"
+            pr_number="${pr_url##*/}"
+          fi
+          gh workflow run validate.yml --ref "$HEAD_BRANCH"
+          gh pr merge "$pr_number" --auto --squash
