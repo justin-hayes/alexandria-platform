@@ -4,7 +4,10 @@ resources:
   - namespace.yaml
   - namespace-node.yaml
   - alertmanager-config.yaml
+  - grafana-github.yaml
+  - grafana-route.yaml
   - default-deny.yaml
   - default-deny-node.yaml
   - allow-monitoring-internal.yaml
   - allow-apiserver-to-operator.yaml
+  - allow-gateway-to-grafana.yaml

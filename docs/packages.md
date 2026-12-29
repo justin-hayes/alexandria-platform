@@ -456,15 +456,23 @@ The `monitoring` package installs `kube-prometheus-stack` chart `96.11.2` from
 `https://prometheus-community.github.io/helm-charts` in wave 16, with release
 name and `fullnameOverride` `monitoring` and the required
 `ServerSideApply=true` sync option. Its local `components/monitoring` source
-declares Namespace `monitoring` with restricted Pod Security and Namespace
-`monitoring-node` with privileged Pod Security, both in resource sync-wave
-`-1` with prune confirmation. Grafana is disabled. Prometheus
+declares Namespace `monitoring` with restricted Pod Security and the
+`alexandria.io/gateway-access: "true"` label, and Namespace `monitoring-node`
+with privileged Pod Security, both in resource sync-wave `-1` with prune
+confirmation. Prometheus
 runs on `node03` with a 20 GiB `ReadWriteOnce` `local-path` claim, 30 days
 retention and a 16GB `retentionSize`, and selects ServiceMonitors, PodMonitors
 and rules without Helm release labels. Alertmanager also runs on `node03`
 with a 1 GiB `ReadWriteOnce` `local-path` claim, uses the existing
 `alertmanager-config` Secret, and requests 25m CPU and 64Mi memory with a
-128Mi memory limit and no CPU limit. Node Exporter runs alone in
+128Mi memory limit and no CPU limit. Grafana runs without a volume, requests
+100m CPU and 256Mi memory with a 512Mi memory limit and no CPU limit, reads its
+GitHub OAuth client ID and secret from Secret `grafana-github` via
+`envFromSecret`, takes its sign-in settings from the chart ConfigMap with the
+GitHub provider enabled, login form and anonymous access off, initial
+administrator creation disabled, and `role_attribute_strict` with the numeric
+user ID role expression, has its role namespaced, reads only ConfigMaps in
+its sidecars, and disables the test framework. Node Exporter runs alone in
 `monitoring-node` and exposes host network and process metrics; its Service
 and ServiceMonitor live there too. Prometheus verifies kubelet certificates,
 and the operator's admission webhook certificate comes from cert-manager with
@@ -473,28 +481,39 @@ kube-state-metrics collects an explicit list of resources that excludes
 Secrets, leaving only the Prometheus operator's chart ClusterRole with
 cluster-wide Secret access. Metrics for etcd, the scheduler, the controller
 manager and kube-proxy are disabled, while the chart's remaining default
-rules stay unchanged. Prometheus, the operator, kube-state-metrics and Node
-Exporter set CPU and memory requests and memory limits without CPU limits;
-Prometheus requests 250m and 1Gi with a 2Gi memory limit, the operator and
-kube-state-metrics request 50m and 128Mi with a 256Mi memory limit, and Node
-Exporter requests 25m and 32Mi with a 64Mi memory limit. Its local
-`components/monitoring` source also declares four `CiliumNetworkPolicy`
+rules stay unchanged. Prometheus, Alertmanager, Grafana, the operator,
+kube-state-metrics and Node Exporter set CPU and memory requests and memory
+limits without CPU limits; Prometheus requests 250m and 1Gi with a 2Gi memory
+limit, the operator and kube-state-metrics request 50m and 128Mi with a 256Mi
+memory limit, and Node Exporter requests 25m and 32Mi with a 64Mi memory
+limit. Its local
+`components/monitoring` source also declares five `CiliumNetworkPolicy`
 resources in resource sync-wave `1`, all denying ingress by default in
 `monitoring` and `monitoring-node` while leaving egress unrestricted: the
 default-deny policies, `allow-monitoring-internal` allowing all ingress from
-Pods in the `monitoring` namespace, and `allow-apiserver-to-operator` allowing
+Pods in the `monitoring` namespace, `allow-apiserver-to-operator` allowing
 the API server and remote Nodes to reach the Prometheus operator webhook on
-TCP 10250. Node Exporter's host-network traffic is not covered by these
-policies. The same local source declares `ExternalSecret alertmanager-config`
-in resource sync-wave `-1`, which materializes Secret `alertmanager-config`
-key `alertmanager.yaml` from Bitwarden keys
-`monitoring.telegram.bot_token`, `monitoring.telegram.chat_id` and
-`monitoring.healthchecks.ping_url` through a Go template. Its Alertmanager
-configuration copies the chart's default `global` and `inhibit_rules`, routes
-`Watchdog` only to the `healthchecks` webhook receiver at the Healthchecks.io
-ping URL every 5 minutes with recovery notifications off, routes `warning` or
-`critical` alerts to the Telegram receiver with recovery notifications enabled,
-and leaves `info` and `InfoInhibitor` unmatched at the root `null` receiver. The `monitoring` Application owns only the chart
-resources, the two Namespaces, the network policies, the Alertmanager
-configuration ExternalSecret and its catalog entry; Grafana and its OAuth
-Secret are added by a later package.
+TCP 10250, and `allow-gateway-to-grafana` allowing the Gateway ingress entity
+to reach Grafana Pods on TCP 3000. Node Exporter's host-network traffic is not
+covered by these policies. The same local source declares
+`ExternalSecret alertmanager-config` in resource sync-wave `-1`, which
+materializes Secret `alertmanager-config` key `alertmanager.yaml` from
+Bitwarden keys `monitoring.telegram.bot_token`,
+`monitoring.telegram.chat_id` and `monitoring.healthchecks.ping_url` through a
+Go template, and `ExternalSecret grafana-github` in resource sync-wave `-1`,
+which materializes Secret `grafana-github` keys
+`GF_AUTH_GITHUB_CLIENT_ID` and `GF_AUTH_GITHUB_CLIENT_SECRET` from Bitwarden
+keys `monitoring.grafana-github.client_id` and
+`monitoring.grafana-github.client_secret`. It also declares `HTTPRoute grafana`
+in resource sync-wave `1` for host `grafana.apps.justinhayes.me`, attached to
+Gateway `platform-gateway/shared`, routing to Service `monitoring-grafana` port
+80. Its Alertmanager configuration copies the chart's default `global` and
+`inhibit_rules`, routes `Watchdog` only to the `healthchecks` webhook receiver
+at the Healthchecks.io ping URL every 5 minutes with recovery notifications
+off, routes `warning` or `critical` alerts to the Telegram receiver with
+recovery notifications enabled, and leaves `info` and `InfoInhibitor`
+unmatched at the root `null` receiver. The `monitoring` Application owns the
+chart resources, the two Namespaces, the network policies, the Alertmanager
+configuration and Grafana OAuth ExternalSecrets, the Grafana route and its
+catalog entry. Grafana is the only routed monitoring component; Prometheus and
+Alertmanager are reached by port-forward.

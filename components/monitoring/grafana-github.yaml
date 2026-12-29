@@ -1,0 +1,24 @@
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: grafana-github
+  namespace: monitoring
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  refreshInterval: 1h0m0s
+  refreshPolicy: Periodic
+  secretStoreRef:
+    name: bitwarden-platform
+    kind: ClusterSecretStore
+  target:
+    name: grafana-github
+    creationPolicy: Owner
+    deletionPolicy: Retain
+  data:
+    - secretKey: GF_AUTH_GITHUB_CLIENT_ID
+      remoteRef:
+        key: monitoring.grafana-github.client_id
+    - secretKey: GF_AUTH_GITHUB_CLIENT_SECRET
+      remoteRef:
+        key: monitoring.grafana-github.client_secret
