@@ -32,6 +32,16 @@ def load_validator():
     return module
 
 
+def load_renderer():
+    spec = importlib.util.spec_from_file_location(
+        "render_sources_under_test", ROOT / "scripts/render_sources.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def _mouseion_pods(component: str) -> dict:
     return {
         "matchLabels": {
@@ -284,6 +294,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "metrics-server": 13,
             "mouseion-boundary": 14,
             "mouseion": 15,
+            "monitoring": 16,
         }
         found: dict[str, int] = {}
         for path in sorted((ROOT / "clusters/homelab/applications").glob("*.yaml")):
@@ -2028,6 +2039,48 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         return [
             document
             for document in yaml.safe_load_all(result.stdout)
+            if document is not None
+        ]
+
+    def render_application_chart(self, name: str) -> list[dict]:
+        application = yaml.safe_load(
+            (
+                ROOT / f"clusters/homelab/applications/{name}.yaml"
+            ).read_text(encoding="utf-8")
+        )
+        chart_source = next(
+            source for source in application["spec"]["sources"] if "chart" in source
+        )
+        command = [
+            "helm",
+            "template",
+            chart_source["helm"]["releaseName"],
+            chart_source["chart"],
+            "--repo",
+            chart_source["repoURL"],
+            "--version",
+            chart_source["targetRevision"],
+            "--namespace",
+            application["spec"]["destination"]["namespace"],
+            "--include-crds",
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            values_path = Path(temp) / "values.yaml"
+            values_path.write_text(chart_source["helm"]["values"], encoding="utf-8")
+            command.extend(["--values", str(values_path)])
+            result = subprocess.run(
+                command,
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return [
+            document
+            for document in yaml.load_all(
+                result.stdout, Loader=load_renderer().ValueSafeLoader
+            )
             if document is not None
         ]
 
@@ -5565,6 +5618,377 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "v1/Namespace//metrics-server",
         ):
             self.assertIn(claim, ownership["resource_claims"]["reconciled"])
+
+    def test_monitoring_namespaces_declare_pod_security_and_wave(self) -> None:
+        documents = self.render_component("components/monitoring")
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        self.assertEqual(len(documents), 2)
+        for name, enforce in (
+            ("monitoring", "restricted"),
+            ("monitoring-node", "privileged"),
+        ):
+            namespace = by_kind_name[("Namespace", name)]
+            self.assertEqual(
+                namespace["metadata"]["labels"],
+                {"pod-security.kubernetes.io/enforce": enforce},
+            )
+            self.assertEqual(
+                namespace["metadata"]["annotations"],
+                {
+                    "argocd.argoproj.io/sync-options": "Prune=confirm",
+                    "argocd.argoproj.io/sync-wave": "-1",
+                },
+            )
+
+    def test_monitoring_application_is_catalogued(self) -> None:
+        application = yaml.safe_load(
+            (ROOT / "clusters/homelab/applications/monitoring.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(application["metadata"]["name"], "monitoring")
+        self.assertEqual(application["metadata"]["namespace"], "argocd")
+        self.assertEqual(
+            application["metadata"]["annotations"],
+            {
+                "argocd.argoproj.io/sync-options": "Prune=confirm",
+                "argocd.argoproj.io/sync-wave": "16",
+            },
+        )
+        self.assertIn(
+            "resources-finalizer.argocd.argoproj.io",
+            application["metadata"]["finalizers"],
+        )
+        self.assertEqual(application["spec"]["project"], "platform")
+        sources = application["spec"]["sources"]
+        self.assertEqual(len(sources), 2)
+        chart = next(source for source in sources if "chart" in source)
+        local = next(source for source in sources if "chart" not in source)
+        self.assertEqual(
+            chart["repoURL"], "https://prometheus-community.github.io/helm-charts"
+        )
+        self.assertEqual(chart["chart"], "kube-prometheus-stack")
+        self.assertEqual(chart["targetRevision"], "96.11.2")
+        self.assertEqual(chart["helm"]["releaseName"], "monitoring")
+        self.assertEqual(
+            local,
+            {
+                "repoURL": PLATFORM_REPO_URL,
+                "targetRevision": "main",
+                "path": "components/monitoring",
+            },
+        )
+        values = yaml.safe_load(chart["helm"]["values"])
+        self.assertEqual(values["fullnameOverride"], "monitoring")
+        self.assertIs(values["grafana"]["enabled"], False)
+        self.assertIs(values["alertmanager"]["enabled"], False)
+        for component in (
+            "kubeControllerManager",
+            "kubeEtcd",
+            "kubeProxy",
+            "kubeScheduler",
+        ):
+            self.assertIs(values[component]["enabled"], False)
+        self.assertNotIn("defaultRules", values)
+        self.assertEqual(
+            application["spec"]["destination"],
+            {
+                "server": "https://kubernetes.default.svc",
+                "namespace": "monitoring",
+            },
+        )
+        self.assertEqual(
+            application["spec"]["syncPolicy"]["automated"],
+            {"allowEmpty": False, "prune": True, "selfHeal": True},
+        )
+        self.assertEqual(
+            set(application["spec"]["syncPolicy"]["syncOptions"]),
+            {"Prune=confirm", "ServerSideApply=true"},
+        )
+        self.assertIn(
+            "applications/monitoring.yaml",
+            yaml.safe_load(
+                (ROOT / "clusters/homelab/kustomization.yaml").read_text(
+                    encoding="utf-8"
+                )
+            )["resources"],
+        )
+        projects = {
+            document["metadata"]["name"]: document["spec"]
+            for document in yaml.safe_load_all(
+                (ROOT / "clusters/homelab/bootstrap/projects.yaml").read_text(
+                    encoding="utf-8"
+                )
+            )
+        }
+        self.assertIn(
+            "https://prometheus-community.github.io/helm-charts",
+            projects["platform"]["sourceRepos"],
+        )
+        for namespace in ("monitoring", "monitoring-node"):
+            destination = {
+                "namespace": namespace,
+                "server": "https://kubernetes.default.svc",
+            }
+            self.assertIn(destination, projects["platform"]["destinations"])
+            self.assertNotIn(destination, projects["mouseion"]["destinations"])
+        for kind in (
+            {"group": "apps", "kind": "DaemonSet"},
+            {"group": "monitoring.coreos.com", "kind": "Prometheus"},
+            {"group": "monitoring.coreos.com", "kind": "PrometheusRule"},
+            {"group": "monitoring.coreos.com", "kind": "ServiceMonitor"},
+        ):
+            self.assertIn(kind, projects["platform"]["namespaceResourceWhitelist"])
+        catalog = json.loads(
+            (ROOT / "validation/catalog.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("monitoring", catalog["lifecycle_units"])
+        self.assertIn(
+            {
+                "name": "monitoring",
+                "path": "components/monitoring",
+                "project": "platform",
+                "namespace": "monitoring",
+                "wave": 16,
+                "chart": {
+                    "repoURL": "https://prometheus-community.github.io/helm-charts",
+                    "chart": "kube-prometheus-stack",
+                    "version": "96.11.2",
+                },
+            },
+            catalog["applications"],
+        )
+        waves = {entry["name"]: entry["wave"] for entry in catalog["applications"]}
+        self.assertGreater(waves["monitoring"], waves["mouseion"])
+        ownership = json.loads(
+            (ROOT / "validation/ownership.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("monitoring", ownership["reconciled"])
+        for claim in (
+            "argoproj.io/v1alpha1/Application/argocd/monitoring",
+            "v1/Namespace//monitoring",
+            "v1/Namespace//monitoring-node",
+        ):
+            self.assertIn(claim, ownership["resource_claims"]["reconciled"])
+
+    def test_monitoring_chart_render_meets_monitoring_requirements(self) -> None:
+        documents = self.render_application_chart("monitoring")
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        for document in documents:
+            self.assertNotIn(document["kind"], {"Job", "CronJob"})
+            annotations = document["metadata"].get("annotations") or {}
+            self.assertFalse(
+                any(
+                    str(key).startswith("helm.sh/hook")
+                    for key in annotations
+                ),
+                f"{document['kind']} {document['metadata']['name']} has a Helm hook",
+            )
+        for kind in ("Role", "ClusterRole"):
+            self.assertNotIn(
+                (kind, "monitoring-admission"),
+                by_kind_name,
+            )
+        self.assertIn(("Certificate", "monitoring-admission"), by_kind_name)
+        self.assertIn(("Issuer", "monitoring-self-signed-issuer"), by_kind_name)
+        self.assertIn(("Issuer", "monitoring-root-issuer"), by_kind_name)
+        for kind in (
+            "MutatingWebhookConfiguration",
+            "ValidatingWebhookConfiguration",
+        ):
+            webhook = by_kind_name[(kind, "monitoring-admission")]
+            self.assertEqual(
+                webhook["metadata"]["annotations"][
+                    "cert-manager.io/inject-ca-from"
+                ],
+                "monitoring/monitoring-admission",
+            )
+        self.assertFalse(
+            any(
+                document["kind"] == "Alertmanager"
+                or (
+                    document["kind"] == "Deployment"
+                    and "grafana"
+                    in document["metadata"]["name"]
+                )
+                or (
+                    document["kind"] == "Service"
+                    and document["metadata"]["name"] == "monitoring-grafana"
+                )
+                for document in documents
+            )
+        )
+        kubelet = by_kind_name[("ServiceMonitor", "monitoring-kubelet")]
+        endpoints = kubelet["spec"]["endpoints"]
+        self.assertTrue(endpoints)
+        for endpoint in endpoints:
+            self.assertIs(
+                endpoint["tlsConfig"]["insecureSkipVerify"],
+                False,
+            )
+        for document in documents:
+            if document["kind"] != "ServiceMonitor":
+                continue
+            for endpoint in document["spec"].get("endpoints", []):
+                tls_config = endpoint.get("tlsConfig") or {}
+                self.assertIsNot(
+                    tls_config.get("insecureSkipVerify"),
+                    True,
+                    f"{document['metadata']['name']} skips kubelet TLS verification",
+                )
+        secret_namers: set[tuple[str, object, str]] = set()
+        for document in documents:
+            if document["kind"] not in {"Role", "ClusterRole"}:
+                continue
+            metadata = document["metadata"]
+            for rule in document.get("rules") or []:
+                if "secrets" in (rule.get("resources") or []):
+                    secret_namers.add(
+                        (
+                            document["kind"],
+                            metadata.get("namespace"),
+                            metadata["name"],
+                        )
+                    )
+        self.assertEqual(
+            secret_namers,
+            {("ClusterRole", None, "monitoring-operator")},
+        )
+        kube_state_metrics_role = by_kind_name[
+            ("ClusterRole", "monitoring-kube-state-metrics")
+        ]
+        self.assertNotIn(
+            "secrets",
+            {
+                resource
+                for rule in kube_state_metrics_role.get("rules") or []
+                for resource in rule.get("resources") or []
+            },
+        )
+        prometheus = by_kind_name[("Prometheus", "monitoring-prometheus")]
+        spec = prometheus["spec"]
+        self.assertEqual(spec["nodeSelector"]["kubernetes.io/hostname"], "node03")
+        self.assertEqual(spec["retention"], "30d")
+        self.assertEqual(spec["retentionSize"], "16GB")
+        volume = spec["storage"]["volumeClaimTemplate"]["spec"]
+        self.assertEqual(volume["accessModes"], ["ReadWriteOnce"])
+        self.assertEqual(volume["storageClassName"], "local-path")
+        self.assertEqual(volume["resources"]["requests"]["storage"], "20Gi")
+        for selector in (
+            "ruleSelector",
+            "serviceMonitorSelector",
+            "podMonitorSelector",
+        ):
+            self.assertEqual(spec[selector], {})
+        prometheus_resources = {
+            "requests": {"cpu": "250m", "memory": "1Gi"},
+            "limits": {"memory": "2Gi"},
+        }
+        self.assertEqual(spec["resources"], prometheus_resources)
+        self.assertNotIn("cpu", spec["resources"]["limits"])
+        for kind, name in (
+            ("Deployment", "monitoring-operator"),
+            ("Deployment", "monitoring-kube-state-metrics"),
+        ):
+            container = by_kind_name[(kind, name)]["spec"]["template"]["spec"][
+                "containers"
+            ][0]
+            self.assertEqual(
+                container["resources"],
+                {
+                    "requests": {"cpu": "50m", "memory": "128Mi"},
+                    "limits": {"memory": "256Mi"},
+                },
+            )
+            self.assertNotIn("cpu", container["resources"]["limits"])
+        node_exporter = by_kind_name[
+            ("DaemonSet", "monitoring-prometheus-node-exporter")
+        ]
+        self.assertEqual(node_exporter["metadata"]["namespace"], "monitoring-node")
+        node_exporter_container = node_exporter["spec"]["template"]["spec"][
+            "containers"
+        ][0]
+        self.assertEqual(
+            node_exporter_container["resources"],
+            {
+                "requests": {"cpu": "25m", "memory": "32Mi"},
+                "limits": {"memory": "64Mi"},
+            },
+        )
+        self.assertNotIn(
+            "cpu", node_exporter_container["resources"]["limits"]
+        )
+        kube_state_metrics = by_kind_name[
+            ("Deployment", "monitoring-kube-state-metrics")
+        ]
+        arguments = kube_state_metrics["spec"]["template"]["spec"]["containers"][0][
+            "args"
+        ]
+        resource_arguments = [
+            argument
+            for argument in arguments
+            if argument.startswith("--resources=")
+        ]
+        self.assertEqual(len(resource_arguments), 1)
+        collectors = resource_arguments[0].removeprefix("--resources=").split(",")
+        self.assertNotIn("secrets", collectors)
+        self.assertEqual(
+            collectors,
+            [
+                "certificatesigningrequests",
+                "configmaps",
+                "cronjobs",
+                "daemonsets",
+                "deployments",
+                "endpointslices",
+                "horizontalpodautoscalers",
+                "ingresses",
+                "jobs",
+                "leases",
+                "limitranges",
+                "mutatingwebhookconfigurations",
+                "namespaces",
+                "networkpolicies",
+                "nodes",
+                "persistentvolumeclaims",
+                "persistentvolumes",
+                "poddisruptionbudgets",
+                "pods",
+                "replicasets",
+                "replicationcontrollers",
+                "resourcequotas",
+                "services",
+                "statefulsets",
+                "storageclasses",
+                "validatingwebhookconfigurations",
+                "volumeattachments",
+            ],
+        )
+        for document in documents:
+            if document["kind"] not in {"ServiceMonitor", "PrometheusRule"}:
+                continue
+            name = document["metadata"]["name"]
+            for disabled in (
+                "etcd",
+                "scheduler",
+                "controller-manager",
+                "kube-proxy",
+            ):
+                self.assertNotIn(disabled, name)
+        self.assertIn(
+            ("PrometheusRule", "monitoring-kube-prometheus-general.rules"),
+            by_kind_name,
+        )
+        self.assertIn(
+            ("PrometheusRule", "monitoring-kubernetes-system-kubelet"),
+            by_kind_name,
+        )
 
     def test_secret_scan_skips_only_explicit_known_bad_fixtures(self) -> None:
         leak_content = "token: " + "abcdefghijklmnopqrstuvwxyz123456\n"

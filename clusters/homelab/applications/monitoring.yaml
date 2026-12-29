@@ -1,0 +1,129 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: monitoring
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=confirm
+    argocd.argoproj.io/sync-wave: "16"
+spec:
+  project: platform
+  sources:
+    - repoURL: https://prometheus-community.github.io/helm-charts
+      chart: kube-prometheus-stack
+      targetRevision: 96.11.2
+      helm:
+        releaseName: monitoring
+        values: |
+          fullnameOverride: monitoring
+          grafana:
+            enabled: false
+          alertmanager:
+            enabled: false
+          prometheus:
+            prometheusSpec:
+              nodeSelector:
+                kubernetes.io/hostname: node03
+              retention: 30d
+              retentionSize: 16GB
+              podMonitorSelectorNilUsesHelmValues: false
+              ruleSelectorNilUsesHelmValues: false
+              serviceMonitorSelectorNilUsesHelmValues: false
+              storageSpec:
+                volumeClaimTemplate:
+                  spec:
+                    accessModes:
+                      - ReadWriteOnce
+                    resources:
+                      requests:
+                        storage: 20Gi
+                    storageClassName: local-path
+              resources:
+                requests:
+                  cpu: 250m
+                  memory: 1Gi
+                limits:
+                  memory: 2Gi
+          kubelet:
+            serviceMonitor:
+              tlsConfig:
+                insecureSkipVerify: false
+          kube-state-metrics:
+            collectors:
+              - certificatesigningrequests
+              - configmaps
+              - cronjobs
+              - daemonsets
+              - deployments
+              - endpointslices
+              - horizontalpodautoscalers
+              - ingresses
+              - jobs
+              - leases
+              - limitranges
+              - mutatingwebhookconfigurations
+              - namespaces
+              - networkpolicies
+              - nodes
+              - persistentvolumeclaims
+              - persistentvolumes
+              - poddisruptionbudgets
+              - pods
+              - replicasets
+              - replicationcontrollers
+              - resourcequotas
+              - services
+              - statefulsets
+              - storageclasses
+              - validatingwebhookconfigurations
+              - volumeattachments
+            resources:
+              requests:
+                cpu: 50m
+                memory: 128Mi
+              limits:
+                memory: 256Mi
+          prometheusOperator:
+            admissionWebhooks:
+              certManager:
+                enabled: true
+              patch:
+                enabled: false
+            resources:
+              requests:
+                cpu: 50m
+                memory: 128Mi
+              limits:
+                memory: 256Mi
+          prometheus-node-exporter:
+            namespaceOverride: monitoring-node
+            resources:
+              requests:
+                cpu: 25m
+                memory: 32Mi
+              limits:
+                memory: 64Mi
+          kubeControllerManager:
+            enabled: false
+          kubeEtcd:
+            enabled: false
+          kubeProxy:
+            enabled: false
+          kubeScheduler:
+            enabled: false
+    - repoURL: https://github.com/justin-hayes/alexandria-platform.git
+      targetRevision: main
+      path: components/monitoring
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      allowEmpty: false
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Prune=confirm
+      - ServerSideApply=true
