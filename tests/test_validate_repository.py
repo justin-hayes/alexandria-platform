@@ -5896,15 +5896,13 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             ],
         )
         self.assertNotIn("templates", config)
-        with tempfile.TemporaryDirectory() as temp:
-            config_path = Path(temp) / "alertmanager.yaml"
-            config_path.write_text(rendered, encoding="utf-8")
-            result = subprocess.run(
-                ["amtool", "check-config", str(config_path)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+        result = subprocess.run(
+            ["amtool", "check-config", "/dev/stdin"],
+            input=rendered,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         self.assertEqual(
             result.returncode,
             0,
