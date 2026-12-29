@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -233,6 +234,31 @@ class ProjectKindTests(unittest.TestCase):
             ],
         )
 
+    def test_networking_cluster_kinds_in_the_namespace_list_fail(self) -> None:
+        for kind in ("IPAddress", "ServiceCIDR"):
+            with self.subTest(kind=kind):
+                projects = {
+                    "platform": self.project(
+                        "platform",
+                        cluster=[],
+                        namespace=[
+                            {"group": "networking.k8s.io", "kind": kind}
+                        ],
+                    )
+                }
+                failures = self.check(
+                    [{"apiVersion": "networking.k8s.io/v1", "kind": kind}],
+                    projects,
+                )
+                self.assertEqual(
+                    failures,
+                    [
+                        f"Application 'demo': group 'networking.k8s.io' kind "
+                        f"'{kind}' is not allowed by AppProject 'platform' "
+                        "clusterResourceWhitelist"
+                    ],
+                )
+
     def test_allowed_kind_in_the_wrong_list_fails(self) -> None:
         cases = (
             (
@@ -337,6 +363,59 @@ class ProjectKindTests(unittest.TestCase):
         self.assertEqual(
             failures,
             ["Application 'demo': AppProject 'absent' is missing"],
+        )
+
+    def test_rendered_application_project_is_judged(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            catalog = Path(temp) / "catalog"
+            shutil.copytree(ROOT / "clusters/homelab", catalog)
+            kustomization = catalog / "kustomization.yaml"
+            kustomization.write_text(
+                kustomization.read_text(encoding="utf-8")
+                + "patches:\n"
+                "  - target:\n"
+                "      kind: Application\n"
+                "      name: monitoring\n"
+                "    patch: |\n"
+                "      - op: replace\n"
+                "        path: /spec/project\n"
+                "        value: absent\n",
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                ["kubectl", "kustomize", str(catalog)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            rendered_path = Path(temp) / "rendered.yaml"
+            rendered_path.write_text(result.stdout, encoding="utf-8")
+            catalog_documents = self.renderer.load_documents(rendered_path)
+        projects = {
+            document["metadata"]["name"]: document
+            for document in catalog_documents
+            if document.get("kind") == "AppProject"
+        }
+        self.assertEqual(
+            self.renderer.rendered_project_kind_failures(
+                catalog_documents,
+                {"monitoring": [{"apiVersion": "v1", "kind": "ConfigMap"}]},
+                projects,
+                {},
+            ),
+            ["Application 'monitoring': AppProject 'absent' is missing"],
+        )
+
+    def test_missing_rendered_application_fails(self) -> None:
+        failures = self.renderer.rendered_project_kind_failures(
+            [],
+            {"demo": [{"apiVersion": "v1", "kind": "Service"}]},
+            {"platform": self.project("platform")},
+            {},
+        )
+        self.assertEqual(
+            failures,
+            ["Application 'demo': rendered Application document is missing"],
         )
 
     def test_crd_scope_is_read_from_the_crd(self) -> None:

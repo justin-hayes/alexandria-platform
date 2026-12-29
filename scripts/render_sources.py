@@ -100,6 +100,7 @@ BUILT_IN_CLUSTER_SCOPED_KINDS = frozenset(
         "CustomResourceDefinition",
         "DeviceClass",
         "FlowSchema",
+        "IPAddress",
         "IngressClass",
         "MutatingAdmissionPolicy",
         "MutatingAdmissionPolicyBinding",
@@ -114,6 +115,8 @@ BUILT_IN_CLUSTER_SCOPED_KINDS = frozenset(
         "RuntimeClass",
         "SelfSubjectAccessReview",
         "SelfSubjectReview",
+        "SelfSubjectRulesReview",
+        "ServiceCIDR",
         "StorageClass",
         "StorageVersion",
         "StorageVersionMigration",
@@ -200,6 +203,36 @@ def project_kind_failures(
             )
         if message not in failures:
             failures.append(message)
+    return failures
+
+
+def rendered_project_kind_failures(
+    catalog_documents: list[dict],
+    rendered_by_application: dict[str, list[dict]],
+    projects: dict[str, dict],
+    crd_scopes: dict[tuple[str, str], str],
+) -> list[str]:
+    """Judge each rendered child Application against the project it declares."""
+    rendered_applications: dict[str, dict] = {}
+    for document in catalog_documents:
+        if not isinstance(document, dict) or document.get("kind") != "Application":
+            continue
+        metadata = document.get("metadata")
+        if isinstance(metadata, dict) and isinstance(metadata.get("name"), str):
+            rendered_applications[metadata["name"]] = document
+    failures: list[str] = []
+    for name, application_documents in rendered_by_application.items():
+        application = rendered_applications.get(name)
+        if not isinstance(application, dict):
+            failures.append(
+                f"Application {name!r}: rendered Application document is missing"
+            )
+            continue
+        failures.extend(
+            project_kind_failures(
+                name, application, application_documents, projects, crd_scopes
+            )
+        )
     return failures
 
 
@@ -732,16 +765,9 @@ def main() -> int:
     crd_scopes.update(
         extract_crd_scopes(all_catalog_docs + all_child_docs)
     )
-    failures: list[str] = []
-    for name, application_documents in rendered_by_application.items():
-        application = documents.get(name)
-        if not isinstance(application, dict):
-            continue
-        failures.extend(
-            project_kind_failures(
-                name, application, application_documents, projects, crd_scopes
-            )
-        )
+    failures: list[str] = rendered_project_kind_failures(
+        all_catalog_docs, rendered_by_application, projects, crd_scopes
+    )
     failures.extend(
         check_rendered_set(
             all_child_docs,
