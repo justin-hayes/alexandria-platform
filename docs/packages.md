@@ -488,12 +488,13 @@ TCP 10250. Node Exporter's host-network traffic is not covered by these
 policies. The same local source declares `ExternalSecret alertmanager-config`
 in resource sync-wave `-1`, which materializes Secret `alertmanager-config`
 key `alertmanager.yaml` from Bitwarden keys
-`monitoring.telegram.bot_token` and `monitoring.telegram.chat_id` through a Go
-template. Its Alertmanager configuration copies the chart's default `global`
-and `inhibit_rules`, routes `Watchdog` to the empty `null` receiver and
-`warning` or `critical` alerts to the Telegram receiver with recovery
-notifications enabled, and leaves `info` and `InfoInhibitor` unmatched at the
-root `null` receiver. The `monitoring` Application owns only the chart
+`monitoring.telegram.bot_token`, `monitoring.telegram.chat_id` and
+`monitoring.healthchecks.ping_url` through a Go template. Its Alertmanager
+configuration copies the chart's default `global` and `inhibit_rules`, routes
+`Watchdog` only to the `healthchecks` webhook receiver at the Healthchecks.io
+ping URL every 5 minutes with recovery notifications off, routes `warning` or
+`critical` alerts to the Telegram receiver with recovery notifications enabled,
+and leaves `info` and `InfoInhibitor` unmatched at the root `null` receiver. The `monitoring` Application owns only the chart
 resources, the two Namespaces, the network policies, the Alertmanager
 configuration ExternalSecret and its catalog entry; Grafana and its OAuth
 Secret are added by a later package.

@@ -5766,6 +5766,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             {
                 "telegram_bot_token": "dummy-bot-token",
                 "telegram_chat_id": "99999",
+                "healthchecks_ping_url": "https://hc-ping.com/00000000-0000-0000-0000-000000000000",
             },
         )
         return rendered, yaml.safe_load(rendered)
@@ -5805,6 +5806,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             {
                 "telegram_bot_token": "monitoring.telegram.bot_token",
                 "telegram_chat_id": "monitoring.telegram.chat_id",
+                "healthchecks_ping_url": "monitoring.healthchecks.ping_url",
             },
         )
         self.assertEqual(self.validator._check_external_secret(secret), [])
@@ -5858,6 +5860,15 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                         }
                     ],
                 },
+                {
+                    "name": "healthchecks",
+                    "webhook_configs": [
+                        {
+                            "url": "https://hc-ping.com/00000000-0000-0000-0000-000000000000",
+                            "send_resolved": False,
+                        }
+                    ],
+                },
             ],
         )
         self.assertNotIn("templates", config)
@@ -5890,7 +5901,8 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             route["routes"],
             [
                 {
-                    "receiver": "null",
+                    "receiver": "healthchecks",
+                    "repeat_interval": "5m",
                     "matchers": ['alertname = "Watchdog"'],
                 },
                 {
@@ -5899,6 +5911,8 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 },
             ],
         )
+        self.assertEqual(route["routes"][0]["repeat_interval"], "5m")
+        self.assertIs(config["receivers"][2]["webhook_configs"][0]["send_resolved"], False)
         cases = (
             ("critical", {"severity": "critical"}, "telegram"),
             ("warning", {"severity": "warning"}, "telegram"),
@@ -5909,11 +5923,11 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "null",
             ),
             ("InfoInhibitor without severity", {"alertname": "InfoInhibitor"}, "null"),
-            ("Watchdog", {"alertname": "Watchdog"}, "null"),
+            ("Watchdog", {"alertname": "Watchdog"}, "healthchecks"),
             (
                 "Watchdog with critical severity",
                 {"alertname": "Watchdog", "severity": "critical"},
-                "null",
+                "healthchecks",
             ),
             ("no labels", {}, "null"),
         )
