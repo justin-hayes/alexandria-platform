@@ -57,7 +57,7 @@ Bitwarden keys `tailscale.operator-oauth.client_id` and
 `tailscale.operator-oauth.client_secret`. The Namespace carries
 `pod-security.kubernetes.io/enforce: privileged` because the Tailscale proxies
 run privileged Pods: Talos enforces the `baseline` policy in a namespace
-without the label, while on k3s the label changes nothing. Rendered output
+without the label. Rendered output
 checks forbid Tailscale `Ingress` resources and OAuth credential Secrets or
 values, and require any `Connector` to advertise only `192.168.0.240/32`;
 private DNS is delivered by the `private-dns` package.
@@ -175,16 +175,15 @@ rule approves the signer `kubernetes.io/kubelet-serving`, which repository
 checks require for any role that may approve signers. The upstream events
 ClusterRole and its RoleBinding in `default` are left out so the `platform`
 project needs no access to `default`, and the upstream metrics Service is left
-out because nothing reads it. On k3s the package has nothing to approve; on
-Talos it approves the kubelet serving certificates that let Metrics Server
-verify each Node. Recovery: the Deployment is stateless and Git is its source
+out because nothing reads it. The package approves the kubelet serving
+certificates that let Metrics Server verify each Node. Recovery: the Deployment
+is stateless and Git is its source
 of truth. To restore an unavailable approver, re-sync or recreate its Argo CD
 Application `kubelet-serving-cert-approver` from Git; when a replica runs it
 revisits pending `kubernetes.io/kubelet-serving` CertificateSigningRequests
 allowed by its ClusterRole. If the approver cannot approve, stop and do not
 turn kubelet verification off in Metrics Server or pass a forbidden insecure
-flag; roll back the Application and restore it from Git. On k3s the approver
-has nothing to approve, so its absence does not block Metrics Server.
+flag; roll back the Application and restore it from Git.
 
 The `local-path-storage` package is a local-only catalog unit (not a chart
 package) using the single local Git source `components/local-path-storage`.
@@ -198,15 +197,11 @@ ConfigMap and Deployment. Every Node uses the data directory
 `docker.io/rancher/local-path-provisioner:v0.0.39@sha256:1032cd465cdc5be1a30ac0516d19faa853effcb8affba6b5a3d9c71779dc54a7`;
 helper Pods run
 `docker.io/library/busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028`.
-k3s runs with `--disable=local-storage`, so this package is the only owner of the
-`local-path` class. Repository checks on local files and rendered output reject
-a second default StorageClass, and any default other than `local-path` with
-provisioner `rancher.io/local-path`. Deleting the package deletes the
-provisioner but not the data directories, so check that no volume is left
-first. Removal takes two pull requests: Argo CD does not delete a resource whose
-kind the `platform` project no longer permits, so the project keeps
-`StorageClass` until the class is gone. The steps are in `alexandria-infra`,
-`docs/platform/rollback-or-rebuild.md`.
+This package is the only owner of the `local-path` class. Repository checks on
+local files and rendered output reject a second default StorageClass, and any
+default other than `local-path` with provisioner `rancher.io/local-path`.
+Deleting the package deletes the provisioner but not the data directories, so
+check that no volume is left first.
 
 The `metrics-server` package is a local-only catalog unit (not a chart package)
 using the single local Git source `components/metrics-server`. Based on the
@@ -224,14 +219,9 @@ with the upstream arguments unchanged (`--cert-dir=/tmp`, `--secure-port=10250`,
 kubelet certificates. Repository checks forbid the `--kubelet-insecure-tls` and
 `--deprecated-kubelet-completely-insecure` container arguments with or without
 a value on local files and rendered output, so kubelet certificate verification
-stays on. k3s runs with `--disable=metrics-server`, so this package is the only
-owner of the `APIService`. The package holds no state: to recover it, restore
-the Application `metrics-server` from Git. Without it, only `kubectl top` and the
-`metrics` readiness gate stop working. Removal takes two pull requests: Argo CD
-refuses to confirm the deletion of an Application whose destination the
-`platform` project no longer permits, so the project keeps the destination until
-the package is gone. The steps are in `alexandria-infra`,
-`docs/platform/rollback-or-rebuild.md`.
+stays on. This package is the only owner of the `APIService`. The package holds
+no state: to recover it, restore the Application `metrics-server` from Git.
+Without it, only `kubectl top` and the `metrics` readiness gate stop working.
 
 The catalog deliberately has no ApplicationSet, directory generator, recursive
 hierarchy, speculative environment overlay, or mutable package reference.
