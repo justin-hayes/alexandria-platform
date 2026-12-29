@@ -4953,11 +4953,13 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertEqual(application["spec"]["source"]["path"], "components/access")
         self.assertEqual(application["spec"]["destination"]["namespace"], "argocd")
 
-        route, secret = sorted(
-            self.render_component("components/access"),
-            key=lambda document: document["kind"] != "HTTPRoute",
-        )
-        self.assertEqual(route["kind"], "HTTPRoute")
+        documents = self.render_component("components/access")
+        self.assertEqual(len(documents), 3)
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        route = by_kind_name[("HTTPRoute", "argocd-server")]
         self.assertEqual(route["metadata"]["namespace"], "argocd")
         self.assertEqual(
             route["spec"],
@@ -4985,24 +4987,51 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 ],
             },
         )
-        self.assertEqual(secret["kind"], "ExternalSecret")
-        self.assertEqual(secret["metadata"]["namespace"], "argocd")
-        self.assertEqual(secret["spec"]["target"]["name"], "argocd-dex-github")
-        self.assertEqual(
-            secret["spec"]["target"]["template"]["metadata"]["labels"],
-            {"app.kubernetes.io/part-of": "argocd"},
-        )
-        self.assertEqual(
-            {
-                item["secretKey"]: item["remoteRef"]["key"]
-                for item in secret["spec"]["data"]
-            },
-            {
-                "clientID": "argocd.dex-github.client_id",
-                "clientSecret": "argocd.dex-github.client_secret",
-            },
-        )
-        self.assertEqual(self.validator._check_external_secret(secret), [])
+        for name, data in (
+            (
+                "argocd-dex-github",
+                {
+                    "clientID": "argocd.dex-github.client_id",
+                    "clientSecret": "argocd.dex-github.client_secret",
+                },
+            ),
+            (
+                "argocd-notifications-healthchecks",
+                {"healthchecks-url": "argocd.notifications.healthchecks_url"},
+            ),
+        ):
+            with self.subTest(name=name):
+                secret = by_kind_name[("ExternalSecret", name)]
+                self.assertEqual(secret["apiVersion"], "external-secrets.io/v1")
+                self.assertEqual(secret["metadata"]["namespace"], "argocd")
+                self.assertEqual(
+                    secret["spec"]["secretStoreRef"],
+                    {
+                        "name": "bitwarden-platform",
+                        "kind": "ClusterSecretStore",
+                    },
+                )
+                self.assertEqual(secret["spec"]["refreshInterval"], "1h0m0s")
+                self.assertEqual(secret["spec"]["refreshPolicy"], "Periodic")
+                self.assertEqual(secret["spec"]["target"]["name"], name)
+                self.assertEqual(
+                    secret["spec"]["target"]["creationPolicy"], "Owner"
+                )
+                self.assertEqual(
+                    secret["spec"]["target"]["deletionPolicy"], "Retain"
+                )
+                self.assertEqual(
+                    secret["spec"]["target"]["template"]["metadata"]["labels"],
+                    {"app.kubernetes.io/part-of": "argocd"},
+                )
+                self.assertEqual(
+                    {
+                        item["secretKey"]: item["remoteRef"]["key"]
+                        for item in secret["spec"]["data"]
+                    },
+                    data,
+                )
+                self.assertEqual(self.validator._check_external_secret(secret), [])
 
     def test_platform_project_allows_platform_smoke_destination_and_kinds(
         self,
