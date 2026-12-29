@@ -298,6 +298,21 @@ class ProjectKindTests(unittest.TestCase):
             ),
             [],
         )
+        mouseion_projects = {
+            "mouseion": self.project(
+                "mouseion",
+                cluster=[],
+                namespace=[{"group": "", "kind": "Service"}],
+            )
+        }
+        self.assertEqual(
+            self.check(
+                [{"apiVersion": "v1", "kind": "Service"}],
+                mouseion_projects,
+                project="mouseion",
+            ),
+            [],
+        )
 
     def test_unknown_custom_kind_fails_naming_application_group_and_kind(self) -> None:
         projects = {"platform": self.project("platform")}

@@ -112,11 +112,18 @@ BUILT_IN_CLUSTER_SCOPED_KINDS = frozenset(
         "PriorityLevelConfiguration",
         "ResourceSlice",
         "RuntimeClass",
+        "SelfSubjectAccessReview",
+        "SelfSubjectReview",
         "StorageClass",
+        "StorageVersion",
+        "StorageVersionMigration",
+        "SubjectAccessReview",
+        "TokenReview",
         "ValidatingAdmissionPolicy",
         "ValidatingAdmissionPolicyBinding",
         "ValidatingWebhookConfiguration",
         "VolumeAttachment",
+        "VolumeAttributesClass",
     }
 )
 
@@ -423,7 +430,7 @@ def main() -> int:
             (ROOT / "validation/crd-sources.json").read_text(encoding="utf-8")
         )
         pinned_documents = download_pinned_sources(crd_sources)
-    except (OSError, ValueError, json.JSONDecodeError, yaml.YAMLError) as error:
+    except (OSError, ValueError, yaml.YAMLError) as error:
         print(f"ERROR: cannot download pinned CRD sources: {error}", file=sys.stderr)
         return 2
     crd_scopes: dict[tuple[str, str], str] = {}
