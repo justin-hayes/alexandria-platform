@@ -119,7 +119,7 @@ class MouseionChartPullTests(unittest.TestCase):
             mock.patch.object(
                 self.renderer,
                 "load_mouseion_release",
-                return_value=({"chart": chart}, []),
+                return_value=({"follow": "hold", "chart": chart}, []),
             ),
             mock.patch.object(self.renderer.subprocess, "run", run),
             contextlib.redirect_stderr(io.StringIO()),
