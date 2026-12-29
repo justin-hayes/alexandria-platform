@@ -28,7 +28,7 @@ jobs:
 
       - name: Change one comment line in the release pin file
         run: |
-          sed -i "1s|.*|# The Mouseion release these values pin; not a Kubernetes resource. Proof run ${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}.|" workloads/mouseion/release.yaml
+          sed -i "1s|^# The Mouseion release these values pin; not a Kubernetes resource\.$|# The Mouseion release these values pin; not a Kubernetes resource. Proof run ${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}.|" workloads/mouseion/release.yaml
           git config user.name "github-actions[bot]"
           email_local="41898282+github-actions[bot]"
           email_domain="users.noreply.github.com"
