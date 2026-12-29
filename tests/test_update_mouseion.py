@@ -1,0 +1,863 @@
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import unittest
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlsplit
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts/update_mouseion.py"
+VALIDATOR = ROOT / "scripts/validate_repository.py"
+RELEASE_PATH = "workloads/mouseion/release.yaml"
+APPLICATION_PATH = "clusters/homelab/applications/mouseion.yaml"
+CATALOG_PATH = "validation/catalog.json"
+WEB_DEFAULT = "sha256:" + "a" * 64
+NLP_DEFAULT = "sha256:" + "b" * 64
+ANNOTATION_COMMIT = "io.github.justin-hayes.mouseion/commit"
+ANNOTATION_APP_MIGRATIONS = "io.github.justin-hayes.mouseion/app-migrations"
+ANNOTATION_RIVER_VERSION = "io.github.justin-hayes.mouseion/river-version"
+MIGRATION_PHRASES = (
+    "adds migrations",
+    "may add migrations",
+    "no migrations",
+    "unknown",
+)
+
+
+def digest(char: str) -> str:
+    return "sha256:" + char * 64
+
+
+def main_annotations(
+    commit: str,
+    app_migrations: str | None = "1",
+    river_version: str | None = "v0.51.3",
+) -> dict:
+    annotations = {ANNOTATION_COMMIT: commit}
+    if app_migrations is not None:
+        annotations[ANNOTATION_APP_MIGRATIONS] = app_migrations
+    if river_version is not None:
+        annotations[ANNOTATION_RIVER_VERSION] = river_version
+    return annotations
+
+
+@dataclass(frozen=True)
+class Chart:
+    version: str
+    archive: bytes
+    manifest: bytes
+    layer_digest: str
+    digest: str
+    web_digest: str | None
+    nlp_digest: str | None
+    annotations: dict | None
+
+
+def make_chart(
+    version: str,
+    *,
+    web_digest: str | None = WEB_DEFAULT,
+    nlp_digest: str | None = NLP_DEFAULT,
+    annotations: dict | None = None,
+) -> Chart:
+    metadata = {
+        "apiVersion": "v2",
+        "name": "chart",
+        "type": "application",
+        "version": version,
+        "appVersion": "0.0.0",
+    }
+    if annotations is not None:
+        metadata["annotations"] = annotations
+    values = {
+        "web": {"image": {}},
+        "nlp": {"image": {}},
+    }
+    if web_digest is not None:
+        values["web"]["image"]["digest"] = web_digest
+    if nlp_digest is not None:
+        values["nlp"]["image"]["digest"] = nlp_digest
+    chart_yaml = yaml.safe_dump(metadata, sort_keys=False).encode()
+    values_yaml = yaml.safe_dump(values, sort_keys=False).encode()
+    archive_buffer = io.BytesIO()
+    with tarfile.open(fileobj=archive_buffer, mode="w:gz") as tar:
+        for name, content in (
+            ("chart/Chart.yaml", chart_yaml),
+            ("chart/values.yaml", values_yaml),
+        ):
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            info.mtime = 0
+            tar.addfile(info, io.BytesIO(content))
+    archive = archive_buffer.getvalue()
+    layer_digest = "sha256:" + hashlib.sha256(archive).hexdigest()
+    manifest = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "layers": [
+                {
+                    "mediaType": "application/vnd.cncf.helm.chart.content.v1.tar+gzip",
+                    "digest": layer_digest,
+                    "size": len(archive),
+                }
+            ],
+        }
+    ).encode()
+    return Chart(
+        version=version,
+        archive=archive,
+        manifest=manifest,
+        layer_digest=layer_digest,
+        digest="sha256:" + hashlib.sha256(manifest).hexdigest(),
+        web_digest=web_digest,
+        nlp_digest=nlp_digest,
+        annotations=annotations,
+    )
+
+
+class FakeRegistry:
+    PREFIX = "/v2/justin-hayes/mouseion/chart"
+
+    def __init__(self) -> None:
+        self.entries: dict[str, Chart] = {}
+        self.tags: list[str] = []
+        self.page_size: int | None = None
+        self.requests: list[tuple[str, str | None]] = []
+        registry = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                registry.handle(self)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    def add(self, chart: Chart, *, tag: bool = True) -> None:
+        self.entries[chart.version] = chart
+        if tag:
+            self.tags.append(chart.version)
+
+    @staticmethod
+    def send(
+        handler: BaseHTTPRequestHandler,
+        status: int,
+        body: bytes,
+        headers: dict[str, str],
+    ) -> None:
+        handler.send_response(status)
+        for name, value in headers.items():
+            handler.send_header(name, value)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    def send_json(
+        self, handler: BaseHTTPRequestHandler, status: int, body: object
+    ) -> None:
+        self.send(
+            handler,
+            status,
+            json.dumps(body).encode(),
+            {"Content-Type": "application/json"},
+        )
+
+    def handle(self, handler: BaseHTTPRequestHandler) -> None:
+        parsed = urlsplit(handler.path)
+        self.requests.append(
+            (handler.path, handler.headers.get("Authorization"))
+        )
+        if parsed.path == "/token":
+            self.send_json(handler, 200, {"token": "fake-token"})
+            return
+        if parsed.path.startswith("/v2/") and (
+            handler.headers.get("Authorization") != "Bearer fake-token"
+        ):
+            self.send_json(handler, 401, {"errors": [{"code": "UNAUTHORIZED"}]})
+            return
+        if parsed.path == self.PREFIX + "/tags/list":
+            query = parse_qs(parsed.query)
+            last = query.get("last", [None])[0]
+            start = 0
+            if last is not None:
+                if last not in self.tags:
+                    self.send_json(handler, 404, {"errors": []})
+                    return
+                start = self.tags.index(last) + 1
+            size = self.page_size or len(self.tags) or 1
+            page = self.tags[start : start + size]
+            headers = {"Content-Type": "application/json"}
+            if start + size < len(self.tags):
+                next_last = page[-1]
+                next_url = (
+                    "https://ghcr.io"
+                    + self.PREFIX
+                    + f"/tags/list?last={quote(next_last, safe='')}&n={size}"
+                )
+                headers["Link"] = f'<{next_url}>; rel="next"'
+            self.send(
+                handler,
+                200,
+                json.dumps(
+                    {"name": "justin-hayes/mouseion/chart", "tags": page}
+                ).encode(),
+                headers,
+            )
+            return
+        if parsed.path.startswith(self.PREFIX + "/manifests/"):
+            version = parsed.path.rsplit("/", 1)[-1]
+            chart = self.entries.get(version)
+            if chart is None:
+                self.send_json(handler, 404, {"errors": []})
+                return
+            self.send(
+                handler,
+                200,
+                chart.manifest,
+                {"Content-Type": "application/vnd.oci.image.manifest.v1+json"},
+            )
+            return
+        if parsed.path.startswith(self.PREFIX + "/blobs/"):
+            layer_digest = parsed.path.rsplit("/", 1)[-1]
+            for chart in self.entries.values():
+                if chart.layer_digest == layer_digest:
+                    self.send(
+                        handler,
+                        200,
+                        chart.archive,
+                        {"Content-Type": "application/octet-stream"},
+                    )
+                    return
+            self.send_json(handler, 404, {"errors": []})
+            return
+        self.send_json(handler, 404, {"errors": []})
+
+
+class UpdateMouseionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Fixture",
+            "GIT_AUTHOR_EMAIL": "fixture@example.com",
+            "GIT_COMMITTER_NAME": "Fixture",
+            "GIT_COMMITTER_EMAIL": "fixture@example.com",
+        }
+        self.repo_count = 0
+
+    def registry(self) -> FakeRegistry:
+        registry = FakeRegistry()
+        self.addCleanup(registry.close)
+        return registry
+
+    def git(self, repo: Path, *args: str, check: bool = True):
+        result = subprocess.run(
+            ["git", *args],
+            cwd=repo,
+            env=self.env,
+            capture_output=True,
+            check=False,
+        )
+        if check and result.returncode != 0:
+            self.fail(
+                f"git {' '.join(args)} failed: "
+                + result.stderr.decode("utf-8", "replace")
+            )
+        return result
+
+    @staticmethod
+    def replace_once(text: str, old: str, new: str) -> str:
+        if text.count(old) != 1:
+            raise AssertionError(f"expected {old!r} once, found {text.count(old)}")
+        return text.replace(old, new, 1)
+
+    def make_repo(
+        self, pinned: Chart, *, follow: str = "main", name: str | None = None
+    ) -> tuple[Path, str]:
+        self.repo_count += 1
+        repo = Path(self.temp.name) / (name or f"repo-{self.repo_count}")
+        actual_release_text = (ROOT / RELEASE_PATH).read_text(encoding="utf-8")
+        actual_release = yaml.safe_load(actual_release_text)
+        actual_version = actual_release["chart"]["version"]
+        release_text = self.replace_once(
+            actual_release_text,
+            f"follow: {actual_release['follow']}\n",
+            f"follow: {follow}\n",
+        )
+        release_text = self.replace_once(
+            release_text,
+            f'  version: "{actual_version}"\n',
+            f'  version: "{pinned.version}"\n',
+        )
+        release_text = self.replace_once(
+            release_text,
+            actual_release["chart"]["digest"],
+            pinned.digest,
+        )
+        release_text = self.replace_once(
+            release_text, actual_release["web"]["digest"], pinned.web_digest
+        )
+        release_text = self.replace_once(
+            release_text, actual_release["nlp"]["digest"], pinned.nlp_digest
+        )
+        application_text = self.replace_once(
+            (ROOT / APPLICATION_PATH).read_text(encoding="utf-8"),
+            f'targetRevision: "{actual_version}"',
+            f'targetRevision: "{pinned.version}"',
+        )
+        catalog_text = self.replace_once(
+            (ROOT / CATALOG_PATH).read_text(encoding="utf-8"),
+            f'"version": "{actual_version}"',
+            f'"version": "{pinned.version}"',
+        )
+        for relative, content in (
+            (RELEASE_PATH, release_text),
+            (APPLICATION_PATH, application_text),
+            (CATALOG_PATH, catalog_text),
+        ):
+            target = repo / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        self.git(repo, "init", "-q", "-b", "main")
+        self.git(repo, "add", APPLICATION_PATH, CATALOG_PATH, RELEASE_PATH)
+        self.git(repo, "commit", "-q", "-m", "base")
+        main_sha = self.git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+        return repo, main_sha
+
+    def run_updater(
+        self, repo: Path, registry: FakeRegistry, *, expect: int = 0
+    ):
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--repo-root",
+                str(repo),
+                "--work-branch",
+                "automation/mouseion",
+                "--registry-base",
+                registry.base,
+            ],
+            cwd=repo,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        if expect == 0:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+        metadata = json.loads(result.stdout) if result.stdout.strip() else None
+        return result, metadata
+
+    def head(self, repo: Path) -> str:
+        return self.git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+
+    def branch_sha(self, repo: Path, name: str = "automation/mouseion") -> str | None:
+        result = self.git(
+            repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{name}", check=False
+        )
+        if result.returncode != 0:
+            return None
+        return result.stdout.decode().strip()
+
+    def assert_migration_contract(
+        self, metadata: dict, version: str, commit: str, migration: str
+    ) -> None:
+        self.assertEqual(metadata["version"], version)
+        self.assertEqual(metadata["mouseion_commit"], commit)
+        self.assertEqual(metadata["migration"], migration)
+        self.assertEqual(metadata["title"], f"build(mouseion): deploy {version}")
+        body = metadata["body"]
+        self.assertIn(version, body)
+        self.assertIn(
+            f"https://github.com/justin-hayes/mouseion/commit/{commit}", body
+        )
+        migration_lines = [
+            line
+            for line in body.splitlines()
+            if any(phrase in line for phrase in MIGRATION_PHRASES)
+        ]
+        self.assertEqual(migration_lines, [f"Migrations: {migration}"])
+
+    def test_newer_build_updates_the_six_pin_values_only(self) -> None:
+        registry = self.registry()
+        pinned = make_chart(
+            "0.0.0-main.9.1",
+            annotations=main_annotations("1" * 40, "1", "v0.51.3"),
+        )
+        candidate = make_chart(
+            "0.0.0-main.10.1",
+            web_digest=digest("c"),
+            nlp_digest=digest("d"),
+            annotations=main_annotations("e" * 40, "2", "v0.51.3"),
+        )
+        registry.add(pinned)
+        registry.add(candidate)
+        repo, main_sha = self.make_repo(pinned)
+        old_release = (repo / RELEASE_PATH).read_text(encoding="utf-8")
+        old_application = (repo / APPLICATION_PATH).read_text(encoding="utf-8")
+        old_catalog = (repo / CATALOG_PATH).read_text(encoding="utf-8")
+        _, metadata = self.run_updater(repo, registry)
+        self.assertIsNotNone(metadata)
+        self.assert_migration_contract(
+            metadata, candidate.version, "e" * 40, "adds migrations"
+        )
+        head = self.head(repo)
+        branch = self.git(repo, "branch", "--show-current").stdout.decode().strip()
+        self.assertEqual(branch, "automation/mouseion")
+        message = self.git(repo, "log", "-1", "--format=%s").stdout.decode().strip()
+        self.assertEqual(message, metadata["title"])
+        parent = self.git(repo, "rev-parse", "HEAD^").stdout.decode().strip()
+        self.assertEqual(parent, main_sha)
+        changed = (
+            self.git(repo, "diff", "--name-only", "main", "HEAD")
+            .stdout.decode()
+            .splitlines()
+        )
+        self.assertEqual(
+            sorted(changed), sorted([APPLICATION_PATH, CATALOG_PATH, RELEASE_PATH])
+        )
+        expected_release = old_release
+        expected_release = self.replace_once(
+            expected_release,
+            f'  version: "{pinned.version}"',
+            f'  version: "{candidate.version}"',
+        )
+        expected_release = self.replace_once(
+            expected_release, pinned.digest, candidate.digest
+        )
+        expected_release = self.replace_once(
+            expected_release, pinned.web_digest, candidate.web_digest
+        )
+        expected_release = self.replace_once(
+            expected_release, pinned.nlp_digest, candidate.nlp_digest
+        )
+        self.assertEqual(
+            (repo / RELEASE_PATH).read_text(encoding="utf-8"), expected_release
+        )
+        expected_application = self.replace_once(
+            old_application,
+            f'targetRevision: "{pinned.version}"',
+            f'targetRevision: "{candidate.version}"',
+        )
+        self.assertEqual(
+            (repo / APPLICATION_PATH).read_text(encoding="utf-8"),
+            expected_application,
+        )
+        expected_catalog = self.replace_once(
+            old_catalog,
+            f'"version": "{pinned.version}"',
+            f'"version": "{candidate.version}"',
+        )
+        self.assertEqual(
+            (repo / CATALOG_PATH).read_text(encoding="utf-8"), expected_catalog
+        )
+        self.assertNotEqual(head, main_sha)
+
+    def test_same_build_changes_nothing(self) -> None:
+        registry = self.registry()
+        pinned = make_chart(
+            "0.0.0-main.10.2",
+            annotations=main_annotations("1" * 40, "1", "v0.51.3"),
+        )
+        registry.add(pinned)
+        repo, main_sha = self.make_repo(pinned)
+        _, metadata = self.run_updater(repo, registry)
+        self.assertIsNone(metadata)
+        self.assertEqual(self.head(repo), main_sha)
+        self.assertIsNone(self.branch_sha(repo))
+        self.assertFalse(
+            any("/manifests/" in path for path, _ in registry.requests)
+        )
+
+    def test_older_build_changes_nothing(self) -> None:
+        registry = self.registry()
+        pinned = make_chart(
+            "0.0.0-main.10.2",
+            annotations=main_annotations("1" * 40, "1", "v0.51.3"),
+        )
+        older = make_chart(
+            "0.0.0-main.10.1",
+            annotations=main_annotations("2" * 40, "2", "v0.52.0"),
+        )
+        registry.add(pinned)
+        registry.add(older)
+        repo, main_sha = self.make_repo(pinned)
+        _, metadata = self.run_updater(repo, registry)
+        self.assertIsNone(metadata)
+        self.assertEqual(self.head(repo), main_sha)
+        self.assertIsNone(self.branch_sha(repo))
+        self.assertFalse(
+            any("/manifests/" in path for path, _ in registry.requests)
+        )
+
+    def test_run_ten_sorts_after_run_nine(self) -> None:
+        registry = self.registry()
+        pinned = make_chart(
+            "0.0.0-main.9.1",
+            annotations=main_annotations("1" * 40, "1", "v0.51.3"),
+        )
+        candidate = make_chart(
+            "0.0.0-main.10.1",
+            web_digest=digest("c"),
+            nlp_digest=digest("d"),
+            annotations=main_annotations("2" * 40, "1", "v0.51.3"),
+        )
+        registry.add(candidate)
+        registry.add(pinned)
+        repo, _ = self.make_repo(pinned)
+        _, metadata = self.run_updater(repo, registry)
+        self.assertIsNotNone(metadata)
+        self.assertEqual(metadata["version"], candidate.version)
+        self.assert_migration_contract(
+            metadata, candidate.version, "2" * 40, "no migrations"
+        )
+
+    def test_attempt_two_sorts_after_attempt_one(self) -> None:
+        registry = self.registry()
+        pinned = make_chart(
+            "0.0.0-main.10.1",
+            annotations=main_annotations("1" * 40, "1", "v0.51.3"),
+        )
+        candidate = make_chart(
+            "0.0.0-main.10.2",
+            web_digest=digest("c"),
+            nlp_digest=digest("d"),
+            annotations=main_annotations("2" * 40, "1", "v0.51.3"),
+        )
+        registry.add(candidate)
+        registry.add(pinned)
+        repo, _ = self.make_repo(pinned)
+        _, metadata = self.run_updater(repo, registry)
+        self.assertIsNotNone(metadata)
+        self.assertEqual(metadata["version"], candidate.version)
+        self.assert_migration_contract(
+            metadata, candidate.version, "2" * 40, "no migrations"
+        )
+
+    def test_malformed_tags_are_ignored(self) -> None:
+        registry = self.registry()
+        pinned = make_chart(
+            "0.0.0-main.9.1",
+            annotations=main_annotations("1" * 40, "1", "v0.51.3"),
+        )
+        candidate = make_chart(
+            "0.0.0-main.10.1",
+            web_digest=digest("c"),
+            nlp_digest=digest("d"),
+            annotations=main_annotations("2" * 40, "1", "v0.51.3"),
+        )
+        registry.add(pinned)
+        registry.add(candidate)
+        registry.tags.extend(
+            [
+                "0.0.0-main.11",
+                "0.0.0-main.x.1",
+                "0.0.0-main.11.1.1",
+                "0.0.0-main.",
+            ]
+        )
+        repo, _ = self.make_repo(pinned)
+        _, metadata = self.run_updater(repo, registry)
+        self.assertIsNotNone(metadata)
+        self.assertEqual(metadata["version"], candidate.version)
+
+    def test_release_tags_are_ignored(self) -> None:
+        registry = self.registry()
+        pinned = make_chart(
+            "0.0.0-main.9.1",
+            annotations=main_annotations("1" * 40, "1", "v0.51.3"),
+        )
+        candidate = make_chart(
+            "0.0.0-main.10.1",
+            web_digest=digest("c"),
+            nlp_digest=digest("d"),
+            annotations=main_annotations("2" * 40, "1", "v0.51.3"),
+        )
+        registry.add(pinned)
+        registry.add(candidate)
+        registry.tags.extend(["99.0.0", "v99.0.0", "0.0.0-main.10.1+build"])
+        repo, _ = self.make_repo(pinned)
+        _, metadata = self.run_updater(repo, registry)
+        self.assertIsNotNone(metadata)
+        self.assertEqual(metadata["version"], candidate.version)
+
+    def test_second_page_of_tags_is_followed(self) -> None:
+        registry = self.registry()
+        registry.page_size = 2
+        pinned = make_chart("2.1.1")
+        candidate = make_chart(
+            "0.0.0-main.10.1",
+            web_digest=digest("c"),
+            nlp_digest=digest("d"),
+            annotations=main_annotations("2" * 40, "1", "v0.51.3"),
+        )
+        registry.add(pinned)
+        registry.add(candidate)
+        registry.tags.extend(["0.0.0-main.1.1", "0.0.0-main.2.1"])
+        repo, _ = self.make_repo(pinned)
+        _, metadata = self.run_updater(repo, registry)
+        self.assertIsNotNone(metadata)
+        self.assertEqual(metadata["version"], candidate.version)
+        tag_requests = [
+            path for path, _ in registry.requests if "/tags/list" in path
+        ]
+        self.assertGreaterEqual(len(tag_requests), 2)
+        self.assertTrue(any("last=" in path for path in tag_requests))
+
+    def test_missing_or_malformed_digest_fails_without_changes(self) -> None:
+        for case, web_digest, nlp_digest in (
+            ("missing-web", None, NLP_DEFAULT),
+            ("malformed-nlp", WEB_DEFAULT, "sha256:not-a-digest"),
+        ):
+            with self.subTest(case=case):
+                registry = self.registry()
+                pinned = make_chart(
+                    "0.0.0-main.9.1",
+                    annotations=main_annotations("1" * 40, "1", "v0.51.3"),
+                )
+                candidate = make_chart(
+                    "0.0.0-main.10.1",
+                    web_digest=web_digest,
+                    nlp_digest=nlp_digest,
+                    annotations=main_annotations("2" * 40, "1", "v0.51.3"),
+                )
+                registry.add(pinned)
+                registry.add(candidate)
+                repo, main_sha = self.make_repo(pinned, name=f"repo-{case}")
+                before = {
+                    relative: (repo / relative).read_text(encoding="utf-8")
+                    for relative in (APPLICATION_PATH, CATALOG_PATH, RELEASE_PATH)
+                }
+                result, metadata = self.run_updater(
+                    repo, registry, expect=1
+                )
+                self.assertIsNone(metadata)
+                self.assertIn("digest", result.stderr)
+                self.assertEqual(self.head(repo), main_sha)
+                self.assertIsNone(self.branch_sha(repo))
+                for relative, content in before.items():
+                    self.assertEqual(
+                        (repo / relative).read_text(encoding="utf-8"), content
+                    )
+                self.assertEqual(
+                    self.git(repo, "status", "--porcelain").stdout.strip(), b""
+                )
+
+    def test_hold_does_nothing(self) -> None:
+        registry = self.registry()
+        pinned = make_chart(
+            "0.0.0-main.9.1",
+            annotations=main_annotations("1" * 40, "1", "v0.51.3"),
+        )
+        candidate = make_chart(
+            "0.0.0-main.10.1",
+            web_digest=digest("c"),
+            nlp_digest=digest("d"),
+            annotations=main_annotations("2" * 40, "1", "v0.51.3"),
+        )
+        registry.add(pinned)
+        registry.add(candidate)
+        repo, main_sha = self.make_repo(pinned, follow="hold")
+        before = (repo / RELEASE_PATH).read_text(encoding="utf-8")
+        _, metadata = self.run_updater(repo, registry)
+        self.assertIsNone(metadata)
+        self.assertEqual(self.head(repo), main_sha)
+        self.assertIsNone(self.branch_sha(repo))
+        self.assertEqual((repo / RELEASE_PATH).read_text(encoding="utf-8"), before)
+        self.assertEqual(registry.requests, [])
+
+    def test_release_pin_is_replaced_by_any_main_build(self) -> None:
+        registry = self.registry()
+        pinned = make_chart("2.1.1")
+        candidate = make_chart(
+            "0.0.0-main.1.1",
+            web_digest=digest("c"),
+            nlp_digest=digest("d"),
+            annotations=main_annotations("2" * 40, "1", "v0.51.3"),
+        )
+        registry.add(pinned)
+        registry.add(candidate)
+        repo, _ = self.make_repo(pinned)
+        _, metadata = self.run_updater(repo, registry)
+        self.assertIsNotNone(metadata)
+        self.assert_migration_contract(
+            metadata, candidate.version, "2" * 40, "unknown"
+        )
+        release = yaml.safe_load(
+            (repo / RELEASE_PATH).read_text(encoding="utf-8")
+        )
+        self.assertEqual(release["chart"]["version"], candidate.version)
+        self.assertEqual(release["chart"]["digest"], candidate.digest)
+        self.assertEqual(release["web"]["digest"], candidate.web_digest)
+        self.assertEqual(release["nlp"]["digest"], candidate.nlp_digest)
+
+    def test_migration_line_compares_chart_annotations(self) -> None:
+        cases = [
+            (
+                "adds",
+                main_annotations("1" * 40, "1", "v0.51.3"),
+                main_annotations("2" * 40, "2", "v0.51.3"),
+                "adds migrations",
+            ),
+            (
+                "adds-both",
+                main_annotations("1" * 40, "1", "v0.51.3"),
+                main_annotations("2" * 40, "2", "v0.52.0"),
+                "adds migrations",
+            ),
+            (
+                "may-add",
+                main_annotations("1" * 40, "1", "v0.51.3"),
+                main_annotations("2" * 40, "1", "v0.52.0"),
+                "may add migrations",
+            ),
+            (
+                "no",
+                main_annotations("1" * 40, "1", "v0.51.3"),
+                main_annotations("2" * 40, "1", "v0.51.3"),
+                "no migrations",
+            ),
+            (
+                "unknown-candidate-lacks",
+                main_annotations("1" * 40, "1", "v0.51.3"),
+                main_annotations("2" * 40, None, None),
+                "unknown",
+            ),
+            (
+                "unknown-pinned-lacks",
+                {ANNOTATION_COMMIT: "1" * 40},
+                main_annotations("2" * 40, "1", "v0.51.3"),
+                "unknown",
+            ),
+        ]
+        for case, pinned_annotations, candidate_annotations, expected in cases:
+            with self.subTest(case=case):
+                registry = self.registry()
+                pinned = make_chart(
+                    "0.0.0-main.1.1", annotations=pinned_annotations
+                )
+                candidate = make_chart(
+                    "0.0.0-main.2.1",
+                    web_digest=digest("c"),
+                    nlp_digest=digest("d"),
+                    annotations=candidate_annotations,
+                )
+                registry.add(pinned)
+                registry.add(candidate)
+                repo, _ = self.make_repo(pinned, name=f"repo-{case}")
+                _, metadata = self.run_updater(repo, registry)
+                self.assertIsNotNone(metadata)
+                self.assert_migration_contract(
+                    metadata, candidate.version, "2" * 40, expected
+                )
+
+    def test_branch_behind_main_is_rebuilt_from_main(self) -> None:
+        registry = self.registry()
+        pinned = make_chart(
+            "0.0.0-main.1.1",
+            annotations=main_annotations("1" * 40, "1", "v0.51.3"),
+        )
+        candidate = make_chart(
+            "0.0.0-main.2.1",
+            web_digest=digest("c"),
+            nlp_digest=digest("d"),
+            annotations=main_annotations("2" * 40, "1", "v0.51.3"),
+        )
+        registry.add(pinned)
+        registry.add(candidate)
+        repo, main_one = self.make_repo(pinned)
+        _, first = self.run_updater(repo, registry)
+        self.assertIsNotNone(first)
+        first_branch = self.head(repo)
+        self.assertEqual(self.branch_sha(repo), first_branch)
+        self.assertEqual(
+            self.git(repo, "rev-parse", "HEAD^").stdout.decode().strip(), main_one
+        )
+        self.git(repo, "checkout", "-q", "main")
+        notes = repo / "docs" / "notes.md"
+        notes.parent.mkdir(parents=True, exist_ok=True)
+        notes.write_text("unrelated main change\n", encoding="utf-8")
+        self.git(repo, "add", "docs/notes.md")
+        self.git(repo, "commit", "-q", "-m", "docs: unrelated change")
+        main_two = self.head(repo)
+        _, second = self.run_updater(repo, registry)
+        self.assertIsNotNone(second)
+        self.assert_migration_contract(
+            second, candidate.version, "2" * 40, "no migrations"
+        )
+        rebuilt = self.head(repo)
+        self.assertNotEqual(rebuilt, first_branch)
+        self.assertEqual(
+            self.git(repo, "rev-parse", "HEAD^").stdout.decode().strip(), main_two
+        )
+        self.assertEqual(
+            self.git(repo, "merge-base", "--is-ancestor", "main", "HEAD", check=False).returncode,
+            0,
+        )
+        self.assertTrue((repo / "docs" / "notes.md").is_file())
+        self.assertEqual(
+            self.git(repo, "branch", "--show-current").stdout.decode().strip(),
+            "automation/mouseion",
+        )
+        _, third = self.run_updater(repo, registry)
+        self.assertIsNone(third)
+        self.assertEqual(self.head(repo), rebuilt)
+
+    def test_updater_diff_accepts_the_script_output(self) -> None:
+        registry = self.registry()
+        pinned = make_chart(
+            "0.0.0-main.1.1",
+            annotations=main_annotations("1" * 40, "1", "v0.51.3"),
+        )
+        candidate = make_chart(
+            "0.0.0-main.2.1",
+            web_digest=digest("c"),
+            nlp_digest=digest("d"),
+            annotations=main_annotations("2" * 40, "1", "v0.51.3"),
+        )
+        registry.add(pinned)
+        registry.add(candidate)
+        repo, _ = self.make_repo(pinned)
+        _, metadata = self.run_updater(repo, registry)
+        self.assertIsNotNone(metadata)
+        result = subprocess.run(
+            [sys.executable, str(VALIDATOR), "updater-diff", "main"],
+            cwd=repo,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, "")
+
+
+if __name__ == "__main__":
+    unittest.main()

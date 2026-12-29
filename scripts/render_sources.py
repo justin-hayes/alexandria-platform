@@ -79,7 +79,9 @@ MANIFEST_TYPE = "application/vnd.oci.image.manifest.v1+json"
 CHART_LAYER_TYPE = "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
 
 
-def anonymous_fetch(url: str, headers: dict) -> bytes:
+def anonymous_fetch_with_headers(
+    url: str, headers: dict
+) -> tuple[bytes, dict[str, str]]:
     request = urllib.request.Request(url)
     for name, value in headers.items():
         # The token must not follow a blob's redirect to another host.
@@ -88,7 +90,11 @@ def anonymous_fetch(url: str, headers: dict) -> bytes:
         else:
             request.add_header(name, value)
     with urllib.request.urlopen(request, timeout=30) as response:
-        return response.read()
+        return response.read(), dict(response.headers.items())
+
+
+def anonymous_fetch(url: str, headers: dict) -> bytes:
+    return anonymous_fetch_with_headers(url, headers)[0]
 
 
 def _sha256(content: bytes) -> str:

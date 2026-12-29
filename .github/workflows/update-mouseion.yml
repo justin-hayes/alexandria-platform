@@ -1,6 +1,8 @@
 name: Update Mouseion pins
 
 on:
+  schedule:
+    - cron: "*/10 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -26,28 +28,88 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Change one comment line in the release pin file
+      - name: Fetch main and the automation branch
         run: |
-          sed -i "1s|^# The Mouseion release these values pin; not a Kubernetes resource\.$|# The Mouseion release these values pin; not a Kubernetes resource. Proof run ${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}.|" workloads/mouseion/release.yaml
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if git ls-remote --exit-code --heads origin "$HEAD_BRANCH" >/dev/null 2>&1; then
+            git fetch --no-tags origin "+refs/heads/$HEAD_BRANCH:refs/remotes/origin/$HEAD_BRANCH"
+          else
+            git update-ref -d "refs/remotes/origin/$HEAD_BRANCH" 2>/dev/null || true
+          fi
+
+      - name: Configure git author
+        run: |
           git config user.name "github-actions[bot]"
           email_local="41898282+github-actions[bot]"
           email_domain="users.noreply.github.com"
           git config user.email "${email_local}@${email_domain}"
-          git switch -c "$HEAD_BRANCH"
-          git add workloads/mouseion/release.yaml
-          git commit -m "chore(mouseion): touch release pin comment"
-          git push --force origin "HEAD:refs/heads/$HEAD_BRANCH"
 
-      - name: Open the pull request, start validation and enable auto-merge
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+
+      - name: Install validation dependency
+        run: python -m pip install --disable-pip-version-check pyyaml==6.0.2
+
+      - name: Compute and prepare the Mouseion pin update
+        id: update
+        run: |
+          metadata="$RUNNER_TEMP/mouseion-update.json"
+          rm -f "$metadata"
+          python scripts/update_mouseion.py \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --work-branch "$HEAD_BRANCH" > "$metadata"
+          if [ -s "$metadata" ]; then
+            echo "updated=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Write pull request metadata
+        if: steps.update.outputs.updated == 'true'
+        run: |
+          python - "$RUNNER_TEMP/mouseion-update.json" \
+            "$RUNNER_TEMP/pr-title" "$RUNNER_TEMP/pr-body" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as source:
+              metadata = json.load(source)
+          with open(sys.argv[2], "w", encoding="utf-8") as target:
+              target.write(metadata["title"] + "\n")
+          with open(sys.argv[3], "w", encoding="utf-8") as target:
+              target.write(metadata["body"])
+          PY
+
+      - name: Push the automation branch
+        if: steps.update.outputs.updated == 'true'
+        run: |
+          if git rev-parse --verify --quiet "refs/remotes/origin/$HEAD_BRANCH^{commit}" >/dev/null; then
+            remote_sha="$(git rev-parse "refs/remotes/origin/$HEAD_BRANCH")"
+            git push \
+              --force-with-lease="refs/heads/$HEAD_BRANCH:$remote_sha" \
+              origin "HEAD:refs/heads/$HEAD_BRANCH"
+          else
+            git push origin "HEAD:refs/heads/$HEAD_BRANCH"
+          fi
+
+      - name: Open or update the pull request, start validation and enable auto-merge
+        if: steps.update.outputs.updated == 'true'
         run: |
           pr_number="$(gh pr list --head "$HEAD_BRANCH" --base main --state open --json number --jq '.[0].number // ""')"
+          title="$(cat "$RUNNER_TEMP/pr-title")"
           if [ -z "$pr_number" ]; then
             pr_url="$(gh pr create \
               --base main \
               --head "$HEAD_BRANCH" \
-              --title "chore(mouseion): prove the updater pull request merges itself" \
-              --body "Changes one comment line in workloads/mouseion/release.yaml and deploys nothing. Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")"
+              --title "$title" \
+              --body-file "$RUNNER_TEMP/pr-body")"
             pr_number="${pr_url##*/}"
+          else
+            gh pr edit "$pr_number" \
+              --title "$title" \
+              --body-file "$RUNNER_TEMP/pr-body"
           fi
           gh workflow run validate.yml --ref "$HEAD_BRANCH"
           gh pr merge "$pr_number" --auto --squash
