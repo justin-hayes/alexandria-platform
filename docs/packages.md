@@ -4,7 +4,8 @@ The `external-secrets` package installs External Secrets chart `3.0.0` from
 `ghcr.io/external-secrets/charts` with the Bitwarden SDK server enabled and
 push reconcilers off. Its local `components/external-secrets` source declares
 `ClusterSecretStore bitwarden-platform`, limited to the explicit namespaces
-`external-secrets`, `platform-gateway`, `tailscale`, and `argocd`;
+`external-secrets`, `platform-gateway`, `tailscale`, `argocd`, and
+`monitoring`;
 `ClusterSecretStore bitwarden-mouseion`, limited to the explicit namespaces
 `external-secrets` and `mouseion`; and the `platform-canary` and
 `mouseion-canary` `ExternalSecret`s. Repository checks require every
@@ -457,10 +458,13 @@ name and `fullnameOverride` `monitoring` and the required
 `ServerSideApply=true` sync option. Its local `components/monitoring` source
 declares Namespace `monitoring` with restricted Pod Security and Namespace
 `monitoring-node` with privileged Pod Security, both in resource sync-wave
-`-1` with prune confirmation. Grafana and Alertmanager are disabled. Prometheus
+`-1` with prune confirmation. Grafana is disabled. Prometheus
 runs on `node03` with a 20 GiB `ReadWriteOnce` `local-path` claim, 30 days
 retention and a 16GB `retentionSize`, and selects ServiceMonitors, PodMonitors
-and rules without Helm release labels. Node Exporter runs alone in
+and rules without Helm release labels. Alertmanager also runs on `node03`
+with a 1 GiB `ReadWriteOnce` `local-path` claim, uses the existing
+`alertmanager-config` Secret, and requests 25m CPU and 64Mi memory with a
+128Mi memory limit and no CPU limit. Node Exporter runs alone in
 `monitoring-node` and exposes host network and process metrics; its Service
 and ServiceMonitor live there too. Prometheus verifies kubelet certificates,
 and the operator's admission webhook certificate comes from cert-manager with
@@ -481,6 +485,15 @@ default-deny policies, `allow-monitoring-internal` allowing all ingress from
 Pods in the `monitoring` namespace, and `allow-apiserver-to-operator` allowing
 the API server and remote Nodes to reach the Prometheus operator webhook on
 TCP 10250. Node Exporter's host-network traffic is not covered by these
-policies. The `monitoring` Application owns only the chart resources, the two
-Namespaces, the network policies and its catalog entry; Alertmanager, Grafana
-and their Secrets are added by later packages.
+policies. The same local source declares `ExternalSecret alertmanager-config`
+in resource sync-wave `-1`, which materializes Secret `alertmanager-config`
+key `alertmanager.yaml` from Bitwarden keys
+`monitoring.telegram.bot_token` and `monitoring.telegram.chat_id` through a Go
+template. Its Alertmanager configuration copies the chart's default `global`
+and `inhibit_rules`, routes `Watchdog` to the empty `null` receiver and
+`warning` or `critical` alerts to the Telegram receiver with recovery
+notifications enabled, and leaves `info` and `InfoInhibitor` unmatched at the
+root `null` receiver. The `monitoring` Application owns only the chart
+resources, the two Namespaces, the network policies, the Alertmanager
+configuration ExternalSecret and its catalog entry; Grafana and its OAuth
+Secret are added by a later package.

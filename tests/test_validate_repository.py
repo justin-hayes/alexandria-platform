@@ -42,6 +42,51 @@ def load_renderer():
     return module
 
 
+ESO_PLACEHOLDER = re.compile(r"\{\{\s*\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+
+
+def render_eso_template(template: str, values: dict[str, str]) -> str:
+    placeholders = set(ESO_PLACEHOLDER.findall(template))
+    if placeholders != set(values):
+        raise AssertionError(
+            f"expected placeholders {sorted(values)}, found {sorted(placeholders)}"
+        )
+
+    def substitute(match: re.Match[str]) -> str:
+        return values[match.group(1)]
+
+    rendered = ESO_PLACEHOLDER.sub(substitute, template)
+    if "{{" in rendered or "}}" in rendered:
+        raise AssertionError("unresolved placeholder remains in rendered template")
+    return rendered
+
+
+def alertmanager_matcher_matches(matcher: str, labels: dict[str, str]) -> bool:
+    match = re.fullmatch(
+        r'([A-Za-z_][A-Za-z0-9_]*)\s*(=~|!~|=|!=)\s*(?:"([^"]*)"|(\S+))',
+        matcher.strip(),
+    )
+    if not match:
+        raise AssertionError(f"unsupported Alertmanager matcher {matcher!r}")
+    name, operator, quoted, bare = match.groups()
+    expected = quoted if quoted is not None else bare
+    actual = labels.get(name, "")
+    if operator == "=":
+        return actual == expected
+    if operator == "!=":
+        return actual != expected
+    matched = re.fullmatch(expected, actual) is not None
+    return matched if operator == "=~" else not matched
+
+
+def alertmanager_route_receiver(route: dict, labels: dict[str, str]) -> str:
+    for child in route.get("routes") or []:
+        matchers = child.get("matchers") or []
+        if all(alertmanager_matcher_matches(item, labels) for item in matchers):
+            return alertmanager_route_receiver(child, labels)
+    return route["receiver"]
+
+
 def _mouseion_pods(component: str) -> dict:
     return {
         "matchLabels": {
@@ -758,6 +803,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                         "platform-gateway",
                         "tailscale",
                         "argocd",
+                        "monitoring",
                     ]
                 }
             ],
@@ -865,7 +911,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
         platform_namespaces = platform["spec"]["conditions"][0]["namespaces"]
         mouseion_namespaces = mouseion["spec"]["conditions"][0]["namespaces"]
-        self.assertEqual(platform_namespaces, ["external-secrets", "platform-gateway", "tailscale", "argocd"])
+        self.assertEqual(platform_namespaces, ["external-secrets", "platform-gateway", "tailscale", "argocd", "monitoring"])
         self.assertEqual(mouseion_namespaces, ["external-secrets", "mouseion"])
         self.assertEqual(
             set(platform_namespaces) & set(mouseion_namespaces), {"external-secrets"}
@@ -5705,6 +5751,177 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 )
                 self.assertNotIn("egress", document["spec"])
 
+    def monitoring_alertmanager_external_secret(self) -> dict:
+        return yaml.safe_load(
+            (ROOT / "components/monitoring/alertmanager-config.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+
+    def monitoring_alertmanager_rendered_config(self) -> tuple[str, dict]:
+        secret = self.monitoring_alertmanager_external_secret()
+        template = secret["spec"]["target"]["template"]["data"]["alertmanager.yaml"]
+        rendered = render_eso_template(
+            template,
+            {
+                "telegram_bot_token": "dummy-bot-token",
+                "telegram_chat_id": "99999",
+            },
+        )
+        return rendered, yaml.safe_load(rendered)
+
+    def test_monitoring_alertmanager_external_secret_renders_valid_config(
+        self,
+    ) -> None:
+        secret = self.monitoring_alertmanager_external_secret()
+        self.assertEqual(secret["kind"], "ExternalSecret")
+        self.assertEqual(secret["metadata"]["name"], "alertmanager-config")
+        self.assertEqual(secret["metadata"]["namespace"], "monitoring")
+        self.assertEqual(
+            secret["metadata"]["annotations"],
+            {"argocd.argoproj.io/sync-wave": "-1"},
+        )
+        spec = secret["spec"]
+        self.assertEqual(spec["refreshInterval"], "1h0m0s")
+        self.assertEqual(spec["refreshPolicy"], "Periodic")
+        self.assertEqual(
+            spec["secretStoreRef"],
+            {"name": "bitwarden-platform", "kind": "ClusterSecretStore"},
+        )
+        self.assertEqual(spec["target"]["name"], "alertmanager-config")
+        self.assertEqual(spec["target"]["creationPolicy"], "Owner")
+        self.assertEqual(spec["target"]["deletionPolicy"], "Retain")
+        self.assertEqual(spec["target"]["template"]["engineVersion"], "v2")
+        self.assertEqual(
+            set(spec["target"]["template"]["data"]),
+            {"alertmanager.yaml"},
+        )
+        self.assertNotIn("dataFrom", spec)
+        self.assertEqual(
+            {
+                item["secretKey"]: item["remoteRef"]["key"]
+                for item in spec["data"]
+            },
+            {
+                "telegram_bot_token": "monitoring.telegram.bot_token",
+                "telegram_chat_id": "monitoring.telegram.chat_id",
+            },
+        )
+        self.assertEqual(self.validator._check_external_secret(secret), [])
+        self.assertEqual(
+            self.validator.secret_policy_document_failures(secret), []
+        )
+        self.assertEqual(
+            [
+                document["metadata"]["name"]
+                for document in self.render_component("components/monitoring")
+                if document["kind"] == "ExternalSecret"
+            ],
+            ["alertmanager-config"],
+        )
+        rendered, config = self.monitoring_alertmanager_rendered_config()
+        self.assertEqual(config["global"], {"resolve_timeout": "5m"})
+        self.assertEqual(
+            config["inhibit_rules"],
+            [
+                {
+                    "source_matchers": ["severity = critical"],
+                    "target_matchers": ["severity =~ warning|info"],
+                    "equal": ["namespace", "alertname"],
+                },
+                {
+                    "source_matchers": ["severity = warning"],
+                    "target_matchers": ["severity = info"],
+                    "equal": ["namespace", "alertname"],
+                },
+                {
+                    "source_matchers": ["alertname = InfoInhibitor"],
+                    "target_matchers": ["severity = info"],
+                    "equal": ["namespace"],
+                },
+                {
+                    "target_matchers": ["alertname = InfoInhibitor"],
+                },
+            ],
+        )
+        self.assertEqual(
+            config["receivers"],
+            [
+                {"name": "null"},
+                {
+                    "name": "telegram",
+                    "telegram_configs": [
+                        {
+                            "bot_token": "dummy-bot-token",
+                            "chat_id": 99999,
+                            "send_resolved": True,
+                        }
+                    ],
+                },
+            ],
+        )
+        self.assertNotIn("templates", config)
+        with tempfile.TemporaryDirectory() as temp:
+            config_path = Path(temp) / "alertmanager.yaml"
+            config_path.write_text(rendered, encoding="utf-8")
+            result = subprocess.run(
+                ["amtool", "check-config", str(config_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"{result.stdout}\n{result.stderr}",
+        )
+
+    def test_monitoring_alertmanager_routes_warnings_and_criticals_to_telegram(
+        self,
+    ) -> None:
+        _, config = self.monitoring_alertmanager_rendered_config()
+        route = config["route"]
+        self.assertEqual(route["receiver"], "null")
+        self.assertEqual(route["group_by"], ["namespace"])
+        self.assertEqual(route["group_wait"], "30s")
+        self.assertEqual(route["group_interval"], "5m")
+        self.assertEqual(route["repeat_interval"], "12h")
+        self.assertEqual(
+            route["routes"],
+            [
+                {
+                    "receiver": "null",
+                    "matchers": ['alertname = "Watchdog"'],
+                },
+                {
+                    "receiver": "telegram",
+                    "matchers": ['severity =~ "warning|critical"'],
+                },
+            ],
+        )
+        cases = (
+            ("critical", {"severity": "critical"}, "telegram"),
+            ("warning", {"severity": "warning"}, "telegram"),
+            ("info", {"severity": "info"}, "null"),
+            (
+                "InfoInhibitor",
+                {"alertname": "InfoInhibitor", "severity": "info"},
+                "null",
+            ),
+            ("InfoInhibitor without severity", {"alertname": "InfoInhibitor"}, "null"),
+            ("Watchdog", {"alertname": "Watchdog"}, "null"),
+            (
+                "Watchdog with critical severity",
+                {"alertname": "Watchdog", "severity": "critical"},
+                "null",
+            ),
+            ("no labels", {}, "null"),
+        )
+        for name, labels, expected in cases:
+            with self.subTest(alert=name):
+                receiver = alertmanager_route_receiver(route, labels)
+                self.assertEqual(receiver, expected)
+
     def test_monitoring_application_is_catalogued(self) -> None:
         application = yaml.safe_load(
             (ROOT / "clusters/homelab/applications/monitoring.yaml").read_text(
@@ -5746,7 +5963,41 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         values = yaml.safe_load(chart["helm"]["values"])
         self.assertEqual(values["fullnameOverride"], "monitoring")
         self.assertIs(values["grafana"]["enabled"], False)
-        self.assertIs(values["alertmanager"]["enabled"], False)
+        self.assertEqual(
+            values["alertmanager"],
+            {
+                "enabled": True,
+                "alertmanagerSpec": {
+                    "useExistingSecret": True,
+                    "configSecret": "alertmanager-config",
+                    "nodeSelector": {
+                        "kubernetes.io/hostname": "node03",
+                    },
+                    "storage": {
+                        "volumeClaimTemplate": {
+                            "spec": {
+                                "accessModes": ["ReadWriteOnce"],
+                                "resources": {
+                                    "requests": {
+                                        "storage": "1Gi",
+                                    }
+                                },
+                                "storageClassName": "local-path",
+                            }
+                        }
+                    },
+                    "resources": {
+                        "requests": {
+                            "cpu": "25m",
+                            "memory": "64Mi",
+                        },
+                        "limits": {
+                            "memory": "128Mi",
+                        },
+                    },
+                },
+            },
+        )
         for component in (
             "kubeControllerManager",
             "kubeEtcd",
@@ -5799,6 +6050,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             self.assertNotIn(destination, projects["mouseion"]["destinations"])
         for kind in (
             {"group": "apps", "kind": "DaemonSet"},
+            {"group": "monitoring.coreos.com", "kind": "Alertmanager"},
             {"group": "monitoring.coreos.com", "kind": "Prometheus"},
             {"group": "monitoring.coreos.com", "kind": "PrometheusRule"},
             {"group": "monitoring.coreos.com", "kind": "ServiceMonitor"},
@@ -5873,8 +6125,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             )
         self.assertFalse(
             any(
-                document["kind"] == "Alertmanager"
-                or (
+                (
                     document["kind"] == "Deployment"
                     and "grafana"
                     in document["metadata"]["name"]
@@ -5886,6 +6137,50 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 for document in documents
             )
         )
+        self.assertNotIn(
+            ("Secret", "alertmanager-monitoring-alertmanager"),
+            by_kind_name,
+        )
+        alertmanager = by_kind_name[("Alertmanager", "monitoring-alertmanager")]
+        self.assertEqual(alertmanager["metadata"]["namespace"], "monitoring")
+        alertmanager_spec = alertmanager["spec"]
+        self.assertEqual(
+            alertmanager_spec["nodeSelector"]["kubernetes.io/hostname"],
+            "node03",
+        )
+        self.assertEqual(
+            alertmanager_spec["configSecret"],
+            "alertmanager-config",
+        )
+        self.assertEqual(
+            alertmanager_spec["storage"],
+            {
+                "volumeClaimTemplate": {
+                    "spec": {
+                        "accessModes": ["ReadWriteOnce"],
+                        "resources": {
+                            "requests": {
+                                "storage": "1Gi",
+                            }
+                        },
+                        "storageClassName": "local-path",
+                    }
+                }
+            },
+        )
+        self.assertEqual(
+            alertmanager_spec["resources"],
+            {
+                "requests": {
+                    "cpu": "25m",
+                    "memory": "64Mi",
+                },
+                "limits": {
+                    "memory": "128Mi",
+                },
+            },
+        )
+        self.assertNotIn("cpu", alertmanager_spec["resources"]["limits"])
         kubelet = by_kind_name[("ServiceMonitor", "monitoring-kubelet")]
         endpoints = kubelet["spec"]["endpoints"]
         self.assertTrue(endpoints)

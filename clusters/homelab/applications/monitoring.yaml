@@ -21,7 +21,27 @@ spec:
           grafana:
             enabled: false
           alertmanager:
-            enabled: false
+            enabled: true
+            alertmanagerSpec:
+              useExistingSecret: true
+              configSecret: alertmanager-config
+              nodeSelector:
+                kubernetes.io/hostname: node03
+              storage:
+                volumeClaimTemplate:
+                  spec:
+                    accessModes:
+                      - ReadWriteOnce
+                    resources:
+                      requests:
+                        storage: 1Gi
+                    storageClassName: local-path
+              resources:
+                requests:
+                  cpu: 25m
+                  memory: 64Mi
+                limits:
+                  memory: 128Mi
           prometheus:
             prometheusSpec:
               nodeSelector:
