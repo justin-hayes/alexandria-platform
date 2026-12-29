@@ -25,6 +25,8 @@ spec:
             envFromSecret: grafana-github
             env:
               GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION: "true"
+            image:
+              sha: ce7112ab369315cb1d90ba3ac550e8587363a4fa2e80723f911100fb3d9d88b6
             grafana.ini:
               server:
                 domain: grafana.apps.justinhayes.me
@@ -36,15 +38,31 @@ spec:
               auth.github:
                 enabled: true
                 allow_sign_up: true
+                allow_assign_grafana_admin: true
                 role_attribute_path: "[id==`1644362`][0] && 'GrafanaAdmin'"
                 role_attribute_strict: true
             rbac:
               namespaced: true
             sidecar:
+              image:
+                sha: a6f9a9bde1336eeeda080b1fd09c9c4e4b44b6186f698e5210cd9aead4e9b5aa
               dashboards:
                 resource: configmap
+                searchNamespace: monitoring
+                skipReload: true
               datasources:
                 resource: configmap
+                searchNamespace: monitoring
+                skipReload: true
+                initDatasources: true
+                restartPolicy: Always
+                startupProbe:
+                  httpGet:
+                    path: /healthz
+                    port: 8082
+                  initialDelaySeconds: 5
+                  periodSeconds: 5
+                  failureThreshold: 60
             testFramework:
               enabled: false
             resources:
@@ -56,6 +74,8 @@ spec:
           alertmanager:
             enabled: true
             alertmanagerSpec:
+              image:
+                sha: 119b3e19cce07506f67348681215e44d0e5ffe3e3061e80b9c429ba7ebd56eed
               useExistingSecret: true
               configSecret: alertmanager-config
               nodeSelector:
@@ -76,7 +96,13 @@ spec:
                 limits:
                   memory: 128Mi
           prometheus:
+            serviceAccount:
+              createTokenSecret: false
+            controlPlaneScrapeClass:
+              enabled: true
             prometheusSpec:
+              image:
+                sha: cc27bd40a811a539a63172b72dfe244b1c20a61ef64636d15c237b0e680e03b9
               nodeSelector:
                 kubernetes.io/hostname: node03
               retention: 30d
@@ -104,6 +130,8 @@ spec:
               tlsConfig:
                 insecureSkipVerify: false
           kube-state-metrics:
+            image:
+              sha: bf09d9eb888c7d1245005957b2749e8ae6418fc47c65c1ad0683ffc44752628f
             collectors:
               - certificatesigningrequests
               - configmaps
@@ -144,6 +172,17 @@ spec:
                 enabled: true
               patch:
                 enabled: false
+              mutatingWebhookConfiguration:
+                annotations:
+                  argocd.argoproj.io/sync-wave: "1"
+              validatingWebhookConfiguration:
+                annotations:
+                  argocd.argoproj.io/sync-wave: "1"
+            image:
+              sha: 74b352e49e46697084ed442274f2b252adfc24930622266be9429a3dbc50a5d6
+            prometheusConfigReloader:
+              image:
+                sha: db1967492a25fd81bbbc3ed15932879a56f4ad421bbe22923087dd6776ad2fe2
             resources:
               requests:
                 cpu: 50m
@@ -152,6 +191,8 @@ spec:
                 memory: 256Mi
           prometheus-node-exporter:
             namespaceOverride: monitoring-node
+            image:
+              digest: "sha256:6a6f3d5827f79bf08ac881f2914cec36a1e3b77b9eeb4891bfb847bdfda86123"
             resources:
               requests:
                 cpu: 25m

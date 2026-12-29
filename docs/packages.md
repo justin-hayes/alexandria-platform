@@ -237,9 +237,12 @@ chart-backed packages carry nonzero resource-level
 `argocd.argoproj.io/sync-wave` annotations so they apply after their chart's
 CRDs and controllers. The exceptions are `operator-oauth`, which the Tailscale
 operator mounts and so applies before the chart in the wave of its Namespace,
-and Mouseion's `HTTPRoute`, which applies in wave `"0"` with the chart's
+Mouseion's `HTTPRoute`, which applies in wave `"0"` with the chart's
 Deployments and Services so the public route does not wait for the NLP model
-download. Every child
+download, and the monitoring package, whose Namespaces, `ExternalSecret`s and
+`CiliumNetworkPolicy` resources apply in wave `"-1"` before the chart workloads
+so default-deny and allow policies precede them, while its `HTTPRoute` applies
+in wave `"1"`. Every child
 Application sets `Prune=confirm` in both its `argocd.argoproj.io/sync-options`
 annotation and `spec.syncPolicy.syncOptions`, and carries the
 `resources-finalizer.argocd.argoproj.io` finalizer so deletion cascades.
@@ -455,7 +458,10 @@ good manifests again; pruning still needs confirmation. See
 The `monitoring` package installs `kube-prometheus-stack` chart `96.11.2` from
 `https://prometheus-community.github.io/helm-charts` in wave 16, with release
 name and `fullnameOverride` `monitoring` and the required
-`ServerSideApply=true` sync option. Its local `components/monitoring` source
+`ServerSideApply=true` sync option. Every rendered monitoring container image,
+including the Prometheus, Alertmanager, operator, config reloader, Node
+Exporter, kube-state-metrics and Grafana images and the Grafana sidecar, is
+pinned by digest in the chart values. Its local `components/monitoring` source
 declares Namespace `monitoring` with restricted Pod Security and the
 `alexandria.io/gateway-access: "true"` label, and Namespace `monitoring-node`
 with privileged Pod Security, both in resource sync-wave `-1` with prune
@@ -470,9 +476,12 @@ with a 1 GiB `ReadWriteOnce` `local-path` claim, uses the existing
 GitHub OAuth client ID and secret from Secret `grafana-github` via
 `envFromSecret`, takes its sign-in settings from the chart ConfigMap with the
 GitHub provider enabled, login form and anonymous access off, initial
-administrator creation disabled, and `role_attribute_strict` with the numeric
-user ID role expression, has its role namespaced, reads only ConfigMaps in
-its sidecars, and disables the test framework. Node Exporter runs alone in
+administrator creation disabled, `allow_assign_grafana_admin` enabled, and
+`role_attribute_strict` with the numeric user ID role expression, has its role
+namespaced, reads only ConfigMaps in its sidecars restricted to the
+`monitoring` namespace, skips sidecar reload calls, runs the datasources
+sidecar as a native init container with a startup probe, and disables the test
+framework. Node Exporter runs alone in
 `monitoring-node` and exposes host network and process metrics; its Service
 and ServiceMonitor live there too. Prometheus verifies kubelet certificates,
 and the operator's admission webhook certificate comes from cert-manager with
@@ -488,7 +497,7 @@ limit, the operator and kube-state-metrics request 50m and 128Mi with a 256Mi
 memory limit, and Node Exporter requests 25m and 32Mi with a 64Mi memory
 limit. Its local
 `components/monitoring` source also declares five `CiliumNetworkPolicy`
-resources in resource sync-wave `1`, all denying ingress by default in
+resources in resource sync-wave `-1`, all denying ingress by default in
 `monitoring` and `monitoring-node` while leaving egress unrestricted: the
 default-deny policies, `allow-monitoring-internal` allowing all ingress from
 Pods in the `monitoring` namespace, `allow-apiserver-to-operator` allowing
@@ -498,9 +507,10 @@ to reach Grafana Pods on TCP 3000. Node Exporter's host-network traffic is not
 covered by these policies. The same local source declares
 `ExternalSecret alertmanager-config` in resource sync-wave `-1`, which
 materializes Secret `alertmanager-config` key `alertmanager.yaml` from
-Bitwarden keys `monitoring.telegram.bot_token`,
-`monitoring.telegram.chat_id` and `monitoring.healthchecks.ping_url` through a
-Go template, and `ExternalSecret grafana-github` in resource sync-wave `-1`,
+Bitwarden keys `monitoring.alertmanager-config.telegram_bot_token`,
+`monitoring.alertmanager-config.telegram_chat_id` and
+`monitoring.alertmanager-config.healthchecks_ping_url` through a Go template,
+and `ExternalSecret grafana-github` in resource sync-wave `-1`,
 which materializes Secret `grafana-github` keys
 `GF_AUTH_GITHUB_CLIENT_ID` and `GF_AUTH_GITHUB_CLIENT_SECRET` from Bitwarden
 keys `monitoring.grafana-github.client_id` and
@@ -509,8 +519,10 @@ in resource sync-wave `1` for host `grafana.apps.justinhayes.me`, attached to
 Gateway `platform-gateway/shared`, routing to Service `monitoring-grafana` port
 80. Its Alertmanager configuration copies the chart's default `global` and
 `inhibit_rules`, routes `Watchdog` only to the `healthchecks` webhook receiver
-at the Healthchecks.io ping URL every 5 minutes with recovery notifications
-off, routes `warning` or `critical` alerts to the Telegram receiver with
+at the Healthchecks.io ping URL with route `group_interval: 5m` and
+`repeat_interval: 4m` for an effective 5-minute cadence with Alertmanager's
+post-send deduplication and recovery notifications off, routes `warning` or
+`critical` alerts to the Telegram receiver with
 recovery notifications enabled, and leaves `info` and `InfoInhibitor`
 unmatched at the root `null` receiver. The `monitoring` Application owns the
 chart resources, the two Namespaces, the network policies, the Alertmanager
