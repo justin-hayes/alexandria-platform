@@ -6307,6 +6307,13 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertNotIn("login", ini["auth.github"]["role_attribute_path"])
         grafana_deployment = by_kind_name[("Deployment", "monitoring-grafana")]
         self.assertEqual(grafana_deployment["metadata"]["namespace"], "monitoring")
+        grafana_pod_labels = grafana_deployment["spec"]["template"]["metadata"][
+            "labels"
+        ]
+        for key, value in MONITORING_POLICIES[
+            ("monitoring", "allow-gateway-to-grafana")
+        ]["endpointSelector"]["matchLabels"].items():
+            self.assertEqual(grafana_pod_labels.get(key), value)
         grafana_pod = grafana_deployment["spec"]["template"]["spec"]
         grafana_containers = {
             container["name"]: container
