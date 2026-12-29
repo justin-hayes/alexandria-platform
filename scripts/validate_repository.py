@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 import re
+import subprocess
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -84,12 +85,21 @@ MOUSEION_ROUTE_HOST = "mouseion.apps.justinhayes.me"
 MOUSEION_WEB_SERVICE = "mouseion-web"
 MOUSEION_IMAGE_REPOSITORY = "ghcr.io/justin-hayes/mouseion"
 SHA256_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+MOUSEION_FOLLOW_VALUES = frozenset({"main", "hold"})
 MOUSEION_RELEASE_FIELDS = {
+    "follow": set(),
     "chart": {"version", "digest"},
     "web": {"digest"},
     "nlp": {"digest"},
     "dictionary": {"version", "digest"},
 }
+UPDATER_PIN_PATHS = frozenset(
+    {
+        "clusters/homelab/applications/mouseion.yaml",
+        "validation/catalog.json",
+        "workloads/mouseion/release.yaml",
+    }
+)
 # The memory the NLP service (serving and model download) may use; a Node
 # offers about 7.2 GiB (spec #4455, ADR 0209 measures a 2.5-3.1 GB peak).
 MOUSEION_NLP_MEMORY_REQUEST = "3Gi"
@@ -3919,20 +3929,31 @@ def load_mouseion_release(root: Path = ROOT) -> tuple[dict, list[str]]:
         not isinstance(release, dict)
         or set(release) != set(MOUSEION_RELEASE_FIELDS)
         or any(
-            set(_mapping(release[name])) != fields
+            fields
+            and (
+                not isinstance(release.get(name), dict)
+                or set(release[name]) != fields
+            )
             for name, fields in MOUSEION_RELEASE_FIELDS.items()
         )
     ):
         return {}, [
             report(
                 path,
-                "must hold exactly chart, web, nlp and dictionary with their "
-                "digests and versions",
+                "must hold exactly follow, chart, web, nlp and dictionary with the "
+                "required fields and values",
                 root,
             )
         ]
     failures = []
+    if (
+        not isinstance(release.get("follow"), str)
+        or release["follow"] not in MOUSEION_FOLLOW_VALUES
+    ):
+        failures.append(report(path, "follow must be main or hold", root))
     for name, entry in release.items():
+        if name == "follow":
+            continue
         if not SHA256_DIGEST.fullmatch(str(entry["digest"])):
             failures.append(report(path, f"{name}.digest must be a sha256 digest", root))
     if not EXACT_CHART_VERSION.match(str(release["chart"]["version"])):
@@ -4369,6 +4390,138 @@ def mouseion_chart_failures(
     return failures
 
 
+def _run_git(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", *args], cwd=repo, capture_output=True, check=False
+    )
+
+
+def _parse_updater_file(path: str, content: str) -> object:
+    if path.endswith(".json"):
+        return json.loads(content)
+    return yaml.safe_load(content)
+
+
+def _drop_key(container: object, key: str) -> None:
+    if isinstance(container, dict):
+        container.pop(key, None)
+
+
+def _normalize_updater_file(path: str, document: object) -> None:
+    if not isinstance(document, dict):
+        return
+    if path == "clusters/homelab/applications/mouseion.yaml":
+        spec = document.get("spec")
+        if not isinstance(spec, dict):
+            return
+        sources = spec.get("sources")
+        candidates = sources if isinstance(sources, list) else [spec.get("source")]
+        for source in candidates:
+            if isinstance(source, dict) and source.get("repoURL") == MOUSEION_CHART_URL:
+                source.pop("targetRevision", None)
+        return
+    if path == "validation/catalog.json":
+        applications = document.get("applications")
+        if not isinstance(applications, list):
+            return
+        for application in applications:
+            if (
+                isinstance(application, dict)
+                and application.get("name") == MOUSEION_APPLICATION_NAME
+            ):
+                _drop_key(application.get("chart"), "version")
+        return
+    if path == "workloads/mouseion/release.yaml":
+        for section, key in (
+            ("chart", "version"),
+            ("chart", "digest"),
+            ("web", "digest"),
+            ("nlp", "digest"),
+        ):
+            _drop_key(document.get(section), key)
+
+
+def _difference(old: object, new: object, path: str = "") -> str | None:
+    if type(old) is not type(new):
+        return path or "<document>"
+    if isinstance(old, dict):
+        for key in sorted(set(old) | set(new), key=str):
+            sub = f"{path}.{key}" if path else str(key)
+            if key not in old or key not in new:
+                return sub
+            difference = _difference(old[key], new[key], sub)
+            if difference is not None:
+                return difference
+        return None
+    if isinstance(old, list):
+        if len(old) != len(new):
+            return f"{path} (length)" if path else "list length"
+        for index, (old_item, new_item) in enumerate(zip(old, new)):
+            sub = f"{path}[{index}]"
+            difference = _difference(old_item, new_item, sub)
+            if difference is not None:
+                return difference
+        return None
+    if old != new:
+        return path or "<document>"
+    return None
+
+
+def check_updater_diff(base: str, root: Path | None = None) -> list[str]:
+    """Refuse updater changes outside the six Mouseion pin values.
+
+    Compares the committed tree at ``base`` with ``HEAD`` and ignores only the
+    allowed pin fields when parsing the three permitted files. Comments are
+    ignored by YAML parsing, so a comment-only change in an allowed file passes.
+    """
+    repo = root if root is not None else Path.cwd()
+    diff = _run_git(repo, "diff", "--name-only", "--no-renames", base, "HEAD")
+    if diff.returncode != 0:
+        detail = diff.stderr.decode("utf-8", "replace").strip()
+        return [f"updater-diff: cannot compare {base} with HEAD: {detail}"]
+    failures: list[str] = []
+    changed = [
+        line for line in diff.stdout.decode("utf-8", "replace").splitlines() if line
+    ]
+    for path in changed:
+        if path not in UPDATER_PIN_PATHS:
+            failures.append(
+                f"{path}: updater may change only the pin values in "
+                + ", ".join(sorted(UPDATER_PIN_PATHS))
+            )
+    for path in sorted(UPDATER_PIN_PATHS & set(changed)):
+        contents: dict[str, str] = {}
+        for label, revision in (("base", base), ("HEAD", "HEAD")):
+            shown = _run_git(repo, "show", f"{revision}:{path}")
+            if shown.returncode != 0:
+                detail = shown.stderr.decode("utf-8", "replace").strip()
+                failures.append(
+                    f"{path}: missing from {label} version ({detail})"
+                )
+                break
+            try:
+                contents[label] = shown.stdout.decode("utf-8")
+            except UnicodeDecodeError as error:
+                failures.append(f"{path}: {label} version is not UTF-8: {error}")
+                break
+        else:
+            try:
+                old = _parse_updater_file(path, contents["base"])
+                new = _parse_updater_file(path, contents["HEAD"])
+            except (ValueError, yaml.YAMLError) as error:
+                failures.append(f"{path}: invalid YAML/JSON: {error}")
+                continue
+            _normalize_updater_file(path, old)
+            _normalize_updater_file(path, new)
+            difference = _difference(old, new)
+            if difference is not None:
+                failures.append(
+                    f"{path}: updater may change only the pin values "
+                    f"({difference} differs)"
+                )
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -4380,6 +4533,7 @@ def main() -> int:
             "immutable",
             "catalog",
             "event-text",
+            "updater-diff",
         ),
     )
     parser.add_argument("path", nargs="?")
@@ -4419,6 +4573,10 @@ def main() -> int:
             + check_mouseion_route()
             + check_mouseion_release()
         )
+    elif args.check == "updater-diff":
+        if not args.path:
+            parser.error("updater-diff requires a base revision")
+        failures = check_updater_diff(args.path)
     else:
         failures = (
             check_secrets()

@@ -39,7 +39,7 @@ flowchart LR
 | `local-path-storage` | Provides the default `local-path` storage class from a directory on each Node. | local source | 12 |
 | `metrics-server` | Supplies Node and Pod CPU and memory figures to `kubectl top`. | local source | 13 |
 | `mouseion-boundary` | Creates the active Mouseion namespace, with gateway access, limits, network policies, CA, cache claims and secrets. | local source | 14 |
-| `mouseion` | Runs Mouseion from its pinned published chart, one values file and wave-0 route. | `2.1.1` | 15 |
+| `mouseion` | Runs Mouseion from its pinned published chart, one values file and wave-0 route. | pinned in release.yaml | 15 |
 
 Application `mouseion` is the active Mouseion Workload Application in the
 restricted `mouseion` project (wave 15). Its chart source is the published OCI

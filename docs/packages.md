@@ -356,8 +356,11 @@ Application, a `mouseion` Application in another project, a chart version,
 chart source URL or chart path differing from the pin, a release name other
 than `mouseion`, and a route to another host or with another shape.
 
-`release.yaml` pins the Mouseion release: the chart version and manifest digest,
-the web and NLP image digests, and the dictionary image digest and version.
+`release.yaml` pins the Mouseion release: its `follow` setting (`main` or
+`hold`, initially `hold`), the chart version and manifest digest, the web and
+NLP image digests, and the dictionary image digest and version. On `hold` the
+updater does nothing; setting `main` resumes automatic main-build updates
+(`alexandria-infra` ADR 0017 §3).
 `values.yaml` is the complete set of chart values, with LLM features on using
 model `gpt-5.6-luna`, reasoning effort `low`, idiom reasoning effort `medium`,
 reasoning effort support on, and Secret `mouseion-llm` key `api-key`; the base
@@ -398,19 +401,25 @@ not used. The result must:
 The `mouseion` `AppProject` is checked both as written and as each catalog root
 renders it.
 
-To move to a new release, change every pin together in one reviewed change:
+To move to a new release by hand, change the pin values together in one
+reviewed change in the three pin files:
 
 - `workloads/mouseion/release.yaml`: the chart version, chart digest, web and
   NLP image digests, and the dictionary version and digest when it changes;
-- the dictionary image digest in `workloads/mouseion/values.yaml` when it
-  changes (the chart has no default for it);
-- the expected release map `MOUSEION_RELEASE` in
-  `tests/test_validate_repository.py`, including its version and digest strings;
 - the Mouseion Application's chart `targetRevision` in
   `clusters/homelab/applications/mouseion.yaml`;
-- the Mouseion chart `version` in `validation/catalog.json`;
-- any other version or digest literal asserted in tests, the package table in
-  `README.md`, and this document.
+- the Mouseion chart `version` in `validation/catalog.json`.
+
+When the dictionary changes, also update the dictionary image digest in
+`workloads/mouseion/values.yaml` (the chart has no default for it); the
+dictionary stays manual (`alexandria-infra` ADR 0017 §1). Tests and the package
+table derive from `release.yaml` rather than repeating the moving pins.
+
+The updater maintains main builds by changing only the pin values in those
+three files, and `scripts/validate_repository.py updater-diff <base>` refuses
+any other change, including `follow` and the dictionary pin (`alexandria-infra`
+ADR 0017 §2). The workflow runs that check for branch `automation/mouseion`
+using the script from `main`.
 
 Then run the validation and render checks:
 
@@ -419,8 +428,6 @@ python3 scripts/validate_repository.py all
 python3 -m unittest discover -s tests
 python3 scripts/render_sources.py --output rendered
 ```
-
-The test repeats the pins on purpose.
 
 The `mouseion` AppProject allows only the platform Git repository, the exact
 chart URL `oci://ghcr.io/justin-hayes/mouseion/chart`, the `mouseion`
