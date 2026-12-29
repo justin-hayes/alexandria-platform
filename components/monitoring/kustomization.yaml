@@ -3,3 +3,7 @@ kind: Kustomization
 resources:
   - namespace.yaml
   - namespace-node.yaml
+  - default-deny.yaml
+  - default-deny-node.yaml
+  - allow-monitoring-internal.yaml
+  - allow-apiserver-to-operator.yaml

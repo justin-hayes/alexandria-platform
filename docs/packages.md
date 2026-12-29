@@ -473,7 +473,14 @@ rules stay unchanged. Prometheus, the operator, kube-state-metrics and Node
 Exporter set CPU and memory requests and memory limits without CPU limits;
 Prometheus requests 250m and 1Gi with a 2Gi memory limit, the operator and
 kube-state-metrics request 50m and 128Mi with a 256Mi memory limit, and Node
-Exporter requests 25m and 32Mi with a 64Mi memory limit. The `monitoring`
-Application owns only the chart resources, the two Namespaces and its catalog
-entry; Alertmanager, Grafana, their Secrets, and the namespace network
-policies are added by later packages.
+Exporter requests 25m and 32Mi with a 64Mi memory limit. Its local
+`components/monitoring` source also declares four `CiliumNetworkPolicy`
+resources in resource sync-wave `1`, all denying ingress by default in
+`monitoring` and `monitoring-node` while leaving egress unrestricted: the
+default-deny policies, `allow-monitoring-internal` allowing all ingress from
+Pods in the `monitoring` namespace, and `allow-apiserver-to-operator` allowing
+the API server and remote Nodes to reach the Prometheus operator webhook on
+TCP 10250. Node Exporter's host-network traffic is not covered by these
+policies. The `monitoring` Application owns only the chart resources, the two
+Namespaces, the network policies and its catalog entry; Alertmanager, Grafana
+and their Secrets are added by later packages.
