@@ -5771,7 +5771,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 self.assertEqual(document["spec"], MONITORING_POLICIES[key])
                 self.assertEqual(
                     document["metadata"].get("annotations"),
-                    {"argocd.argoproj.io/sync-wave": "1"},
+                    {"argocd.argoproj.io/sync-wave": "-1"},
                 )
                 self.assertNotIn("egress", document["spec"])
 
@@ -5828,9 +5828,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 for item in spec["data"]
             },
             {
-                "telegram_bot_token": "monitoring.telegram.bot_token",
-                "telegram_chat_id": "monitoring.telegram.chat_id",
-                "healthchecks_ping_url": "monitoring.healthchecks.ping_url",
+                "telegram_bot_token": "monitoring.alertmanager-config.telegram_bot_token",
+                "telegram_chat_id": "monitoring.alertmanager-config.telegram_chat_id",
+                "healthchecks_ping_url": "monitoring.alertmanager-config.healthchecks_ping_url",
             },
         )
         self.assertEqual(self.validator._check_external_secret(secret), [])
@@ -5924,7 +5924,8 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             [
                 {
                     "receiver": "healthchecks",
-                    "repeat_interval": "5m",
+                    "group_interval": "5m",
+                    "repeat_interval": "4m",
                     "matchers": ['alertname = "Watchdog"'],
                 },
                 {
@@ -5933,7 +5934,8 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 },
             ],
         )
-        self.assertEqual(route["routes"][0]["repeat_interval"], "5m")
+        self.assertEqual(route["routes"][0]["group_interval"], "5m")
+        self.assertEqual(route["routes"][0]["repeat_interval"], "4m")
         self.assertIs(config["receivers"][2]["webhook_configs"][0]["send_resolved"], False)
         cases = (
             ("critical", {"severity": "critical"}, "telegram"),
@@ -6089,6 +6091,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "persistence": {"enabled": False},
                 "envFromSecret": "grafana-github",
                 "env": {"GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION": "true"},
+                "image": {
+                    "sha": "ce7112ab369315cb1d90ba3ac550e8587363a4fa2e80723f911100fb3d9d88b6",
+                },
                 "grafana.ini": {
                     "server": {
                         "domain": "grafana.apps.justinhayes.me",
@@ -6099,6 +6104,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     "auth.github": {
                         "enabled": True,
                         "allow_sign_up": True,
+                        "allow_assign_grafana_admin": True,
                         "role_attribute_path": (
                             "[id==`1644362`][0] && 'GrafanaAdmin'"
                         ),
@@ -6107,8 +6113,30 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 },
                 "rbac": {"namespaced": True},
                 "sidecar": {
-                    "dashboards": {"resource": "configmap"},
-                    "datasources": {"resource": "configmap"},
+                    "image": {
+                        "sha": "a6f9a9bde1336eeeda080b1fd09c9c4e4b44b6186f698e5210cd9aead4e9b5aa",
+                    },
+                    "dashboards": {
+                        "resource": "configmap",
+                        "searchNamespace": "monitoring",
+                        "skipReload": True,
+                    },
+                    "datasources": {
+                        "resource": "configmap",
+                        "searchNamespace": "monitoring",
+                        "skipReload": True,
+                        "initDatasources": True,
+                        "restartPolicy": "Always",
+                        "startupProbe": {
+                            "httpGet": {
+                                "path": "/healthz",
+                                "port": 8082,
+                            },
+                            "initialDelaySeconds": 5,
+                            "periodSeconds": 5,
+                            "failureThreshold": 60,
+                        },
+                    },
                 },
                 "testFramework": {"enabled": False},
                 "resources": {
@@ -6123,6 +6151,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             {
                 "enabled": True,
                 "alertmanagerSpec": {
+                    "image": {
+                        "sha": "119b3e19cce07506f67348681215e44d0e5ffe3e3061e80b9c429ba7ebd56eed",
+                    },
                     "useExistingSecret": True,
                     "configSecret": "alertmanager-config",
                     "nodeSelector": {
@@ -6249,6 +6280,16 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             (document["kind"], document["metadata"]["name"]): document
             for document in documents
         }
+        self.assertNotIn(("Secret", "monitoring-prometheus-token"), by_kind_name)
+        self.assertEqual(
+            [
+                document["metadata"]["name"]
+                for document in documents
+                if document["kind"] == "Secret"
+                and document.get("type") == "kubernetes.io/service-account-token"
+            ],
+            [],
+        )
         for document in documents:
             self.assertNotIn(document["kind"], {"Job", "CronJob"})
             annotations = document["metadata"].get("annotations") or {}
@@ -6278,6 +6319,18 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 ],
                 "monitoring/monitoring-admission",
             )
+            self.assertEqual(
+                webhook["metadata"]["annotations"][
+                    "argocd.argoproj.io/sync-wave"
+                ],
+                "1",
+            )
+            self.assertFalse(
+                any(
+                    str(key).startswith("helm.sh/hook")
+                    for key in webhook["metadata"]["annotations"]
+                )
+            )
         grafana_config = by_kind_name[("ConfigMap", "monitoring-grafana")]
         self.assertEqual(
             set(grafana_config["data"]),
@@ -6297,6 +6350,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertEqual(ini["auth.anonymous"]["enabled"], "false")
         self.assertEqual(ini["auth.github"]["enabled"], "true")
         self.assertEqual(ini["auth.github"]["allow_sign_up"], "true")
+        self.assertEqual(
+            ini["auth.github"]["allow_assign_grafana_admin"], "true"
+        )
         self.assertEqual(ini["auth.github"]["role_attribute_strict"], "true")
         self.assertEqual(
             ini["auth.github"]["role_attribute_path"],
@@ -6349,12 +6405,62 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     variable.get("valueFrom") or {},
                     f"{container['name']} reads an admin Secret",
                 )
-        for sidecar in ("grafana-sc-dashboard", "grafana-sc-datasources"):
-            sidecar_environment = {
-                variable["name"]: variable.get("value")
-                for variable in grafana_containers[sidecar].get("env") or []
+        self.assertEqual(
+            set(grafana_containers),
+            {"grafana-sc-dashboard", "grafana"},
+        )
+        dashboard_environment = {
+            variable["name"]: variable.get("value")
+            for variable in grafana_containers["grafana-sc-dashboard"].get(
+                "env"
+            )
+            or []
+        }
+        self.assertEqual(dashboard_environment["RESOURCE"], "configmap")
+        self.assertEqual(dashboard_environment["NAMESPACE"], "monitoring")
+        self.assertNotIn("SCRIPT", dashboard_environment)
+        self.assertNotIn("RELOAD_URL", dashboard_environment)
+        grafana_init_containers = {
+            container["name"]: container
+            for container in grafana_pod.get("initContainers") or []
+        }
+        self.assertEqual(
+            set(grafana_init_containers),
+            {"grafana-init-sc-datasources"},
+        )
+        datasources_init = grafana_init_containers[
+            "grafana-init-sc-datasources"
+        ]
+        self.assertEqual(datasources_init["restartPolicy"], "Always")
+        self.assertEqual(
+            datasources_init["startupProbe"],
+            {
+                "httpGet": {
+                    "path": "/healthz",
+                    "port": 8082,
+                },
+                "initialDelaySeconds": 5,
+                "periodSeconds": 5,
+                "failureThreshold": 60,
+            },
+        )
+        datasources_environment = {
+            variable["name"]: variable.get("value")
+            for variable in datasources_init.get("env") or []
+        }
+        self.assertEqual(datasources_environment["RESOURCE"], "configmap")
+        self.assertEqual(datasources_environment["NAMESPACE"], "monitoring")
+        self.assertEqual(datasources_environment["METHOD"], "WATCH")
+        self.assertNotIn("SCRIPT", datasources_environment)
+        self.assertNotIn("RELOAD_URL", datasources_environment)
+        for container in list(grafana_pod["containers"]) + list(
+            grafana_pod.get("initContainers") or []
+        ):
+            environment_names = {
+                variable["name"] for variable in container.get("env") or []
             }
-            self.assertEqual(sidecar_environment["RESOURCE"], "configmap")
+            self.assertNotIn("SCRIPT", environment_names)
+            self.assertNotIn("RELOAD_URL", environment_names)
         self.assertFalse(
             any(
                 "secret" in volume
@@ -6502,6 +6608,33 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "podMonitorSelector",
         ):
             self.assertEqual(spec[selector], {})
+        self.assertEqual(
+            spec["scrapeClasses"],
+            [
+                {
+                    "name": "kube-prometheus-stack-control-plane",
+                    "authorization": {
+                        "type": "Bearer",
+                        "credentialsFile": (
+                            "/var/run/secrets/kubernetes.io/"
+                            "serviceaccount/token"
+                        ),
+                    },
+                }
+            ],
+        )
+        for name in (
+            "monitoring-kubelet",
+            "monitoring-apiserver",
+            "monitoring-coredns",
+        ):
+            monitor = by_kind_name[("ServiceMonitor", name)]
+            self.assertEqual(
+                monitor["spec"]["scrapeClass"],
+                "kube-prometheus-stack-control-plane",
+            )
+            for endpoint in monitor["spec"]["endpoints"]:
+                self.assertNotIn("authorization", endpoint)
         prometheus_resources = {
             "requests": {"cpu": "250m", "memory": "1Gi"},
             "limits": {"memory": "2Gi"},
@@ -6539,6 +6672,10 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
         self.assertNotIn(
             "cpu", node_exporter_container["resources"]["limits"]
+        )
+        self.assertIn(
+            "@sha256:6a6f3d5827f79bf08ac881f2914cec36a1e3b77b9eeb4891bfb847bdfda86123",
+            node_exporter_container["image"],
         )
         kube_state_metrics = by_kind_name[
             ("Deployment", "monitoring-kube-state-metrics")
@@ -6605,6 +6742,65 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             ("PrometheusRule", "monitoring-kubernetes-system-kubelet"),
             by_kind_name,
         )
+        image_references: list[tuple[str, str, str, str]] = []
+        for document in documents:
+            pod_spec = None
+            if document["kind"] in {
+                "Deployment",
+                "StatefulSet",
+                "DaemonSet",
+                "ReplicaSet",
+                "Job",
+            }:
+                pod_spec = document["spec"]["template"]["spec"]
+            elif document["kind"] == "CronJob":
+                pod_spec = document["spec"]["jobTemplate"]["spec"]["template"][
+                    "spec"
+                ]
+            elif document["kind"] == "Pod":
+                pod_spec = document["spec"]
+            if pod_spec is None:
+                continue
+            for field in (
+                "initContainers",
+                "containers",
+                "ephemeralContainers",
+            ):
+                for container in pod_spec.get(field) or []:
+                    image_references.append(
+                        (
+                            document["kind"],
+                            document["metadata"]["name"],
+                            container["name"],
+                            container["image"],
+                        )
+                    )
+        for kind, name in (
+            ("Prometheus", "monitoring-prometheus"),
+            ("Alertmanager", "monitoring-alertmanager"),
+        ):
+            image_references.append(
+                (
+                    kind,
+                    name,
+                    "spec.image",
+                    by_kind_name[(kind, name)]["spec"]["image"],
+                )
+            )
+        self.assertTrue(image_references)
+        for kind, name, container, image in image_references:
+            with self.subTest(kind=kind, name=name, container=container):
+                self.assertIn("@sha256:", image)
+        operator_arguments = by_kind_name[
+            ("Deployment", "monitoring-operator")
+        ]["spec"]["template"]["spec"]["containers"][0]["args"]
+        config_reloader_arguments = [
+            argument
+            for argument in operator_arguments
+            if argument.startswith("--prometheus-config-reloader=")
+        ]
+        self.assertEqual(len(config_reloader_arguments), 1)
+        self.assertIn("@sha256:", config_reloader_arguments[0])
 
     def test_secret_scan_skips_only_explicit_known_bad_fixtures(self) -> None:
         leak_content = "token: " + "abcdefghijklmnopqrstuvwxyz123456\n"
