@@ -5921,8 +5921,6 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             with self.subTest(alert=name):
                 receiver = alertmanager_route_receiver(route, labels)
                 self.assertEqual(receiver, expected)
-                if expected != "telegram":
-                    self.assertNotEqual(receiver, "telegram")
 
     def test_monitoring_application_is_catalogued(self) -> None:
         application = yaml.safe_load(
