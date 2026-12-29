@@ -148,6 +148,16 @@ class MouseionChartPullTests(unittest.TestCase):
         self.assertNotIn("--version", command)
 
 
+class ValueLoaderTests(unittest.TestCase):
+    def test_a_bare_equals_sign_loads_as_a_string(self) -> None:
+        renderer = load_renderer()
+        with mock.patch.object(
+            Path, "read_text", return_value="enum: ['!=', =]\n"
+        ):
+            documents = renderer.load_documents(ROOT / "values.yaml")
+        self.assertEqual(documents, [{"enum": ["!=", "="]}])
+
+
 class CatalogRootTests(unittest.TestCase):
     def test_the_rendered_mouseion_project_is_judged(self) -> None:
         renderer = load_renderer()
