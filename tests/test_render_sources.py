@@ -158,6 +158,188 @@ class ValueLoaderTests(unittest.TestCase):
         self.assertEqual(documents, [{"enum": ["!=", "="]}])
 
 
+class ProjectKindTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.renderer = load_renderer()
+
+    def check(
+        self,
+        documents: list[dict],
+        projects: dict[str, dict],
+        *,
+        project: str = "platform",
+        crd_scopes: dict[tuple[str, str], str] | None = None,
+        application: str = "demo",
+    ) -> list[str]:
+        return self.renderer.project_kind_failures(
+            application,
+            {
+                "kind": "Application",
+                "metadata": {"name": application},
+                "spec": {"project": project},
+            },
+            documents,
+            projects,
+            crd_scopes or {},
+        )
+
+    @staticmethod
+    def project(
+        name: str,
+        *,
+        cluster: list[dict] | None = None,
+        namespace: list[dict] | None = None,
+    ) -> dict:
+        return {
+            "kind": "AppProject",
+            "metadata": {"name": name},
+            "spec": {
+                "clusterResourceWhitelist": cluster or [],
+                "namespaceResourceWhitelist": namespace or [],
+            },
+        }
+
+    def test_disallowed_namespaced_kind_fails(self) -> None:
+        projects = {"platform": self.project("platform")}
+        failures = self.check(
+            [{"apiVersion": "v1", "kind": "ConfigMap"}], projects
+        )
+        self.assertEqual(
+            failures,
+            [
+                "Application 'demo': group '' kind 'ConfigMap' is not allowed "
+                "by AppProject 'platform' namespaceResourceWhitelist"
+            ],
+        )
+
+    def test_disallowed_cluster_kind_fails(self) -> None:
+        projects = {"platform": self.project("platform")}
+        failures = self.check(
+            [
+                {
+                    "apiVersion": "rbac.authorization.k8s.io/v1",
+                    "kind": "ClusterRole",
+                }
+            ],
+            projects,
+        )
+        self.assertEqual(
+            failures,
+            [
+                "Application 'demo': group 'rbac.authorization.k8s.io' kind "
+                "'ClusterRole' is not allowed by AppProject 'platform' "
+                "clusterResourceWhitelist"
+            ],
+        )
+
+    def test_allowed_kind_in_the_wrong_list_fails(self) -> None:
+        cases = (
+            (
+                {"apiVersion": "v1", "kind": "Service"},
+                {
+                    "cluster": [{"group": "", "kind": "Service"}],
+                    "namespace": [],
+                },
+                "namespaceResourceWhitelist",
+            ),
+            (
+                {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole"},
+                {
+                    "cluster": [],
+                    "namespace": [
+                        {"group": "rbac.authorization.k8s.io", "kind": "ClusterRole"}
+                    ],
+                },
+                "clusterResourceWhitelist",
+            ),
+        )
+        for document, whitelists, expected_field in cases:
+            with self.subTest(field=expected_field):
+                projects = {"platform": self.project("platform", **whitelists)}
+                failures = self.check([document], projects)
+                self.assertEqual(len(failures), 1)
+                api_version = document["apiVersion"]
+                group = api_version.split("/", 1)[0] if "/" in api_version else ""
+                self.assertIn("Application 'demo'", failures[0])
+                self.assertIn(f"group '{group}'", failures[0])
+                self.assertIn(f"kind '{document['kind']}'", failures[0])
+                self.assertIn(expected_field, failures[0])
+
+    def test_allowed_kinds_pass(self) -> None:
+        projects = {
+            "platform": self.project(
+                "platform",
+                cluster=[
+                    {"group": "", "kind": "Namespace"},
+                    {"group": "rbac.authorization.k8s.io", "kind": "ClusterRole"},
+                ],
+                namespace=[
+                    {"group": "", "kind": "Namespace"},
+                    {"group": "", "kind": "Service"},
+                    {"group": "example.io", "kind": "Widget"},
+                ],
+            )
+        }
+        documents = [
+            {"apiVersion": "v1", "kind": "Namespace"},
+            {"apiVersion": "v1", "kind": "Service"},
+            {
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "ClusterRole",
+            },
+            {"apiVersion": "example.io/v1", "kind": "Widget"},
+        ]
+        self.assertEqual(
+            self.check(
+                documents,
+                projects,
+                crd_scopes={("example.io", "Widget"): "Namespaced"},
+            ),
+            [],
+        )
+
+    def test_unknown_custom_kind_fails_naming_application_group_and_kind(self) -> None:
+        projects = {"platform": self.project("platform")}
+        failures = self.check(
+            [{"apiVersion": "example.io/v1", "kind": "Widget"}], projects
+        )
+        self.assertEqual(
+            failures,
+            [
+                "Application 'demo': no CRD scope known for group 'example.io' "
+                "kind 'Widget'"
+            ],
+        )
+
+    def test_missing_project_fails_naming_application_and_project(self) -> None:
+        projects = {"platform": self.project("platform")}
+        failures = self.check(
+            [{"apiVersion": "v1", "kind": "Service"}],
+            projects,
+            project="absent",
+        )
+        self.assertEqual(
+            failures,
+            ["Application 'demo': AppProject 'absent' is missing"],
+        )
+
+    def test_crd_scope_is_read_from_the_crd(self) -> None:
+        scopes = self.renderer.extract_crd_scopes(
+            [
+                {
+                    "kind": "CustomResourceDefinition",
+                    "spec": {
+                        "group": "example.io",
+                        "scope": "Namespaced",
+                        "names": {"kind": "Widget"},
+                    },
+                }
+            ]
+        )
+        self.assertEqual(scopes, {("example.io", "Widget"): "Namespaced"})
+
+
 class CatalogRootTests(unittest.TestCase):
     def test_the_rendered_mouseion_project_is_judged(self) -> None:
         renderer = load_renderer()
