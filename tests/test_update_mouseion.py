@@ -828,6 +828,34 @@ class UpdateMouseionTests(unittest.TestCase):
         self.assertIsNone(third)
         self.assertEqual(self.head(repo), rebuilt)
 
+    def test_branch_with_a_foreign_commit_is_rebuilt(self) -> None:
+        registry = self.registry()
+        pinned = make_chart(
+            "0.0.0-main.1.1",
+            annotations=main_annotations("1" * 40, "1", "v0.51.3"),
+        )
+        candidate = make_chart(
+            "0.0.0-main.2.1",
+            web_digest=digest("c"),
+            nlp_digest=digest("d"),
+            annotations=main_annotations("2" * 40, "1", "v0.51.3"),
+        )
+        registry.add(pinned)
+        registry.add(candidate)
+        repo, main_sha = self.make_repo(pinned)
+        _, first = self.run_updater(repo, registry)
+        self.assertIsNotNone(first)
+        self.git(repo, "commit", "--amend", "-q", "-m", "chore: foreign commit")
+        foreign = self.head(repo)
+        _, second = self.run_updater(repo, registry)
+        self.assertIsNotNone(second)
+        self.assertNotEqual(self.head(repo), foreign)
+        message = self.git(repo, "log", "-1", "--format=%s").stdout.decode().strip()
+        self.assertEqual(message, second["title"])
+        self.assertEqual(
+            self.git(repo, "rev-parse", "HEAD^").stdout.decode().strip(), main_sha
+        )
+
     def test_updater_diff_accepts_the_script_output(self) -> None:
         registry = self.registry()
         pinned = make_chart(

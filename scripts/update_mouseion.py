@@ -4,11 +4,18 @@
 Reads the Mouseion pins on ``main`` and the public GHCR registry anonymously.
 On ``follow: hold`` it does nothing.  With ``follow: main`` it selects the
 highest ``0.0.0-main.<run>.<attempt>`` chart tag, numbered numerically, and
-rewrites only the six pin values in the three allowed files.  If the build is
-newer than the pinned one, it prepares the ``automation/mouseion`` branch with
-one commit and prints a JSON metadata object to stdout; otherwise it prints
-nothing and changes nothing.  A missing or malformed digest fails the run
-before anything is changed.
+rewrites only the six pin values in the three allowed files:
+
+- ``clusters/homelab/applications/mouseion.yaml``: the chart source
+  ``targetRevision``;
+- ``validation/catalog.json``: Mouseion's ``chart.version``;
+- ``workloads/mouseion/release.yaml``: ``chart.version``, ``chart.digest``,
+  ``web.digest`` and ``nlp.digest``.
+
+If the build is newer than the pinned one, it prepares the
+``automation/mouseion`` branch with one commit and prints a JSON metadata
+object to stdout; otherwise it prints nothing and changes nothing.  A missing
+or malformed digest fails the run before anything is changed.
 
 Options and environment overrides (command-line options win):
   --repo-root            MOUSEION_REPO_ROOT            git repo to update
@@ -599,7 +606,24 @@ def _prepare_work_branch(
                 repo, "merge-base", "--is-ancestor", main_commit, branch_commit, check=False
             )
             if ancestor.returncode == 0:
-                return False
+                count = _run_git(
+                    repo,
+                    "rev-list",
+                    "--count",
+                    f"{main_commit}..{branch_commit}",
+                    check=False,
+                )
+                subject = _run_git(
+                    repo, "log", "-1", "--format=%s", branch_commit, check=False
+                )
+                if (
+                    count.returncode == 0
+                    and count.stdout.strip() == b"1"
+                    and subject.returncode == 0
+                    and subject.stdout.decode("utf-8", "replace").strip()
+                    == commit_message
+                ):
+                    return False
     status = _run_git(repo, "status", "--porcelain")
     if status.stdout.strip():
         raise UpdateError("working tree has uncommitted changes")
