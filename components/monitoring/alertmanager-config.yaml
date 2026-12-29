@@ -51,7 +51,8 @@ spec:
             repeat_interval: 12h
             receiver: 'null'
             routes:
-              - receiver: 'null'
+              - receiver: 'healthchecks'
+                repeat_interval: 5m
                 matchers:
                   - alertname = "Watchdog"
               - receiver: 'telegram'
@@ -64,6 +65,10 @@ spec:
                 - bot_token: '{{ .telegram_bot_token }}'
                   chat_id: {{ .telegram_chat_id }}
                   send_resolved: true
+            - name: 'healthchecks'
+              webhook_configs:
+                - url: '{{ .healthchecks_ping_url }}'
+                  send_resolved: false
   data:
     - secretKey: telegram_bot_token
       remoteRef:
@@ -71,3 +76,6 @@ spec:
     - secretKey: telegram_chat_id
       remoteRef:
         key: monitoring.telegram.chat_id
+    - secretKey: healthchecks_ping_url
+      remoteRef:
+        key: monitoring.healthchecks.ping_url
