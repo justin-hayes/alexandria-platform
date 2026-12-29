@@ -48,6 +48,14 @@ jobs:
           sudo mv "$RUNNER_TEMP/linux-amd64/helm" /usr/local/bin/helm
           helm version --short
 
+      - name: Install pinned Alertmanager amtool
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/alertmanager.tar.gz" https://github.com/prometheus/alertmanager/releases/download/v0.35.1/alertmanager-0.35.1.linux-amd64.tar.gz
+          echo "626bb9ae4486e14044705a6d6a0394f2ad8e3bf40df918f18f15b3d3775aa069  $RUNNER_TEMP/alertmanager.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/alertmanager.tar.gz" -C "$RUNNER_TEMP"
+          sudo mv "$RUNNER_TEMP/alertmanager-0.35.1.linux-amd64/amtool" /usr/local/bin/amtool
+          amtool --version
+
       - name: Verify pinned CRD schemas
         run: python scripts/crd_schemas.py --verify
 

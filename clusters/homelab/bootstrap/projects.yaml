@@ -96,6 +96,8 @@ spec:
     - group: cilium.io
       kind: CiliumNetworkPolicy
     - group: monitoring.coreos.com
+      kind: Alertmanager
+    - group: monitoring.coreos.com
       kind: Prometheus
     - group: monitoring.coreos.com
       kind: PrometheusRule

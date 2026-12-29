@@ -3,6 +3,7 @@ kind: Kustomization
 resources:
   - namespace.yaml
   - namespace-node.yaml
+  - alertmanager-config.yaml
   - default-deny.yaml
   - default-deny-node.yaml
   - allow-monitoring-internal.yaml
