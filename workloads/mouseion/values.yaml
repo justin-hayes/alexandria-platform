@@ -32,7 +32,7 @@ web:
     passwordSecretKey: password
   objectStore:
     endpoint: https://s3.infra.justinhayes.me
-    bucket: mouseion
+    bucket: mouseion-does-not-exist-366
     region: garage
     accessKeyId: "GK27e6612820bc45ac824942f2"
     secretAccessKeySecretName: mouseion-object-store
