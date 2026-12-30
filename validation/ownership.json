@@ -19,7 +19,8 @@
     "local-path-storage",
     "metrics-server",
     "mouseion-boundary",
-    "mouseion"
+    "mouseion",
+    "monitoring"
   ],
   "resource_claims": {
     "bootstrap": [
@@ -36,6 +37,7 @@
       "argoproj.io/v1alpha1/Application/argocd/kubelet-serving-cert-approver",
       "argoproj.io/v1alpha1/Application/argocd/local-path-storage",
       "argoproj.io/v1alpha1/Application/argocd/metrics-server",
+      "argoproj.io/v1alpha1/Application/argocd/monitoring",
       "argoproj.io/v1alpha1/Application/argocd/mouseion",
       "argoproj.io/v1alpha1/Application/argocd/mouseion-boundary",
       "argoproj.io/v1alpha1/Application/argocd/platform-smoke",
@@ -57,6 +59,8 @@
       "v1/Namespace//kubelet-serving-cert-approver",
       "v1/Namespace//local-path-storage",
       "v1/Namespace//metrics-server",
+      "v1/Namespace//monitoring",
+      "v1/Namespace//monitoring-node",
       "v1/Namespace//mouseion",
       "v1/Namespace//platform-dns",
       "v1/Namespace//platform-gateway",

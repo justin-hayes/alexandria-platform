@@ -4,7 +4,8 @@ The `external-secrets` package installs External Secrets chart `3.0.0` from
 `ghcr.io/external-secrets/charts` with the Bitwarden SDK server enabled and
 push reconcilers off. Its local `components/external-secrets` source declares
 `ClusterSecretStore bitwarden-platform`, limited to the explicit namespaces
-`external-secrets`, `platform-gateway`, `tailscale`, and `argocd`;
+`external-secrets`, `platform-gateway`, `tailscale`, `argocd`, and
+`monitoring`;
 `ClusterSecretStore bitwarden-mouseion`, limited to the explicit namespaces
 `external-secrets` and `mouseion`; and the `platform-canary` and
 `mouseion-canary` `ExternalSecret`s. Repository checks require every
@@ -235,15 +236,18 @@ express their lifecycle order: cert-manager, external-secrets,
 cert-manager-desec-webhook, tailscale-operator, private-dns, gateway,
 tailnet-route, platform-smoke-boundary, platform-smoke, readonly-access, access,
 kubelet-serving-cert-approver, local-path-storage, metrics-server,
-mouseion-boundary, mouseion.
+mouseion-boundary, mouseion, monitoring.
 Local resources in
 chart-backed packages carry nonzero resource-level
 `argocd.argoproj.io/sync-wave` annotations so they apply after their chart's
 CRDs and controllers. The exceptions are `operator-oauth`, which the Tailscale
 operator mounts and so applies before the chart in the wave of its Namespace,
-and Mouseion's `HTTPRoute`, which applies in wave `"0"` with the chart's
+Mouseion's `HTTPRoute`, which applies in wave `"0"` with the chart's
 Deployments and Services so the public route does not wait for the NLP model
-download. Every child
+download, and the monitoring package, whose Namespaces, `ExternalSecret`s and
+`CiliumNetworkPolicy` resources apply in wave `"-1"` before the chart workloads
+so default-deny and allow policies precede them, while its `HTTPRoute` applies
+in wave `"1"`. Every child
 Application sets `Prune=confirm` in both its `argocd.argoproj.io/sync-options`
 annotation and `spec.syncPolicy.syncOptions`, and carries the
 `resources-finalizer.argocd.argoproj.io` finalizer so deletion cascades.
@@ -420,11 +424,22 @@ When the dictionary changes, also update the dictionary image digest in
 dictionary stays manual (`alexandria-infra` ADR 0017 §1). Tests and the package
 table derive from `release.yaml` rather than repeating the moving pins.
 
-The updater maintains main builds by changing only the pin values in those
-three files, and `scripts/validate_repository.py updater-diff <base>` refuses
-any other change, including `follow` and the dictionary pin (`alexandria-infra`
-ADR 0017 §2). The workflow runs that check for branch `automation/mouseion`
-using the script from `main`.
+The updater maintains main builds by rebuilding the `automation/mouseion` branch
+from current `main` and changing only the pin values in those three files, so
+the branch is always `main`'s tree plus those values, and
+`scripts/validate_repository.py updater-diff <base>` refuses any other change,
+including `follow` and the dictionary pin (`alexandria-infra` ADR 0017 §2). It
+keeps one open pull request from that branch to `main`, titled
+`build(mouseion): deploy <version>`, whose body links the Mouseion commit and
+states one migration line from the chart annotations (`alexandria-infra` ADR
+0017 §3), starts `validate` on the branch by dispatch once per head commit, and
+enables squash auto-merge. The workflow acts only on a pull request whose head
+is this repository's `automation/mouseion` branch at the branch head commit,
+reconciles the pull request, validation dispatch and auto-merge even when the
+branch already matches without needing a push, and runs the updater check for
+branch `automation/mouseion` using the script from `main`. On `hold` the updater
+does nothing, and an open pull request it left falls behind `main` and cannot
+merge.
 
 Then run the validation and render checks:
 
@@ -462,3 +477,78 @@ To recover the boundary, revert the faulty commit so that Argo CD syncs the last
 good manifests again; pruning still needs confirmation. See
 `docs/platform/return-to-git.md` and `docs/platform/rollback-or-rebuild.md` in
 `alexandria-infra`.
+
+The `monitoring` package installs `kube-prometheus-stack` chart `96.11.2` from
+`https://prometheus-community.github.io/helm-charts` in wave 16, with release
+name and `fullnameOverride` `monitoring` and the required
+`ServerSideApply=true` sync option. Every rendered monitoring container image,
+including the Prometheus, Alertmanager, operator, config reloader, Node
+Exporter, kube-state-metrics and Grafana images and the Grafana sidecar, is
+pinned by digest in the chart values. Its local `components/monitoring` source
+declares Namespace `monitoring` with restricted Pod Security and the
+`alexandria.io/gateway-access: "true"` label, and Namespace `monitoring-node`
+with privileged Pod Security, both in resource sync-wave `-1` with prune
+confirmation. Prometheus
+runs on `node03` with a 20 GiB `ReadWriteOnce` `local-path` claim, 30 days
+retention and a 16GB `retentionSize`, and selects ServiceMonitors, PodMonitors
+and rules without Helm release labels. Alertmanager also runs on `node03`
+with a 1 GiB `ReadWriteOnce` `local-path` claim, uses the existing
+`alertmanager-config` Secret, and requests 25m CPU and 64Mi memory with a
+128Mi memory limit and no CPU limit. Grafana runs without a volume, requests
+100m CPU and 256Mi memory with a 512Mi memory limit and no CPU limit, reads its
+GitHub OAuth client ID and secret from Secret `grafana-github` via
+`envFromSecret`, takes its sign-in settings from the chart ConfigMap with the
+GitHub provider enabled, login form and anonymous access off, initial
+administrator creation disabled, `allow_assign_grafana_admin` enabled, and
+`role_attribute_strict` with the numeric user ID role expression, has its role
+namespaced, reads only ConfigMaps in its sidecars restricted to the
+`monitoring` namespace, skips sidecar reload calls, runs the datasources
+sidecar as a native init container with a startup probe, and disables the test
+framework. Node Exporter runs alone in
+`monitoring-node` and exposes host network and process metrics; its Service
+and ServiceMonitor live there too. Prometheus verifies kubelet certificates,
+and the operator's admission webhook certificate comes from cert-manager with
+the chart's hook patch job disabled, so the chart renders no Helm hooks.
+kube-state-metrics collects an explicit list of resources that excludes
+Secrets, leaving only the Prometheus operator's chart ClusterRole with
+cluster-wide Secret access. Metrics for etcd, the scheduler, the controller
+manager and kube-proxy are disabled, while the chart's remaining default
+rules stay unchanged. Prometheus, Alertmanager, Grafana, the operator,
+kube-state-metrics and Node Exporter set CPU and memory requests and memory
+limits without CPU limits; Prometheus requests 250m and 1Gi with a 2Gi memory
+limit, the operator and kube-state-metrics request 50m and 128Mi with a 256Mi
+memory limit, and Node Exporter requests 25m and 32Mi with a 64Mi memory
+limit. Its local
+`components/monitoring` source also declares five `CiliumNetworkPolicy`
+resources in resource sync-wave `-1`, all denying ingress by default in
+`monitoring` and `monitoring-node` while leaving egress unrestricted: the
+default-deny policies, `allow-monitoring-internal` allowing all ingress from
+Pods in the `monitoring` namespace, `allow-apiserver-to-operator` allowing
+the API server and remote Nodes to reach the Prometheus operator webhook on
+TCP 10250, and `allow-gateway-to-grafana` allowing the Gateway ingress entity
+to reach Grafana Pods on TCP 3000. Node Exporter's host-network traffic is not
+covered by these policies. The same local source declares
+`ExternalSecret alertmanager-config` in resource sync-wave `-1`, which
+materializes Secret `alertmanager-config` key `alertmanager.yaml` from
+Bitwarden keys `monitoring.alertmanager-config.telegram_bot_token`,
+`monitoring.alertmanager-config.telegram_chat_id` and
+`monitoring.alertmanager-config.healthchecks_ping_url` through a Go template,
+and `ExternalSecret grafana-github` in resource sync-wave `-1`,
+which materializes Secret `grafana-github` keys
+`GF_AUTH_GITHUB_CLIENT_ID` and `GF_AUTH_GITHUB_CLIENT_SECRET` from Bitwarden
+keys `monitoring.grafana-github.client_id` and
+`monitoring.grafana-github.client_secret`. It also declares `HTTPRoute grafana`
+in resource sync-wave `1` for host `grafana.apps.justinhayes.me`, attached to
+Gateway `platform-gateway/shared`, routing to Service `monitoring-grafana` port
+80. Its Alertmanager configuration copies the chart's default `global` and
+`inhibit_rules`, routes `Watchdog` only to the `healthchecks` webhook receiver
+at the Healthchecks.io ping URL with route `group_interval: 5m` and
+`repeat_interval: 4m` for an effective 5-minute cadence with Alertmanager's
+post-send deduplication and recovery notifications off, routes `warning` or
+`critical` alerts to the Telegram receiver with
+recovery notifications enabled, and leaves `info` and `InfoInhibitor`
+unmatched at the root `null` receiver. The `monitoring` Application owns the
+chart resources, the two Namespaces, the network policies, the Alertmanager
+configuration and Grafana OAuth ExternalSecrets, the Grafana route and its
+catalog entry. Grafana is the only routed monitoring component; Prometheus and
+Alertmanager are reached by port-forward.

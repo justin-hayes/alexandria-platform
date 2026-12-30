@@ -91,6 +91,25 @@ def extract_crd_schemas(documents: object) -> dict[str, dict]:
     return schemas
 
 
+def extract_crd_scopes(documents: object) -> dict[tuple[str, str], str]:
+    """Map each CRD's (group, kind) to its declared scope."""
+    scopes: dict[tuple[str, str], str] = {}
+    for document in documents:
+        if not isinstance(document, dict) or document.get("kind") != "CustomResourceDefinition":
+            continue
+        spec = document.get("spec")
+        if not isinstance(spec, dict):
+            continue
+        group = spec.get("group")
+        names = spec.get("names")
+        kind = names.get("kind") if isinstance(names, dict) else None
+        scope = spec.get("scope")
+        if not isinstance(group, str) or not isinstance(kind, str) or not isinstance(scope, str):
+            continue
+        scopes[(group, kind)] = scope
+    return scopes
+
+
 def write_schemas(schemas: dict[str, dict], output_dir: Path) -> list[Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
