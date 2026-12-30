@@ -19,7 +19,12 @@ import yaml
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
-from crd_schemas import extract_crd_schemas, write_schemas
+from crd_schemas import (
+    download_pinned_sources,
+    extract_crd_schemas,
+    extract_crd_scopes,
+    write_schemas,
+)
 from validate_repository import (
     EXACT_CHART_VERSION,
     MOUSEION_APPLICATION_NAME,
@@ -31,7 +36,6 @@ from validate_repository import (
     check_rendered_ownership,
     check_rendered_set,
     is_chart_source,
-    load_documents,
     load_mouseion_release,
     mouseion_chart_failures,
     mouseion_project_failures,
@@ -42,6 +46,204 @@ from validate_repository import (
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class ValueSafeLoader(yaml.SafeLoader):
+    """A safe loader that reads a bare `=` as the string it is."""
+
+
+def _construct_value(loader: yaml.SafeLoader, node: yaml.ScalarNode) -> str:
+    return loader.construct_scalar(node)
+
+
+ValueSafeLoader.add_constructor("tag:yaml.org,2002:value", _construct_value)
+
+
+BUILT_IN_API_GROUPS = frozenset(
+    {
+        "",
+        "admissionregistration.k8s.io",
+        "apiextensions.k8s.io",
+        "apiregistration.k8s.io",
+        "apps",
+        "authentication.k8s.io",
+        "authorization.k8s.io",
+        "autoscaling",
+        "batch",
+        "certificates.k8s.io",
+        "coordination.k8s.io",
+        "discovery.k8s.io",
+        "events.k8s.io",
+        "flowcontrol.apiserver.k8s.io",
+        "internal.apiserver.k8s.io",
+        "networking.k8s.io",
+        "node.k8s.io",
+        "policy",
+        "rbac.authorization.k8s.io",
+        "resource.k8s.io",
+        "scheduling.k8s.io",
+        "storage.k8s.io",
+        "storagemigration.k8s.io",
+    }
+)
+
+BUILT_IN_CLUSTER_SCOPED_KINDS = frozenset(
+    {
+        "APIService",
+        "CSIDriver",
+        "CSINode",
+        "CertificateSigningRequest",
+        "ClusterRole",
+        "ClusterRoleBinding",
+        "ClusterTrustBundle",
+        "ComponentStatus",
+        "CustomResourceDefinition",
+        "DeviceClass",
+        "FlowSchema",
+        "IPAddress",
+        "IngressClass",
+        "MutatingAdmissionPolicy",
+        "MutatingAdmissionPolicyBinding",
+        "MutatingWebhookConfiguration",
+        "Namespace",
+        "Node",
+        "PersistentVolume",
+        "PodSecurityPolicy",
+        "PriorityClass",
+        "PriorityLevelConfiguration",
+        "ResourceSlice",
+        "RuntimeClass",
+        "SelfSubjectAccessReview",
+        "SelfSubjectReview",
+        "SelfSubjectRulesReview",
+        "ServiceCIDR",
+        "StorageClass",
+        "StorageVersion",
+        "StorageVersionMigration",
+        "SubjectAccessReview",
+        "TokenReview",
+        "ValidatingAdmissionPolicy",
+        "ValidatingAdmissionPolicyBinding",
+        "ValidatingWebhookConfiguration",
+        "VolumeAttachment",
+        "VolumeAttributesClass",
+    }
+)
+
+
+def document_group_kind(document: dict) -> tuple[str, str] | None:
+    kind = document.get("kind")
+    if not isinstance(kind, str) or not kind:
+        return None
+    api_version = document.get("apiVersion")
+    group = ""
+    if isinstance(api_version, str) and "/" in api_version:
+        group = api_version.split("/", 1)[0]
+    return group, kind
+
+
+def resource_scope(
+    group: str, kind: str, crd_scopes: dict[tuple[str, str], str]
+) -> str | None:
+    scope = crd_scopes.get((group, kind))
+    if scope in {"Cluster", "Namespaced"}:
+        return scope
+    if group in BUILT_IN_API_GROUPS:
+        return "Cluster" if kind in BUILT_IN_CLUSTER_SCOPED_KINDS else "Namespaced"
+    return None
+
+
+def project_kind_failures(
+    name: str,
+    application: dict,
+    documents: list[dict],
+    projects: dict[str, dict],
+    crd_scopes: dict[tuple[str, str], str],
+) -> list[str]:
+    """Judge one child Application's rendered kinds against its AppProject."""
+    spec = application.get("spec")
+    project_name = spec.get("project") if isinstance(spec, dict) else None
+    project = projects.get(project_name) if isinstance(project_name, str) else None
+    if not isinstance(project, dict):
+        return [f"Application {name!r}: AppProject {project_name!r} is missing"]
+    project_spec = project.get("spec")
+    project_spec = project_spec if isinstance(project_spec, dict) else {}
+    failures: list[str] = []
+    for document in documents:
+        if not isinstance(document, dict):
+            continue
+        group_kind = document_group_kind(document)
+        if group_kind is None:
+            continue
+        group, kind = group_kind
+        scope = resource_scope(group, kind, crd_scopes)
+        if scope is None:
+            message = (
+                f"Application {name!r}: no CRD scope known for "
+                f"group {group!r} kind {kind!r}"
+            )
+        else:
+            field = (
+                "clusterResourceWhitelist"
+                if scope == "Cluster"
+                else "namespaceResourceWhitelist"
+            )
+            entries = project_spec.get(field)
+            allowed = isinstance(entries, list) and any(
+                isinstance(entry, dict)
+                and entry.get("group") == group
+                and entry.get("kind") == kind
+                for entry in entries
+            )
+            if allowed:
+                continue
+            message = (
+                f"Application {name!r}: group {group!r} kind {kind!r} "
+                f"is not allowed by AppProject {project_name!r} {field}"
+            )
+        if message not in failures:
+            failures.append(message)
+    return failures
+
+
+def rendered_project_kind_failures(
+    catalog_documents: list[dict],
+    rendered_by_application: dict[str, list[dict]],
+    projects: dict[str, dict],
+    crd_scopes: dict[tuple[str, str], str],
+) -> list[str]:
+    """Judge each rendered child Application against the project it declares."""
+    rendered_applications: dict[str, dict] = {}
+    for document in catalog_documents:
+        if not isinstance(document, dict) or document.get("kind") != "Application":
+            continue
+        metadata = document.get("metadata")
+        if isinstance(metadata, dict) and isinstance(metadata.get("name"), str):
+            rendered_applications[metadata["name"]] = document
+    failures: list[str] = []
+    for name, application_documents in rendered_by_application.items():
+        application = rendered_applications.get(name)
+        if not isinstance(application, dict):
+            failures.append(
+                f"Application {name!r}: rendered Application document is missing"
+            )
+            continue
+        failures.extend(
+            project_kind_failures(
+                name, application, application_documents, projects, crd_scopes
+            )
+        )
+    return failures
+
+
+def load_documents(path: Path) -> list[dict]:
+    try:
+        documents = list(
+            yaml.load_all(path.read_text(encoding="utf-8"), Loader=ValueSafeLoader)
+        )
+    except (OSError, yaml.YAMLError) as error:
+        raise ValueError(str(error)) from error
+    return [document for document in documents if document is not None]
 
 
 def validate_rendered(
@@ -256,9 +458,21 @@ def main() -> int:
         return 2
     catalog = json.loads((ROOT / "validation/catalog.json").read_text(encoding="utf-8"))
     documents = applications(ROOT, catalog)
+    try:
+        crd_sources = json.loads(
+            (ROOT / "validation/crd-sources.json").read_text(encoding="utf-8")
+        )
+        pinned_documents = download_pinned_sources(crd_sources)
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        print(f"ERROR: cannot download pinned CRD sources: {error}", file=sys.stderr)
+        return 2
+    crd_scopes: dict[tuple[str, str], str] = {}
+    for source_documents in pinned_documents.values():
+        crd_scopes.update(extract_crd_scopes(source_documents))
     rendered: list[Path] = []
     all_catalog_docs: list[dict] = []
     all_child_docs: list[dict] = []
+    rendered_by_application: dict[str, list[dict]] = {}
     crd_schemas: dict[str, dict] = {}
 
     for relative in catalog.get("roots", []):
@@ -398,6 +612,7 @@ def main() -> int:
             )
             return 2
         all_child_docs.extend(local_docs)
+        rendered_by_application[name] = list(local_docs)
         rendered.append(local_target)
         print(local_target)
         if chart_source is None:
@@ -531,6 +746,7 @@ def main() -> int:
                 return 2
         crd_schemas.update(extract_crd_schemas(helm_docs))
         all_child_docs.extend(helm_docs)
+        rendered_by_application[name].extend(helm_docs)
         rendered.append(target)
         print(target)
 
@@ -539,11 +755,26 @@ def main() -> int:
         return 2
     if crd_schemas:
         write_schemas(crd_schemas, schema_output)
-    failures = check_rendered_set(
-        all_child_docs,
-        "rendered",
-        require_prune=False,
-        require_gateway=True,
+    projects: dict[str, dict] = {}
+    for document in all_catalog_docs:
+        if not isinstance(document, dict) or document.get("kind") != "AppProject":
+            continue
+        metadata = document.get("metadata")
+        if isinstance(metadata, dict) and isinstance(metadata.get("name"), str):
+            projects[metadata["name"]] = document
+    crd_scopes.update(
+        extract_crd_scopes(all_catalog_docs + all_child_docs)
+    )
+    failures: list[str] = rendered_project_kind_failures(
+        all_catalog_docs, rendered_by_application, projects, crd_scopes
+    )
+    failures.extend(
+        check_rendered_set(
+            all_child_docs,
+            "rendered",
+            require_prune=False,
+            require_gateway=True,
+        )
     )
     failures.extend(
         check_rendered_ownership(all_catalog_docs + all_child_docs, ROOT)
