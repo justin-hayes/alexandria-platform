@@ -4467,6 +4467,36 @@ def _difference(old: object, new: object, path: str = "") -> str | None:
     return None
 
 
+def _updater_raw_changes(
+    repo: Path, base: str
+) -> tuple[list[tuple[str, str, str, str]], str | None]:
+    diff = _run_git(
+        repo, "diff", "--raw", "--no-renames", "-z", base, "HEAD", "--"
+    )
+    if diff.returncode != 0:
+        detail = diff.stderr.decode("utf-8", "replace").strip()
+        return [], f"updater-diff: cannot compare {base} with HEAD: {detail}"
+    tokens = diff.stdout.split(b"\0")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    if len(tokens) % 2:
+        return [], "updater-diff: cannot parse git raw diff output"
+    changes: list[tuple[str, str, str, str]] = []
+    for index in range(0, len(tokens), 2):
+        header = tokens[index].decode("utf-8", "replace")
+        path = tokens[index + 1].decode("utf-8", "replace")
+        fields = header.split(" ")
+        if (
+            len(fields) != 5
+            or not fields[0].startswith(":")
+            or len(fields[0]) != 7
+            or not fields[4]
+        ):
+            return [], f"updater-diff: cannot parse git raw diff output: {header}"
+        changes.append((path, fields[0][1:], fields[1], fields[4]))
+    return changes, None
+
+
 def check_updater_diff(base: str, root: Path | None = None) -> list[str]:
     """Refuse updater changes outside the six Mouseion pin values.
 
@@ -4475,21 +4505,38 @@ def check_updater_diff(base: str, root: Path | None = None) -> list[str]:
     ignored by YAML parsing, so a comment-only change in an allowed file passes.
     """
     repo = root if root is not None else Path.cwd()
-    diff = _run_git(repo, "diff", "--name-only", "--no-renames", base, "HEAD")
-    if diff.returncode != 0:
-        detail = diff.stderr.decode("utf-8", "replace").strip()
-        return [f"updater-diff: cannot compare {base} with HEAD: {detail}"]
+    changes, error = _updater_raw_changes(repo, base)
+    if error is not None:
+        return [error]
     failures: list[str] = []
-    changed = [
-        line for line in diff.stdout.decode("utf-8", "replace").splitlines() if line
-    ]
-    for path in changed:
+    changed = {path for path, _, _, _ in changes}
+    for path in sorted(changed):
         if path not in UPDATER_PIN_PATHS:
             failures.append(
                 f"{path}: updater may change only the pin values in "
                 + ", ".join(sorted(UPDATER_PIN_PATHS))
             )
-    for path in sorted(UPDATER_PIN_PATHS & set(changed)):
+    statuses: dict[str, str] = {}
+    for path, old_mode, new_mode, status in changes:
+        statuses[path] = status
+        if status.startswith("D"):
+            failures.append(
+                f"{path}: missing from HEAD version (updater may not delete files)"
+            )
+        elif status.startswith("A"):
+            failures.append(f"{path}: updater may not add files")
+        elif old_mode != new_mode:
+            failures.append(
+                f"{path}: updater may not change file mode or type "
+                f"({old_mode} -> {new_mode})"
+            )
+        elif status != "M":
+            failures.append(
+                f"{path}: updater may not make git change {status}"
+            )
+    for path in sorted(UPDATER_PIN_PATHS & changed):
+        if statuses[path].startswith(("A", "D")):
+            continue
         contents: dict[str, str] = {}
         for label, revision in (("base", base), ("HEAD", "HEAD")):
             shown = _run_git(repo, "show", f"{revision}:{path}")

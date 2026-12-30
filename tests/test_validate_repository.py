@@ -2903,6 +2903,14 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 path.read_text(encoding="utf-8") + "# changed\n", encoding="utf-8"
             )
 
+        def change_mode(repo: Path) -> None:
+            os.chmod(repo / "workloads/mouseion/release.yaml", 0o755)
+
+        def change_file_type(repo: Path) -> None:
+            path = repo / "workloads/mouseion/release.yaml"
+            path.unlink()
+            path.symlink_to("values.yaml")
+
         def delete_allowed_file(repo: Path) -> None:
             (repo / "workloads/mouseion/release.yaml").unlink()
 
@@ -2965,6 +2973,18 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 change_workflow,
                 ".github/workflows/validate.yml: updater may change only "
                 "the pin values",
+            ),
+            (
+                "mode-change",
+                change_mode,
+                "workloads/mouseion/release.yaml: updater may not change file "
+                "mode or type",
+            ),
+            (
+                "type-change",
+                change_file_type,
+                "workloads/mouseion/release.yaml: updater may not change file "
+                "mode or type",
             ),
             (
                 "deleted-file",
