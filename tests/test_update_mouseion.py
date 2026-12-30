@@ -1283,7 +1283,9 @@ def workflow_problems(text: str) -> list[str]:
             isinstance(permissions, dict) and "write" in permissions.values()
         ):
             problems.append("GITHUB_TOKEN has a write permission")
-    if re.search(r"gh workflow run|/dispatches|createWorkflowDispatch", text):
+    if re.search(
+        r"\bworkflow[\s\\]+run\b|/dispatches|createWorkflowDispatch", text
+    ):
         problems.append("dispatches a workflow")
     for job in workflow["jobs"].values():
         environment = job.get("environment")
@@ -1326,6 +1328,11 @@ class WorkflowTests(unittest.TestCase):
             (
                 "gh auth setup-git\n",
                 "gh workflow run validate.yml\n",
+                "dispatches a workflow",
+            ),
+            (
+                "gh auth setup-git\n",
+                "gh workflow \\\n            run validate.yml\n",
                 "dispatches a workflow",
             ),
             (
