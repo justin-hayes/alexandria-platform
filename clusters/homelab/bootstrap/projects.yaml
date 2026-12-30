@@ -13,6 +13,7 @@ spec:
     - https://charts.jetstack.io
     - https://github.com/justin-hayes/alexandria-platform.git
     - https://pkgs.tailscale.com/helmcharts
+    - https://prometheus-community.github.io/helm-charts
   destinations:
     - namespace: argocd
       server: https://kubernetes.default.svc
@@ -27,6 +28,10 @@ spec:
     - namespace: local-path-storage
       server: https://kubernetes.default.svc
     - namespace: metrics-server
+      server: https://kubernetes.default.svc
+    - namespace: monitoring
+      server: https://kubernetes.default.svc
+    - namespace: monitoring-node
       server: https://kubernetes.default.svc
     - namespace: platform-gateway
       server: https://kubernetes.default.svc
@@ -83,11 +88,21 @@ spec:
     - group: ""
       kind: Service
     - group: apps
+      kind: DaemonSet
+    - group: apps
       kind: Deployment
     - group: batch
       kind: Job
     - group: cilium.io
       kind: CiliumNetworkPolicy
+    - group: monitoring.coreos.com
+      kind: Alertmanager
+    - group: monitoring.coreos.com
+      kind: Prometheus
+    - group: monitoring.coreos.com
+      kind: PrometheusRule
+    - group: monitoring.coreos.com
+      kind: ServiceMonitor
     - group: rbac.authorization.k8s.io
       kind: Role
     - group: rbac.authorization.k8s.io

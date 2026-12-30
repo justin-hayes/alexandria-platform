@@ -18,7 +18,8 @@
     "kubelet-serving-cert-approver",
     "local-path-storage",
     "metrics-server",
-    "mouseion-boundary"
+    "mouseion-boundary",
+    "monitoring"
   ],
   "workload_bindings": [
     "workloads/mouseion"
@@ -159,6 +160,18 @@
         "repoURL": "oci://ghcr.io/justin-hayes/mouseion/chart",
         "path": ".",
         "version": "2.1.1"
+      }
+    },
+    {
+      "name": "monitoring",
+      "path": "components/monitoring",
+      "project": "platform",
+      "namespace": "monitoring",
+      "wave": 16,
+      "chart": {
+        "repoURL": "https://prometheus-community.github.io/helm-charts",
+        "chart": "kube-prometheus-stack",
+        "version": "96.11.2"
       }
     }
   ]

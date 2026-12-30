@@ -12,6 +12,7 @@ spec:
         - platform-gateway
         - tailscale
         - argocd
+        - monitoring
   provider:
     bitwardensecretsmanager:
       apiURL: https://vault.bitwarden.eu/api

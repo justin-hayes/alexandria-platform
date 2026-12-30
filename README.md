@@ -40,6 +40,7 @@ flowchart LR
 | `metrics-server` | Supplies Node and Pod CPU and memory figures to `kubectl top`. | local source | 13 |
 | `mouseion-boundary` | Creates the active Mouseion namespace, with gateway access, limits, network policies, CA, cache claims and secrets. | local source | 14 |
 | `mouseion` | Runs Mouseion from its pinned published chart, one values file and wave-0 route. | pinned in release.yaml | 15 |
+| `monitoring` | Collects Node and Kubernetes metrics with Prometheus and its exporters. | `96.11.2` | 16 |
 
 Application `mouseion` is the active Mouseion Workload Application in the
 restricted `mouseion` project (wave 15). Its chart source is the published OCI
@@ -80,10 +81,13 @@ chart-backed Application.
 
 ## Local validation
 
-The pull-request gate requires Python 3.13, PyYAML 6.0.2, Helm 3.18.4, Go
-1.26.6 for the pinned Kubeconform validator, gitleaks 8.30.1, and a `kubectl`
-client with Kustomize support. Install gitleaks from its Linux x64 GitHub
-release archive after checking SHA-256
+The pull-request gate requires Python 3.13, PyYAML 6.0.2, Helm 3.18.4,
+Alertmanager `amtool` 0.35.1, Go 1.26.6 for the pinned Kubeconform validator,
+gitleaks 8.30.1, and a `kubectl` client with Kustomize support. Install
+`amtool` from the `alertmanager-0.35.1.linux-amd64.tar.gz` release archive
+after checking SHA-256
+`626bb9ae4486e14044705a6d6a0394f2ad8e3bf40df918f18f15b3d3775aa069`. Install
+gitleaks from its Linux x64 GitHub release archive after checking SHA-256
 `551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb`:
 
 ```bash
