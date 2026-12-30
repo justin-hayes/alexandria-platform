@@ -132,6 +132,11 @@
       "roleRef.apiGroup",
       "subjects"
     ],
+    "monitoring.coreos.com/v1/PrometheusRule": [
+      "metadata.name",
+      "metadata.namespace",
+      "spec.groups"
+    ],
     "external-secrets.io/v1/ExternalSecret": [
       "metadata.name",
       "metadata.namespace",
