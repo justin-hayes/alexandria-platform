@@ -1,0 +1,49 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: log-collector
+  namespace: monitoring-node
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  groups:
+    - name: log-collector
+      rules:
+        - alert: LogsNotArriving
+          expr: |
+            (
+              max by (node) (kube_node_info offset 2h)
+              unless on (node)
+              (
+                max by (node) (
+                  (
+                    (
+                      increase(otelcol_exporter_sent_log_records[2h]) > 0
+                    )
+                    * on (pod, namespace) group_left (node)
+                      max by (pod, namespace, node) (
+                        last_over_time(kube_pod_info[2h])
+                      )
+                  )
+                  or
+                  (
+                    (
+                      otelcol_exporter_sent_log_records
+                      unless on (pod, namespace) (
+                        otelcol_exporter_sent_log_records offset 2h
+                      )
+                    )
+                    * on (pod, namespace) group_left (node)
+                      max by (pod, namespace, node) (
+                        last_over_time(kube_pod_info[2h])
+                      )
+                  )
+                )
+              )
+            )
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "No logs arrive from {{ $labels.node }}"
+            description: "No collector on {{ $labels.node }} has sent logs for 2 hours."

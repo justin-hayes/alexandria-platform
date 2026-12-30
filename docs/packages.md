@@ -236,18 +236,24 @@ express their lifecycle order: cert-manager, external-secrets,
 cert-manager-desec-webhook, tailscale-operator, private-dns, gateway,
 tailnet-route, platform-smoke-boundary, platform-smoke, readonly-access, access,
 kubelet-serving-cert-approver, local-path-storage, metrics-server,
-mouseion-boundary, mouseion, monitoring.
+mouseion-boundary, mouseion, monitoring, loki, log-collector.
 Local resources in
 chart-backed packages carry nonzero resource-level
-`argocd.argoproj.io/sync-wave` annotations so they apply after their chart's
-CRDs and controllers. The exceptions are `operator-oauth`, which the Tailscale
-operator mounts and so applies before the chart in the wave of its Namespace,
-Mouseion's `HTTPRoute`, which applies in wave `"0"` with the chart's
-Deployments and Services so the public route does not wait for the NLP model
-download, and the monitoring package, whose Namespaces, `ExternalSecret`s and
-`CiliumNetworkPolicy` resources apply in wave `"-1"` before the chart workloads
-so default-deny and allow policies precede them, while its `HTTPRoute` applies
-in wave `"1"`. Every child
+`argocd.argoproj.io/sync-wave` annotations. Resources in positive waves apply
+after their chart's CRDs and controllers, while resources in wave `"-1"` such
+as network policies, `Role`/`RoleBinding` pairs and `PrometheusRule` resources
+apply before the chart workloads and controllers so policies, permissions and
+alert rules precede them. The exceptions to the positive-wave rule are
+`operator-oauth`, which the Tailscale operator mounts and so applies before the
+chart in the wave of its Namespace, Mouseion's `HTTPRoute`, which applies in
+wave `"0"` with the chart's Deployments and Services so the public route does
+not wait for the NLP model download, the monitoring package, whose Namespaces,
+`ExternalSecret`s and `CiliumNetworkPolicy` resources apply in wave `"-1"`
+before the chart workloads so default-deny and allow policies precede them
+while its `HTTPRoute` applies in wave `"1"`, and the `loki` and `log-collector`
+packages, whose `CiliumNetworkPolicy` resources, collector events
+`Role`/`RoleBinding` and `PrometheusRule` apply in wave `"-1"` before their
+chart workloads so policies, permissions and alert rules precede them. Every child
 Application sets `Prune=confirm` in both its `argocd.argoproj.io/sync-options`
 annotation and `spec.syncPolicy.syncOptions`, and carries the
 `resources-finalizer.argocd.argoproj.io` finalizer so deletion cascades.
@@ -547,8 +553,100 @@ at the Healthchecks.io ping URL with route `group_interval: 5m` and
 post-send deduplication and recovery notifications off, routes `warning` or
 `critical` alerts to the Telegram receiver with
 recovery notifications enabled, and leaves `info` and `InfoInhibitor`
-unmatched at the root `null` receiver. The `monitoring` Application owns the
+unmatched at the root `null` receiver. Grafana's `additionalDataSources` adds
+the Loki data source with uid `loki` at
+`http://loki.monitoring.svc.cluster.local:3100`, and the
+`alexandria.io/datasources: prometheus-alertmanager-loki` Pod annotation
+replaces the Grafana Pod so its datasources sidecar reads the new data source
+at start. The `monitoring` Application owns the
 chart resources, the two Namespaces, the network policies, the Alertmanager
 configuration and Grafana OAuth ExternalSecrets, the Grafana route and its
 catalog entry. Grafana is the only routed monitoring component; Prometheus and
 Alertmanager are reached by port-forward.
+
+The `loki` package installs `loki` chart `22.8.1` from
+`https://grafana-community.github.io/helm-charts` in wave 17, with release name
+and `fullnameOverride` `loki`, destination `monitoring` and the local
+`components/loki` source. It runs one monolithic single-binary instance on
+`node03` with a 10 GiB `ReadWriteOnce` `local-path` claim, keeping logs for 30
+days (`retention_period: 720h`) with compactor retention enabled and deleting
+from filesystem storage. Its schema configuration starts at `2020-01-01` and
+`limits_config` sets `reject_old_samples: false`, so pre-cutover and delayed
+logs within the retention period are accepted and have a schema store. Logs
+are filesystem storage, not backed up, and lost
+with the Node, like metrics (`alexandria-infra` ADR 0016 §3); `local-path` does
+not enforce the claim size and Loki has no size limit, so the retention period
+and the Node's disk alerts are the protection. Authentication is off, the
+gateway, caches, canary and chart test are disabled, usage reporting to Grafana
+Labs is off, the image is pinned by digest, and the container requests 50m CPU
+and 256Mi memory with a 1Gi memory limit and no CPU limit. The chart's
+`ServiceMonitor` is enabled; Loki has no sign-in and no route. `components/loki`
+declares one `CiliumNetworkPolicy`, `allow-log-collector-to-loki` in resource
+sync-wave `-1`, allowing the log collector Pods in `monitoring-node` to reach
+Loki Pods on TCP 3100; existing `allow-monitoring-internal` already allows
+Pods in `monitoring` to reach Loki. The `loki` Application owns the chart
+resources, its ServiceMonitor, the network policy and its catalog entry.
+
+The `log-collector` package installs `opentelemetry-collector` chart `0.185.0`
+from `https://open-telemetry.github.io/opentelemetry-helm-charts` in wave 18,
+with release name and `fullnameOverride` `log-collector`, destination
+`monitoring-node` and the local `components/log-collector` source. It runs as a
+DaemonSet of the smaller `k8s` Collector image pinned by digest, running as root
+in the privileged `monitoring-node` namespace and reading `/var/log/pods` to
+send every container's log except its own to
+`http://loki.monitoring.svc.cluster.local:3100/otlp`, starting at the beginning
+of existing files. The `file_log` receiver includes both
+`/var/log/pods/*/*/*.log` and retained rotations
+`/var/log/pods/*/*/*.log.*`, and excludes the collector's own current and
+rotated logs under
+`/var/log/pods/monitoring-node_log-collector*_*/opentelemetry-collector/`.
+Before a line is queued or sent, the `transform/redact` processor replaces the
+path of every `hc-ping.com` address in `log.body` with
+`hc-ping.com/[redacted]`. Its pattern matches the host case-insensitively with
+an optional explicit port and optional JSON-escaped slashes, and requires a
+host boundary so lookalike hostnames are unchanged; `error_mode: propagate`
+drops lines when the replacement fails (ADR 0018 §4, `alexandria-infra#381`).
+The logs pipeline has only `k8s_attributes`, `memory_limiter` and
+`transform/redact` processors, with no batch processor, so the exporter disk
+queue acknowledges before receiver checkpoints. Log positions and the sending
+queue are stored on each Node's disk under `/var/lib/otelcol`; the queue uses
+`file_storage` with `block_on_overflow: true`, and receiver and exporter
+retries set `max_elapsed_time: 0s` so retries have no time limit. Its cluster
+role reads Pods, Namespaces,
+ReplicaSets and `events.k8s.io` events with `get`, `list` and `watch` only,
+naming no Secrets and no leases. The `k8sobjects` receiver watches only
+`events.k8s.io` events, excluding `DELETED`, and uses the
+`k8s_leader_elector/events` extension so that one collector at a time collects
+events while holding the lease `log-collector-events` in `monitoring-node`. The
+chart's `kubernetesEvents` preset is off and the receiver and leader elector
+are configured manually; the chart's `kubernetesObjects` and `clusterMetrics`
+presets are also off, because their leader election would grant every Node's
+collector change over every lease in the cluster. In
+`components/log-collector`, the `log-collector-events` Role and RoleBinding in
+`monitoring-node`, in resource sync-wave `-1`, bind ServiceAccount
+`log-collector` to let it create leases and get, update and patch only the
+lease `log-collector-events`. The chart's `PodMonitor` scrapes its telemetry on
+TCP 8888, which is its only declared container port.
+`components/log-collector` also declares one `CiliumNetworkPolicy`,
+`allow-prometheus-to-log-collector` in resource sync-wave `-1`, allowing only
+the Prometheus Pods in `monitoring` to reach the collector Pods on TCP 8888.
+The chart's liveness and readiness probes use the `health_check` extension
+endpoint `${env:MY_POD_IP}:13133`; kubelet reaches that port locally on the
+Node only, so it is an intended exception to the policy's only-Prometheus rule
+and no network policy allows it. It
+declares `PrometheusRule` `log-collector` in `monitoring-node`, in resource
+sync-wave `-1`, with one group `log-collector` and one rule `LogsNotArriving`
+(`severity: warning`, `for: 10m`): a Node that existed 2 hours ago
+(`kube_node_info offset 2h`) with no collector Pod whose
+`otelcol_exporter_sent_log_records` increased in the last 2 hours. It starts
+from the Node list, so it fires when a collector is gone and has no metrics,
+attributes collector Pod metrics to Nodes with `kube_pod_info` over the same
+2-hour window so a removed collector waits the full 2 hours, and suppresses
+Nodes with a collector whose metrics series is younger than 2 hours, so a
+newly joined Node or newly scraped collector waits 2 hours of observation
+before it can alert; its annotations name the Node. The rule is tested with
+`promtool test rules` in the
+unit tests, and the pull-request check installs pinned Prometheus `promtool`
+3.17.0. The `log-collector` Application owns the chart resources, its
+PodMonitor, its events Role and RoleBinding, the PrometheusRule, the network
+policy and its catalog entry.
