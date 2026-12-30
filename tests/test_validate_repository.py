@@ -7780,7 +7780,18 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                                     ],
                                 }
                             ],
-                        }
+                        },
+                        "transform/events": {
+                            "error_mode": "ignore",
+                            "log_statements": [
+                                {
+                                    "context": "log",
+                                    "statements": [
+                                        'set(resource.attributes["service.name"], "kubernetes-events") where attributes["k8s.resource.name"] == "events"'
+                                    ],
+                                }
+                            ],
+                        },
                     },
                     "exporters": {
                         "otlp_http/loki": {
@@ -7801,6 +7812,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                                 "processors": [
                                     "memory_limiter",
                                     "transform/redact",
+                                    "transform/events",
                                 ],
                                 "receivers": ["k8sobjects"],
                             },
@@ -7954,7 +7966,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         processors = pipeline["processors"]
         self.assertEqual(
             [name for name in processors if name != "k8s_attributes"],
-            ["memory_limiter", "transform/redact"],
+            ["memory_limiter", "transform/redact", "transform/events"],
         )
         self.assertNotIn("batch", processors)
         self.assertIn("memory_limiter", processors)
@@ -7974,6 +7986,20 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     ],
                 }
             ],
+        )
+        self.assertEqual(
+            relay["processors"]["transform/events"],
+            {
+                "error_mode": "ignore",
+                "log_statements": [
+                    {
+                        "context": "log",
+                        "statements": [
+                            'set(resource.attributes["service.name"], "kubernetes-events") where attributes["k8s.resource.name"] == "events"'
+                        ],
+                    }
+                ],
+            },
         )
         self.assertEqual(
             relay["extensions"]["k8s_leader_elector/events"],

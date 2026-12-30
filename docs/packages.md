@@ -609,8 +609,10 @@ path of every `hc-ping.com` address in `log.body` with
 an optional explicit port and optional JSON-escaped slashes, and requires a
 host boundary so lookalike hostnames are unchanged; `error_mode: propagate`
 drops lines when the replacement fails (ADR 0018 §4, `alexandria-infra#381`).
-The logs pipeline has only `k8s_attributes`, `memory_limiter` and
-`transform/redact` processors, with no batch processor, so the exporter disk
+The `transform/events` processor gives Kubernetes events the service name
+`kubernetes-events`, because Loki otherwise files them under `unknown_service`.
+The logs pipeline has only `k8s_attributes`, `memory_limiter`,
+`transform/redact` and `transform/events` processors, with no batch processor, so the exporter disk
 queue acknowledges before receiver checkpoints. Log positions and the sending
 queue are stored on each Node's disk under `/var/lib/otelcol`; the queue uses
 `file_storage` with `block_on_overflow: true`, and receiver and exporter
