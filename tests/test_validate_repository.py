@@ -229,22 +229,13 @@ MONITORING_POLICIES = {
         ],
     },
 }
-MOUSEION_RELEASE = {
-    "chart": {
-        "version": "2.1.1",
-        "digest": "sha256:b0a847f0d9cee60cab485d455f2c63b2585cf92117456877ee3e1276c84de4b2",
-    },
-    "web": {
-        "digest": "sha256:c5089625c041b0ccbcb49b5681ec964d4016d65541f6ae8af3cf630d57163b28"
-    },
-    "nlp": {
-        "digest": "sha256:1fb119aafc639e9cfe3c8252e32b220f2083cf17d2ebf63c3007e8b729f4fe5e"
-    },
-    "dictionary": {
-        "version": "14-2026-10-30",
-        "digest": "sha256:0e80d9c7d2a07834f3121dbadd3ba275e7261938bab36723aca3925167dfc21f",
-    },
-}
+def mouseion_release(root: Path = ROOT) -> dict:
+    return yaml.safe_load(
+        (root / "workloads/mouseion/release.yaml").read_text(encoding="utf-8")
+    )
+
+
+MOUSEION_RELEASE = mouseion_release()
 MOUSEION_CA_SHA256 = "d8afb03ddc698b79b2607ed451d2df8297e6dabad818465ca6a45f0c4051c22c"
 
 
@@ -2493,11 +2484,73 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             check=False,
         )
 
+    def git_commit(self, repo: Path, message: str) -> str:
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Fixture",
+            "GIT_AUTHOR_EMAIL": "fixture@example.com",
+            "GIT_COMMITTER_NAME": "Fixture",
+            "GIT_COMMITTER_EMAIL": "fixture@example.com",
+        }
+        subprocess.run(
+            ["git", "add", "-A"], cwd=repo, check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "commit", "-q", "-m", message],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            env=env,
+        )
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    def updater_repo(self, name: str) -> tuple[Path, str]:
+        repo = self.tmp / name
+        for relative in (
+            "clusters/homelab/applications/mouseion.yaml",
+            "clusters/homelab/applications/access.yaml",
+            "validation/catalog.json",
+            "workloads/mouseion/release.yaml",
+            "workloads/mouseion/values.yaml",
+            ".github/workflows/validate.yml",
+        ):
+            target = repo / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / relative, target)
+        subprocess.run(
+            ["git", "init", "-q"], cwd=repo, check=True, capture_output=True
+        )
+        base = self.git_commit(repo, "base")
+        return repo, base
+
+    def run_updater_diff(
+        self, repo: Path, base: str
+    ) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts/validate_repository.py"),
+                "updater-diff",
+                base,
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
     def test_mouseion_release_pins_the_published_release(self) -> None:
         release = yaml.safe_load(
             (ROOT / "workloads/mouseion/release.yaml").read_text(encoding="utf-8")
         )
         self.assertEqual(release, MOUSEION_RELEASE)
+        self.assertIn(release["follow"], {"main", "hold"})
         values = yaml.safe_load(
             (ROOT / "workloads/mouseion/values.yaml").read_text(encoding="utf-8")
         )
@@ -2572,10 +2625,19 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         web = MOUSEION_RELEASE["web"]["digest"]
         nlp = MOUSEION_RELEASE["nlp"]["digest"]
         dictionary = MOUSEION_RELEASE["dictionary"]["digest"]
+        version = MOUSEION_RELEASE["chart"]["version"]
+        follow = MOUSEION_RELEASE["follow"]
         for file, old, new, expected in (
-            ("release.yaml", '"2.1.1"', '"^2.1.1"', "chart.version must be exact"),
+            (
+                "release.yaml",
+                f'"{version}"',
+                f'"^{version}"',
+                "chart.version must be exact",
+            ),
             ("release.yaml", web, "latest", "web.digest must be a sha256 digest"),
             ("release.yaml", "nlp:", "extra: {}\nnlp:", "must hold exactly"),
+            ("release.yaml", f"follow: {follow}\n", "", "must hold exactly follow"),
+            ("release.yaml", f"follow: {follow}", "follow: other", "follow must be main or hold"),
             (
                 "values.yaml",
                 "web:\n  publicUrl:",
@@ -2702,6 +2764,333 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         ):
             with self.subTest(new=new):
                 self.assertIn(expected, self.mouseion_release_failures(file, old, new))
+
+    def test_updater_diff_allows_only_the_six_pin_values(self) -> None:
+        repo, base = self.updater_repo("updater-pins")
+        release_path = repo / "workloads/mouseion/release.yaml"
+        release = yaml.safe_load(release_path.read_text(encoding="utf-8"))
+        new_version = (
+            "9.9.9" if release["chart"]["version"] != "9.9.9" else "9.9.8"
+        )
+        new_chart_digest = "sha256:" + "1" * 64
+        new_web_digest = "sha256:" + "2" * 64
+        new_nlp_digest = "sha256:" + "3" * 64
+        release_text = release_path.read_text(encoding="utf-8")
+        for old, new in (
+            (
+                f'  version: "{release["chart"]["version"]}"',
+                f'  version: "{new_version}"',
+            ),
+            (release["chart"]["digest"], new_chart_digest),
+            (release["web"]["digest"], new_web_digest),
+            (release["nlp"]["digest"], new_nlp_digest),
+        ):
+            self.assertIn(old, release_text)
+            release_text = release_text.replace(old, new, 1)
+        release_path.write_text(release_text, encoding="utf-8")
+        application_path = repo / "clusters/homelab/applications/mouseion.yaml"
+        application_text = application_path.read_text(encoding="utf-8")
+        old_revision = f'targetRevision: "{release["chart"]["version"]}"'
+        self.assertIn(old_revision, application_text)
+        application_path.write_text(
+            application_text.replace(
+                old_revision, f'targetRevision: "{new_version}"', 1
+            ),
+            encoding="utf-8",
+        )
+        catalog_path = repo / "validation/catalog.json"
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        for entry in catalog["applications"]:
+            if entry.get("name") == "mouseion":
+                entry["chart"]["version"] = new_version
+        catalog_path.write_text(
+            json.dumps(catalog, indent=2) + "\n", encoding="utf-8"
+        )
+        self.git_commit(repo, "pins")
+        result = self.run_updater_diff(repo, base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, "")
+
+    def test_updater_diff_allows_a_comment_only_change(self) -> None:
+        repo, base = self.updater_repo("updater-comment")
+        for relative in (
+            "workloads/mouseion/release.yaml",
+            "clusters/homelab/applications/mouseion.yaml",
+        ):
+            path = repo / relative
+            path.write_text(
+                "# comment-only edit\n" + path.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+        self.git_commit(repo, "comment")
+        result = self.run_updater_diff(repo, base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_updater_diff_refuses_changes_outside_the_pins(self) -> None:
+        def change_follow(repo: Path) -> None:
+            path = repo / "workloads/mouseion/release.yaml"
+            follow = yaml.safe_load(path.read_text(encoding="utf-8"))["follow"]
+            other = "main" if follow == "hold" else "hold"
+            path.write_text(
+                path.read_text(encoding="utf-8").replace(
+                    f"follow: {follow}", f"follow: {other}", 1
+                ),
+                encoding="utf-8",
+            )
+
+        def change_dictionary_version(repo: Path) -> None:
+            path = repo / "workloads/mouseion/release.yaml"
+            dictionary = yaml.safe_load(path.read_text(encoding="utf-8"))[
+                "dictionary"
+            ]
+            path.write_text(
+                path.read_text(encoding="utf-8").replace(
+                    f'  version: "{dictionary["version"]}"',
+                    '  version: "99-2099-01-01"',
+                    1,
+                ),
+                encoding="utf-8",
+            )
+
+        def change_dictionary_digest(repo: Path) -> None:
+            path = repo / "workloads/mouseion/release.yaml"
+            dictionary = yaml.safe_load(path.read_text(encoding="utf-8"))[
+                "dictionary"
+            ]
+            path.write_text(
+                path.read_text(encoding="utf-8").replace(
+                    dictionary["digest"], "sha256:" + "4" * 64, 1
+                ),
+                encoding="utf-8",
+            )
+
+        def change_values(repo: Path) -> None:
+            path = repo / "workloads/mouseion/values.yaml"
+            path.write_text(
+                path.read_text(encoding="utf-8") + "# changed\n", encoding="utf-8"
+            )
+
+        def change_other_application(repo: Path) -> None:
+            path = repo / "clusters/homelab/applications/access.yaml"
+            path.write_text(
+                path.read_text(encoding="utf-8") + "# changed\n", encoding="utf-8"
+            )
+
+        def change_other_catalog_entry(repo: Path) -> None:
+            path = repo / "validation/catalog.json"
+            catalog = json.loads(path.read_text(encoding="utf-8"))
+            for entry in catalog["applications"]:
+                if entry.get("name") != "mouseion" and "chart" in entry:
+                    entry["chart"]["version"] = "v9.9.9"
+                    break
+            path.write_text(
+                json.dumps(catalog, indent=2) + "\n", encoding="utf-8"
+            )
+
+        def change_local_source_revision(repo: Path) -> None:
+            path = repo / "clusters/homelab/applications/mouseion.yaml"
+            path.write_text(
+                path.read_text(encoding="utf-8").replace(
+                    "targetRevision: main", "targetRevision: other", 1
+                ),
+                encoding="utf-8",
+            )
+
+        def change_workflow(repo: Path) -> None:
+            path = repo / ".github/workflows/validate.yml"
+            path.write_text(
+                path.read_text(encoding="utf-8") + "# changed\n", encoding="utf-8"
+            )
+
+        def change_mode(repo: Path) -> None:
+            os.chmod(repo / "workloads/mouseion/release.yaml", 0o755)
+
+        def change_file_type(repo: Path) -> None:
+            path = repo / "workloads/mouseion/release.yaml"
+            path.unlink()
+            path.symlink_to("values.yaml")
+
+        def delete_allowed_file(repo: Path) -> None:
+            (repo / "workloads/mouseion/release.yaml").unlink()
+
+        def add_file(repo: Path) -> None:
+            (repo / "workloads/mouseion/extra.yaml").write_text(
+                "extra: true\n", encoding="utf-8"
+            )
+
+        def break_release_yaml(repo: Path) -> None:
+            (repo / "workloads/mouseion/release.yaml").write_text(
+                "chart: [\n", encoding="utf-8"
+            )
+
+        def break_catalog_json(repo: Path) -> None:
+            (repo / "validation/catalog.json").write_text(
+                "{", encoding="utf-8"
+            )
+
+        for case, mutate, expected in (
+            (
+                "follow",
+                change_follow,
+                "workloads/mouseion/release.yaml: updater may change only "
+                "the pin values (follow differs)",
+            ),
+            (
+                "dictionary-version",
+                change_dictionary_version,
+                "dictionary.version differs",
+            ),
+            (
+                "dictionary-digest",
+                change_dictionary_digest,
+                "dictionary.digest differs",
+            ),
+            (
+                "values",
+                change_values,
+                "workloads/mouseion/values.yaml: updater may change only "
+                "the pin values",
+            ),
+            (
+                "other-application",
+                change_other_application,
+                "clusters/homelab/applications/access.yaml: updater may change "
+                "only the pin values",
+            ),
+            (
+                "other-catalog-entry",
+                change_other_catalog_entry,
+                "chart.version differs",
+            ),
+            (
+                "local-source",
+                change_local_source_revision,
+                "targetRevision differs",
+            ),
+            (
+                "workflow",
+                change_workflow,
+                ".github/workflows/validate.yml: updater may change only "
+                "the pin values",
+            ),
+            (
+                "mode-change",
+                change_mode,
+                "workloads/mouseion/release.yaml: updater may not change file "
+                "mode or type",
+            ),
+            (
+                "type-change",
+                change_file_type,
+                "workloads/mouseion/release.yaml: updater may not change file "
+                "mode or type",
+            ),
+            (
+                "deleted-file",
+                delete_allowed_file,
+                "workloads/mouseion/release.yaml: missing from HEAD version",
+            ),
+            (
+                "new-file",
+                add_file,
+                "workloads/mouseion/extra.yaml: updater may change only "
+                "the pin values",
+            ),
+            (
+                "broken-release",
+                break_release_yaml,
+                "workloads/mouseion/release.yaml: invalid YAML/JSON",
+            ),
+            (
+                "broken-catalog",
+                break_catalog_json,
+                "validation/catalog.json: invalid YAML/JSON",
+            ),
+        ):
+            with self.subTest(case=case):
+                repo, base = self.updater_repo(f"updater-{case}")
+                mutate(repo)
+                self.git_commit(repo, case)
+                result = self.run_updater_diff(repo, base)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+
+    def test_updater_diff_requires_a_base_revision(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "updater-diff"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("updater-diff requires a base revision", result.stderr)
+
+    def test_a_pin_only_change_passes_validator_and_pin_tests(self) -> None:
+        root = self.repository_copy("changed-pins")
+        release = mouseion_release(root)
+        new_version = (
+            "9.9.9" if release["chart"]["version"] != "9.9.9" else "9.9.8"
+        )
+        new_digests = {
+            "chart": "sha256:" + "1" * 64,
+            "web": "sha256:" + "2" * 64,
+            "nlp": "sha256:" + "3" * 64,
+        }
+        release_path = root / "workloads/mouseion/release.yaml"
+        release_text = release_path.read_text(encoding="utf-8")
+        for old, new in (
+            (
+                f'  version: "{release["chart"]["version"]}"',
+                f'  version: "{new_version}"',
+            ),
+            (release["chart"]["digest"], new_digests["chart"]),
+            (release["web"]["digest"], new_digests["web"]),
+            (release["nlp"]["digest"], new_digests["nlp"]),
+        ):
+            self.assertIn(old, release_text)
+            release_text = release_text.replace(old, new, 1)
+        release_path.write_text(release_text, encoding="utf-8")
+        application_path = root / "clusters/homelab/applications/mouseion.yaml"
+        application_text = application_path.read_text(encoding="utf-8")
+        old_revision = f'targetRevision: "{release["chart"]["version"]}"'
+        self.assertIn(old_revision, application_text)
+        application_path.write_text(
+            application_text.replace(
+                old_revision, f'targetRevision: "{new_version}"', 1
+            ),
+            encoding="utf-8",
+        )
+        catalog_path = root / "validation/catalog.json"
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        for entry in catalog["applications"]:
+            if entry.get("name") == "mouseion":
+                entry["chart"]["version"] = new_version
+        catalog_path.write_text(
+            json.dumps(catalog, indent=2) + "\n", encoding="utf-8"
+        )
+        result = self.validate_all(root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        pin_tests = [
+            "tests.test_validate_repository.PlatformRepositoryValidationTests."
+            + name
+            for name in (
+                "test_mouseion_release_pins_the_published_release",
+                "test_mouseion_release_rejects_wrong_pins_and_references",
+                "test_mouseion_activation_declares_application_route_and_catalog",
+                "test_mouseion_chart_checks_accept_the_rendered_shape",
+                "test_readme_package_table_matches_catalog",
+            )
+        ]
+        unit = subprocess.run(
+            [sys.executable, "-m", "unittest", *pin_tests],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(unit.returncode, 0, unit.stderr)
 
     def rendered_mouseion(self) -> list[dict]:
         release = MOUSEION_RELEASE
@@ -2870,7 +3259,8 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
 
         def tag(documents: list[dict]) -> None:
             web_pod(documents)["containers"][0]["image"] = (
-                "ghcr.io/justin-hayes/mouseion/web:2.1.1"
+                "ghcr.io/justin-hayes/mouseion/web:"
+                + MOUSEION_RELEASE["chart"]["version"]
             )
 
         def wrong_web_digest(documents: list[dict]) -> None:
@@ -3713,6 +4103,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
     def test_mouseion_activation_declares_application_route_and_catalog(
         self,
     ) -> None:
+        release_version = MOUSEION_RELEASE["chart"]["version"]
         self.assertEqual(self.validator.check_mouseion_route(ROOT), [])
         application = yaml.safe_load(
             (ROOT / "clusters/homelab/applications/mouseion.yaml").read_text(
@@ -3731,7 +4122,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 {
                     "repoURL": "oci://ghcr.io/justin-hayes/mouseion/chart",
                     "path": ".",
-                    "targetRevision": "2.1.1",
+                    "targetRevision": release_version,
                     "helm": {
                         "releaseName": "mouseion",
                         "valueFiles": ["$values/workloads/mouseion/values.yaml"],
@@ -3769,7 +4160,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "chart": {
                     "repoURL": "oci://ghcr.io/justin-hayes/mouseion/chart",
                     "path": ".",
-                    "version": "2.1.1",
+                    "version": release_version,
                 },
             },
         )
@@ -3991,10 +4382,13 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertIn("uses a source outside its AppProject", result.stderr)
 
         pin_root = self.repository_copy("mouseion-chart-version-pin")
+        current_version = MOUSEION_RELEASE["chart"]["version"]
+        other_version = "9.9.9" if current_version != "9.9.9" else "9.9.8"
         application_path = pin_root / "clusters/homelab/applications/mouseion.yaml"
         application_path.write_text(
             application_path.read_text(encoding="utf-8").replace(
-                'targetRevision: "2.1.1"', 'targetRevision: "2.1.2"'
+                f'targetRevision: "{current_version}"',
+                f'targetRevision: "{other_version}"',
             ),
             encoding="utf-8",
         )
@@ -4002,12 +4396,12 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
         for entry in catalog["applications"]:
             if entry.get("name") == "mouseion":
-                entry["chart"]["version"] = "2.1.2"
+                entry["chart"]["version"] = other_version
         catalog_path.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
         result = self.validate_all(pin_root)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(
-            "mouseion chart version must equal the release pin 2.1.1",
+            f"mouseion chart version must equal the release pin {current_version}",
             result.stderr,
         )
 
@@ -4727,11 +5121,13 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertEqual(application["spec"]["source"]["path"], "components/access")
         self.assertEqual(application["spec"]["destination"]["namespace"], "argocd")
 
-        route, secret = sorted(
-            self.render_component("components/access"),
-            key=lambda document: document["kind"] != "HTTPRoute",
-        )
-        self.assertEqual(route["kind"], "HTTPRoute")
+        documents = self.render_component("components/access")
+        self.assertEqual(len(documents), 3)
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        route = by_kind_name[("HTTPRoute", "argocd-server")]
         self.assertEqual(route["metadata"]["namespace"], "argocd")
         self.assertEqual(
             route["spec"],
@@ -4759,24 +5155,51 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 ],
             },
         )
-        self.assertEqual(secret["kind"], "ExternalSecret")
-        self.assertEqual(secret["metadata"]["namespace"], "argocd")
-        self.assertEqual(secret["spec"]["target"]["name"], "argocd-dex-github")
-        self.assertEqual(
-            secret["spec"]["target"]["template"]["metadata"]["labels"],
-            {"app.kubernetes.io/part-of": "argocd"},
-        )
-        self.assertEqual(
-            {
-                item["secretKey"]: item["remoteRef"]["key"]
-                for item in secret["spec"]["data"]
-            },
-            {
-                "clientID": "argocd.dex-github.client_id",
-                "clientSecret": "argocd.dex-github.client_secret",
-            },
-        )
-        self.assertEqual(self.validator._check_external_secret(secret), [])
+        for name, data in (
+            (
+                "argocd-dex-github",
+                {
+                    "clientID": "argocd.dex-github.client_id",
+                    "clientSecret": "argocd.dex-github.client_secret",
+                },
+            ),
+            (
+                "argocd-notifications-healthchecks",
+                {"healthchecks-url": "argocd.notifications.healthchecks_url"},
+            ),
+        ):
+            with self.subTest(name=name):
+                secret = by_kind_name[("ExternalSecret", name)]
+                self.assertEqual(secret["apiVersion"], "external-secrets.io/v1")
+                self.assertEqual(secret["metadata"]["namespace"], "argocd")
+                self.assertEqual(
+                    secret["spec"]["secretStoreRef"],
+                    {
+                        "name": "bitwarden-platform",
+                        "kind": "ClusterSecretStore",
+                    },
+                )
+                self.assertEqual(secret["spec"]["refreshInterval"], "1h0m0s")
+                self.assertEqual(secret["spec"]["refreshPolicy"], "Periodic")
+                self.assertEqual(secret["spec"]["target"]["name"], name)
+                self.assertEqual(
+                    secret["spec"]["target"]["creationPolicy"], "Owner"
+                )
+                self.assertEqual(
+                    secret["spec"]["target"]["deletionPolicy"], "Retain"
+                )
+                self.assertEqual(
+                    secret["spec"]["target"]["template"]["metadata"]["labels"],
+                    {"app.kubernetes.io/part-of": "argocd"},
+                )
+                self.assertEqual(
+                    {
+                        item["secretKey"]: item["remoteRef"]["key"]
+                        for item in secret["spec"]["data"]
+                    },
+                    data,
+                )
+                self.assertEqual(self.validator._check_external_secret(secret), [])
 
     def test_platform_project_allows_platform_smoke_destination_and_kinds(
         self,
@@ -7049,9 +7472,15 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
         expected = {
             application["name"]: (
-                application["chart"]["version"]
-                if "chart" in application
-                else "local source",
+                (
+                    "pinned in release.yaml"
+                    if application["name"] == "mouseion"
+                    else (
+                        application["chart"]["version"]
+                        if "chart" in application
+                        else "local source"
+                    )
+                ),
                 str(application["wave"]),
             )
             for application in catalog["applications"]
