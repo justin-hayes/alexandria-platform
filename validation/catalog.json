@@ -20,7 +20,8 @@
     "metrics-server",
     "mouseion-boundary",
     "monitoring",
-    "loki"
+    "loki",
+    "log-collector"
   ],
   "workload_bindings": [
     "workloads/mouseion"
@@ -185,6 +186,18 @@
         "repoURL": "https://grafana-community.github.io/helm-charts",
         "chart": "loki",
         "version": "22.8.1"
+      }
+    },
+    {
+      "name": "log-collector",
+      "path": "components/log-collector",
+      "project": "platform",
+      "namespace": "monitoring-node",
+      "wave": 18,
+      "chart": {
+        "repoURL": "https://open-telemetry.github.io/opentelemetry-helm-charts",
+        "chart": "opentelemetry-collector",
+        "version": "0.185.0"
       }
     }
   ]

@@ -21,7 +21,8 @@
     "mouseion-boundary",
     "mouseion",
     "monitoring",
-    "loki"
+    "loki",
+    "log-collector"
   ],
   "resource_claims": {
     "bootstrap": [
@@ -37,6 +38,7 @@
       "argoproj.io/v1alpha1/Application/argocd/gateway",
       "argoproj.io/v1alpha1/Application/argocd/kubelet-serving-cert-approver",
       "argoproj.io/v1alpha1/Application/argocd/local-path-storage",
+      "argoproj.io/v1alpha1/Application/argocd/log-collector",
       "argoproj.io/v1alpha1/Application/argocd/loki",
       "argoproj.io/v1alpha1/Application/argocd/metrics-server",
       "argoproj.io/v1alpha1/Application/argocd/monitoring",

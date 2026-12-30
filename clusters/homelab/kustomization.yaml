@@ -20,3 +20,4 @@ resources:
   - applications/mouseion.yaml
   - applications/monitoring.yaml
   - applications/loki.yaml
+  - applications/log-collector.yaml

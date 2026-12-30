@@ -13,6 +13,7 @@ spec:
     - https://charts.jetstack.io
     - https://github.com/justin-hayes/alexandria-platform.git
     - https://grafana-community.github.io/helm-charts
+    - https://open-telemetry.github.io/opentelemetry-helm-charts
     - https://pkgs.tailscale.com/helmcharts
     - https://prometheus-community.github.io/helm-charts
   destinations:
@@ -100,6 +101,8 @@ spec:
       kind: CiliumNetworkPolicy
     - group: monitoring.coreos.com
       kind: Alertmanager
+    - group: monitoring.coreos.com
+      kind: PodMonitor
     - group: monitoring.coreos.com
       kind: Prometheus
     - group: monitoring.coreos.com

@@ -381,6 +381,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "mouseion": 15,
             "monitoring": 16,
             "loki": 17,
+            "log-collector": 18,
         }
         found: dict[str, int] = {}
         for path in sorted((ROOT / "clusters/homelab/applications").glob("*.yaml")):
@@ -7606,6 +7607,441 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                             {
                                 "ports": [
                                     {"port": "3100", "protocol": "TCP"}
+                                ]
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+        self.assertNotIn("egress", policy["spec"])
+
+    def test_log_collector_application_is_catalogued(self) -> None:
+        application = yaml.safe_load(
+            (ROOT / "clusters/homelab/applications/log-collector.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(application["metadata"]["name"], "log-collector")
+        self.assertEqual(application["metadata"]["namespace"], "argocd")
+        self.assertEqual(
+            application["metadata"]["annotations"],
+            {
+                "argocd.argoproj.io/sync-options": "Prune=confirm",
+                "argocd.argoproj.io/sync-wave": "18",
+            },
+        )
+        self.assertIn(
+            "resources-finalizer.argocd.argoproj.io",
+            application["metadata"]["finalizers"],
+        )
+        self.assertEqual(application["spec"]["project"], "platform")
+        sources = application["spec"]["sources"]
+        self.assertEqual(len(sources), 2)
+        chart = next(source for source in sources if "chart" in source)
+        local = next(source for source in sources if "chart" not in source)
+        self.assertEqual(
+            chart["repoURL"],
+            "https://open-telemetry.github.io/opentelemetry-helm-charts",
+        )
+        self.assertEqual(chart["chart"], "opentelemetry-collector")
+        self.assertEqual(chart["targetRevision"], "0.185.0")
+        self.assertEqual(chart["helm"]["releaseName"], "log-collector")
+        self.assertEqual(
+            local,
+            {
+                "repoURL": PLATFORM_REPO_URL,
+                "targetRevision": "main",
+                "path": "components/log-collector",
+            },
+        )
+        values = yaml.safe_load(chart["helm"]["values"])
+        self.assertEqual(
+            values,
+            {
+                "fullnameOverride": "log-collector",
+                "mode": "daemonset",
+                "image": {
+                    "repository": (
+                        "ghcr.io/open-telemetry/opentelemetry-collector-releases/"
+                        "opentelemetry-collector-k8s"
+                    ),
+                    "digest": (
+                        "sha256:"
+                        "53f16a8cca602d54c74f5f54da68911ee3a18c04a7ad3be7ef8ec5877c50fa51"
+                    ),
+                },
+                "command": {"name": "otelcol-k8s"},
+                "presets": {
+                    "logsCollection": {"enabled": True, "storeCheckpoints": True},
+                    "kubernetesAttributes": {"enabled": True},
+                    "kubernetesEvents": {"enabled": False},
+                },
+                "config": {
+                    "processors": {
+                        "transform/redact": {
+                            "error_mode": "propagate",
+                            "log_statements": [
+                                {
+                                    "context": "log",
+                                    "statements": [
+                                        r'''replace_pattern(log.body, "hc-ping\\.com/[^\\s\"'\\\\]+", "hc-ping.com/[redacted]")'''
+                                    ],
+                                }
+                            ],
+                        }
+                    },
+                    "exporters": {
+                        "otlp_http/loki": {
+                            "endpoint": (
+                                "http://loki.monitoring.svc.cluster.local:3100/otlp"
+                            ),
+                            "sending_queue": {"storage": "file_storage"},
+                            "retry_on_failure": {"max_elapsed_time": "0s"},
+                        }
+                    },
+                    "service": {
+                        "pipelines": {
+                            "logs": {
+                                "exporters": ["otlp_http/loki"],
+                                "processors": [
+                                    "memory_limiter",
+                                    "transform/redact",
+                                    "batch",
+                                ],
+                                "receivers": [],
+                            },
+                            "metrics": None,
+                            "traces": None,
+                        },
+                        "extensions": ["health_check", "file_storage"],
+                    },
+                    "receivers": {
+                        "otlp": None,
+                        "jaeger": None,
+                        "zipkin": None,
+                        "prometheus": None,
+                        "file_log": {"start_at": "beginning"},
+                    },
+                },
+                "ports": {
+                    "otlp": {"enabled": False},
+                    "otlp-http": {"enabled": False},
+                    "jaeger-compact": {"enabled": False},
+                    "jaeger-thrift": {"enabled": False},
+                    "jaeger-grpc": {"enabled": False},
+                    "zipkin": {"enabled": False},
+                    "metrics": {"enabled": True},
+                },
+                "resources": {
+                    "requests": {"cpu": "25m", "memory": "128Mi"},
+                    "limits": {"memory": "256Mi"},
+                },
+                "podMonitor": {"enabled": True},
+            },
+        )
+        self.assertEqual(
+            application["spec"]["destination"],
+            {
+                "server": "https://kubernetes.default.svc",
+                "namespace": "monitoring-node",
+            },
+        )
+        self.assertEqual(
+            application["spec"]["syncPolicy"]["automated"],
+            {"allowEmpty": False, "prune": True, "selfHeal": True},
+        )
+        self.assertEqual(
+            application["spec"]["syncPolicy"]["syncOptions"],
+            ["Prune=confirm"],
+        )
+        resources = yaml.safe_load(
+            (ROOT / "clusters/homelab/kustomization.yaml").read_text(
+                encoding="utf-8"
+            )
+        )["resources"]
+        self.assertIn("applications/log-collector.yaml", resources)
+        self.assertLess(
+            resources.index("applications/loki.yaml"),
+            resources.index("applications/log-collector.yaml"),
+        )
+        projects = {
+            document["metadata"]["name"]: document["spec"]
+            for document in yaml.safe_load_all(
+                (ROOT / "clusters/homelab/bootstrap/projects.yaml").read_text(
+                    encoding="utf-8"
+                )
+            )
+        }
+        self.assertIn(
+            "https://open-telemetry.github.io/opentelemetry-helm-charts",
+            projects["platform"]["sourceRepos"],
+        )
+        self.assertIn(
+            {"group": "monitoring.coreos.com", "kind": "PodMonitor"},
+            projects["platform"]["namespaceResourceWhitelist"],
+        )
+        destination = {
+            "namespace": "monitoring-node",
+            "server": "https://kubernetes.default.svc",
+        }
+        self.assertIn(destination, projects["platform"]["destinations"])
+        self.assertNotIn(destination, projects["mouseion"]["destinations"])
+        catalog = json.loads(
+            (ROOT / "validation/catalog.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("log-collector", catalog["lifecycle_units"])
+        self.assertIn(
+            {
+                "name": "log-collector",
+                "path": "components/log-collector",
+                "project": "platform",
+                "namespace": "monitoring-node",
+                "wave": 18,
+                "chart": {
+                    "repoURL": (
+                        "https://open-telemetry.github.io/opentelemetry-helm-charts"
+                    ),
+                    "chart": "opentelemetry-collector",
+                    "version": "0.185.0",
+                },
+            },
+            catalog["applications"],
+        )
+        waves = {entry["name"]: entry["wave"] for entry in catalog["applications"]}
+        self.assertGreater(waves["log-collector"], waves["loki"])
+        ownership = json.loads(
+            (ROOT / "validation/ownership.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("log-collector", ownership["reconciled"])
+        self.assertIn(
+            "argoproj.io/v1alpha1/Application/argocd/log-collector",
+            ownership["resource_claims"]["reconciled"],
+        )
+
+    def test_log_collector_chart_render_meets_log_collector_requirements(self) -> None:
+        documents = self.render_application_chart("log-collector")
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        self.assertEqual(
+            set(by_kind_name),
+            {
+                ("ServiceAccount", "log-collector"),
+                ("ConfigMap", "log-collector-agent"),
+                ("ClusterRole", "log-collector"),
+                ("ClusterRoleBinding", "log-collector"),
+                ("DaemonSet", "log-collector-agent"),
+                ("PodMonitor", "log-collector-agent"),
+            },
+        )
+        for document in documents:
+            if document["kind"] in {
+                "ClusterRole",
+                "ClusterRoleBinding",
+            }:
+                self.assertNotIn("namespace", document["metadata"])
+            else:
+                self.assertEqual(
+                    document["metadata"].get("namespace"), "monitoring-node"
+                )
+            self.assertNotIn(document["kind"], {"Role", "RoleBinding"})
+        relay = yaml.safe_load(
+            by_kind_name[("ConfigMap", "log-collector-agent")]["data"]["relay"]
+        )
+        self.assertEqual(set(relay["receivers"]), {"file_log"})
+        file_log = relay["receivers"]["file_log"]
+        self.assertEqual(file_log["start_at"], "beginning")
+        self.assertEqual(file_log["include"], ["/var/log/pods/*/*/*.log"])
+        self.assertEqual(
+            file_log["exclude"],
+            [
+                "/var/log/pods/monitoring-node_log-collector*_*/"
+                "opentelemetry-collector/*.log"
+            ],
+        )
+        pipeline = relay["service"]["pipelines"]["logs"]
+        self.assertEqual(pipeline["receivers"], ["file_log"])
+        self.assertEqual(pipeline["exporters"], ["otlp_http/loki"])
+        processors = pipeline["processors"]
+        self.assertEqual(
+            [name for name in processors if name != "k8s_attributes"],
+            ["memory_limiter", "transform/redact", "batch"],
+        )
+        self.assertIn("memory_limiter", processors)
+        self.assertLess(
+            processors.index("transform/redact"), processors.index("batch")
+        )
+        redact = relay["processors"]["transform/redact"]
+        self.assertEqual(redact["error_mode"], "propagate")
+        self.assertEqual(
+            redact["log_statements"],
+            [
+                {
+                    "context": "log",
+                    "statements": [
+                        r'''replace_pattern(log.body, "hc-ping\\.com/[^\\s\"'\\\\]+", "hc-ping.com/[redacted]")'''
+                    ],
+                }
+            ],
+        )
+        self.assertEqual(
+            relay["service"]["extensions"], ["health_check", "file_storage"]
+        )
+        exporter = relay["exporters"]["otlp_http/loki"]
+        self.assertEqual(
+            exporter["endpoint"],
+            "http://loki.monitoring.svc.cluster.local:3100/otlp",
+        )
+        self.assertEqual(exporter["sending_queue"], {"storage": "file_storage"})
+        self.assertEqual(
+            exporter["retry_on_failure"], {"max_elapsed_time": "0s"}
+        )
+        self.assertNotIn("k8sobjects", relay["receivers"])
+        self.assertNotIn("k8s_leader_elector/events", relay.get("extensions", {}))
+        daemonset = by_kind_name[("DaemonSet", "log-collector-agent")]
+        pod_spec = daemonset["spec"]["template"]["spec"]
+        self.assertEqual(pod_spec["serviceAccountName"], "log-collector")
+        containers = {
+            container["name"]: container for container in pod_spec["containers"]
+        }
+        self.assertEqual(set(containers), {"opentelemetry-collector"})
+        collector = containers["opentelemetry-collector"]
+        self.assertEqual(collector["command"], ["/otelcol-k8s"])
+        self.assertTrue(
+            collector["image"].endswith(
+                "@sha256:"
+                "53f16a8cca602d54c74f5f54da68911ee3a18c04a7ad3be7ef8ec5877c50fa51"
+            )
+        )
+        self.assertEqual(
+            collector["ports"],
+            [{"name": "metrics", "containerPort": 8888, "protocol": "TCP"}],
+        )
+        self.assertEqual(
+            collector["resources"],
+            {
+                "requests": {"cpu": "25m", "memory": "128Mi"},
+                "limits": {"memory": "256Mi"},
+            },
+        )
+        self.assertEqual(collector["securityContext"], {"runAsUser": 0, "runAsGroup": 0})
+        mounts = {
+            mount["name"]: mount for mount in collector["volumeMounts"]
+        }
+        self.assertEqual(mounts["varlogpods"]["mountPath"], "/var/log/pods")
+        self.assertIs(mounts["varlogpods"]["readOnly"], True)
+        self.assertEqual(mounts["varlibotelcol"]["mountPath"], "/var/lib/otelcol")
+        volumes = {volume["name"]: volume for volume in pod_spec["volumes"]}
+        self.assertEqual(
+            volumes["varlogpods"]["hostPath"], {"path": "/var/log/pods"}
+        )
+        self.assertEqual(
+            volumes["varlibotelcol"]["hostPath"],
+            {"path": "/var/lib/otelcol", "type": "DirectoryOrCreate"},
+        )
+        pod_monitor = by_kind_name[("PodMonitor", "log-collector-agent")]
+        self.assertEqual(
+            pod_monitor["spec"]["selector"]["matchLabels"],
+            {
+                "app.kubernetes.io/name": "opentelemetry-collector",
+                "app.kubernetes.io/instance": "log-collector",
+                "component": "agent-collector",
+            },
+        )
+        self.assertEqual(
+            pod_monitor["spec"]["podMetricsEndpoints"], [{"port": "metrics"}]
+        )
+        cluster_role = by_kind_name[("ClusterRole", "log-collector")]
+        self.assertEqual(
+            cluster_role["rules"],
+            [
+                {
+                    "apiGroups": [""],
+                    "resources": ["pods", "namespaces"],
+                    "verbs": ["get", "watch", "list"],
+                },
+                {
+                    "apiGroups": ["apps"],
+                    "resources": ["replicasets"],
+                    "verbs": ["get", "list", "watch"],
+                },
+                {
+                    "apiGroups": ["extensions"],
+                    "resources": ["replicasets"],
+                    "verbs": ["get", "list", "watch"],
+                },
+            ],
+        )
+        for rule in cluster_role["rules"]:
+            self.assertTrue(set(rule["verbs"]) <= {"get", "list", "watch"})
+        resources = {
+            resource
+            for rule in cluster_role["rules"]
+            for resource in rule["resources"]
+        }
+        self.assertEqual(resources, {"pods", "namespaces", "replicasets"})
+        self.assertNotIn("secrets", resources)
+        self.assertNotIn("leases", resources)
+        self.assertNotIn("events", resources)
+        binding = by_kind_name[("ClusterRoleBinding", "log-collector")]
+        self.assertEqual(
+            binding["roleRef"],
+            {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "ClusterRole",
+                "name": "log-collector",
+            },
+        )
+        self.assertEqual(
+            binding["subjects"],
+            [
+                {
+                    "kind": "ServiceAccount",
+                    "name": "log-collector",
+                    "namespace": "monitoring-node",
+                }
+            ],
+        )
+
+    def test_log_collector_network_policy_declares_exact_rules(self) -> None:
+        documents = self.render_component("components/log-collector")
+        self.assertEqual(len(documents), 1)
+        policy = documents[0]
+        self.assertEqual(policy["kind"], "CiliumNetworkPolicy")
+        self.assertEqual(policy["metadata"]["name"], "allow-prometheus-to-log-collector")
+        self.assertEqual(policy["metadata"]["namespace"], "monitoring-node")
+        self.assertEqual(
+            policy["metadata"]["annotations"],
+            {"argocd.argoproj.io/sync-wave": "-1"},
+        )
+        self.assertEqual(
+            policy["spec"],
+            {
+                "endpointSelector": {
+                    "matchLabels": {
+                        "app.kubernetes.io/name": "opentelemetry-collector",
+                        "app.kubernetes.io/instance": "log-collector",
+                    }
+                },
+                "ingress": [
+                    {
+                        "fromEndpoints": [
+                            {
+                                "matchLabels": {
+                                    "k8s:io.kubernetes.pod.namespace": "monitoring",
+                                    "app.kubernetes.io/name": "prometheus",
+                                    "operator.prometheus.io/name": (
+                                        "monitoring-prometheus"
+                                    ),
+                                }
+                            }
+                        ],
+                        "toPorts": [
+                            {
+                                "ports": [
+                                    {"port": "8888", "protocol": "TCP"}
                                 ]
                             }
                         ],
