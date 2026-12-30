@@ -42,6 +42,7 @@ flowchart LR
 | `mouseion` | Runs Mouseion from its pinned published chart, one values file and wave-0 route. | pinned in release.yaml | 15 |
 | `monitoring` | Collects Node and Kubernetes metrics with Prometheus and its exporters. | `96.11.2` | 16 |
 | `loki` | Stores container logs for 30 days and searches them beside metrics in Grafana. | `22.8.1` | 17 |
+| `log-collector` | Sends every container's log to Loki, with secret addresses redacted. | `0.185.0` | 18 |
 
 Application `mouseion` is the active Mouseion Workload Application in the
 restricted `mouseion` project (wave 15). Its chart source is the published OCI

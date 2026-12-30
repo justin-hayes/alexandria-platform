@@ -236,7 +236,7 @@ express their lifecycle order: cert-manager, external-secrets,
 cert-manager-desec-webhook, tailscale-operator, private-dns, gateway,
 tailnet-route, platform-smoke-boundary, platform-smoke, readonly-access, access,
 kubelet-serving-cert-approver, local-path-storage, metrics-server,
-mouseion-boundary, mouseion, monitoring, loki.
+mouseion-boundary, mouseion, monitoring, loki, log-collector.
 Local resources in
 chart-backed packages carry nonzero resource-level
 `argocd.argoproj.io/sync-wave` annotations so they apply after their chart's
@@ -577,3 +577,26 @@ sync-wave `-1`, allowing the log collector Pods in `monitoring-node` to reach
 Loki Pods on TCP 3100; existing `allow-monitoring-internal` already allows
 Pods in `monitoring` to reach Loki. The `loki` Application owns the chart
 resources, its ServiceMonitor, the network policy and its catalog entry.
+
+The `log-collector` package installs `opentelemetry-collector` chart `0.185.0`
+from `https://open-telemetry.github.io/opentelemetry-helm-charts` in wave 18,
+with release name and `fullnameOverride` `log-collector`, destination
+`monitoring-node` and the local `components/log-collector` source. It runs as a
+DaemonSet of the smaller `k8s` Collector image pinned by digest, running as root
+in the privileged `monitoring-node` namespace and reading `/var/log/pods` to
+send every container's log except its own to
+`http://loki.monitoring.svc.cluster.local:3100/otlp`, starting at the beginning
+of existing files. Before a line is queued or sent, the `transform/redact`
+processor replaces the path of every `hc-ping.com` address in `log.body` with
+`hc-ping.com/[redacted]`, and `error_mode: propagate` drops lines when the
+replacement fails (ADR 0018 §4, `alexandria-infra#381`). Log positions and the
+sending queue are stored on each Node's disk under `/var/lib/otelcol`, and
+retries have no time limit. Its cluster role reads Pods, Namespaces and
+ReplicaSets with `get`, `list` and `watch` only, naming no Secrets and no
+leases; the events receiver and its lease arrive separately. The chart's
+`PodMonitor` scrapes its telemetry on TCP 8888, which is its only declared
+container port. `components/log-collector` declares one `CiliumNetworkPolicy`,
+`allow-prometheus-to-log-collector` in resource sync-wave `-1`, allowing the
+Prometheus Pods in `monitoring` to reach the collector Pods on TCP 8888. The
+`log-collector` Application owns the chart resources, its PodMonitor, the
+network policy and its catalog entry.
