@@ -608,6 +608,16 @@ lease `log-collector-events`. The chart's `PodMonitor` scrapes its telemetry on
 TCP 8888, which is its only declared container port.
 `components/log-collector` also declares one `CiliumNetworkPolicy`,
 `allow-prometheus-to-log-collector` in resource sync-wave `-1`, allowing the
-Prometheus Pods in `monitoring` to reach the collector Pods on TCP 8888. The
-`log-collector` Application owns the chart resources, its PodMonitor, its
-events Role and RoleBinding, the network policy and its catalog entry.
+Prometheus Pods in `monitoring` to reach the collector Pods on TCP 8888. It
+declares `PrometheusRule` `log-collector` in `monitoring-node`, in resource
+sync-wave `-1`, with one group `log-collector` and one rule `LogsNotArriving`
+(`severity: warning`, `for: 10m`): a Node in `kube_node_info` with no collector
+Pod whose `otelcol_exporter_sent_log_records` increased in the last 2 hours.
+It starts from the Node list, so it fires when a collector is gone and has no
+metrics, attributes collector Pod metrics to Nodes with `kube_pod_info` over
+the same 2-hour window so a removed collector waits the full 2 hours, and its
+annotations name the Node. The rule is tested with `promtool test rules` in the
+unit tests, and the pull-request check installs pinned Prometheus `promtool`
+3.17.0. The `log-collector` Application owns the chart resources, its
+PodMonitor, its events Role and RoleBinding, the PrometheusRule, the network
+policy and its catalog entry.

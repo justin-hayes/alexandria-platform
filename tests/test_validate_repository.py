@@ -8082,6 +8082,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             set(by_kind_name),
             {
                 ("CiliumNetworkPolicy", "allow-prometheus-to-log-collector"),
+                ("PrometheusRule", "log-collector"),
                 ("Role", "log-collector-events"),
                 ("RoleBinding", "log-collector-events"),
             },
@@ -8186,6 +8187,473 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             },
         )
         self.assertNotIn("egress", policy["spec"])
+
+    def test_log_collector_prometheus_rule_declares_logs_not_arriving(self) -> None:
+        documents = self.render_component("components/log-collector")
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        rule = by_kind_name[("PrometheusRule", "log-collector")]
+        self.assertEqual(rule["apiVersion"], "monitoring.coreos.com/v1")
+        self.assertEqual(rule["metadata"]["namespace"], "monitoring-node")
+        self.assertEqual(
+            rule["metadata"]["annotations"],
+            {"argocd.argoproj.io/sync-wave": "-1"},
+        )
+        self.assertEqual(
+            rule["spec"],
+            {
+                "groups": [
+                    {
+                        "name": "log-collector",
+                        "rules": [
+                            {
+                                "alert": "LogsNotArriving",
+                                "expr": (
+                                    "(\n"
+                                    "  max by (node) (kube_node_info)\n"
+                                    "  unless on (node)\n"
+                                    "  (\n"
+                                    "    max by (node) (\n"
+                                    "      (\n"
+                                    "        increase("
+                                    "otelcol_exporter_sent_log_records[2h]) > 0\n"
+                                    "      )\n"
+                                    "      * on (pod, namespace) group_left (node)\n"
+                                    "        max by (pod, namespace, node) (\n"
+                                    "          last_over_time(kube_pod_info[2h])\n"
+                                    "        )\n"
+                                    "    )\n"
+                                    "  )\n"
+                                    ")\n"
+                                ),
+                                "for": "10m",
+                                "labels": {"severity": "warning"},
+                                "annotations": {
+                                    "summary": "No logs arrive from {{ $labels.node }}",
+                                    "description": (
+                                        "No collector on {{ $labels.node }} "
+                                        "has sent logs for 2 hours."
+                                    ),
+                                },
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+
+    def run_log_collector_promtool_rule_test(self, tests: list[dict]) -> None:
+        self.assertIsNotNone(
+            shutil.which("promtool"),
+            "promtool 3.17.0 must be installed and on PATH",
+        )
+        documents = self.render_component("components/log-collector")
+        rule = next(
+            document
+            for document in documents
+            if document["kind"] == "PrometheusRule"
+            and document["metadata"]["name"] == "log-collector"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            (temp_path / "rules.yaml").write_text(
+                yaml.safe_dump({"groups": rule["spec"]["groups"]}, sort_keys=False),
+                encoding="utf-8",
+            )
+            test_file = temp_path / "logs-not-arriving-tests.yaml"
+            test_file.write_text(
+                yaml.safe_dump(
+                    {
+                        "rule_files": ["rules.yaml"],
+                        "evaluation_interval": "1m",
+                        "tests": tests,
+                    },
+                    sort_keys=False,
+                ),
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                ["promtool", "test", "rules", str(test_file)],
+                cwd=temp,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(result.returncode, 0, f"{result.stdout}\n{result.stderr}")
+
+    def test_log_collector_logs_not_arriving_promtool_silent_node(self) -> None:
+        self.run_log_collector_promtool_rule_test(
+            [
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {
+                            "series": 'kube_node_info{node="node01"}',
+                            "values": "1x200",
+                        },
+                        {
+                            "series": 'kube_node_info{node="node02"}',
+                            "values": "1x200",
+                        },
+                        {
+                            "series": 'kube_node_info{node="node03"}',
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                'kube_pod_info{pod="log-collector-agent-a", '
+                                'namespace="monitoring-node", node="node01"}'
+                            ),
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                'kube_pod_info{pod="log-collector-agent-b", '
+                                'namespace="monitoring-node", node="node02"}'
+                            ),
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                'kube_pod_info{pod="log-collector-agent-c", '
+                                'namespace="monitoring-node", node="node03"}'
+                            ),
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                'kube_pod_info{pod="node-exporter-node03", '
+                                'namespace="monitoring-node", node="node03"}'
+                            ),
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                "otelcol_exporter_sent_log_records{"
+                                'pod="log-collector-agent-a", '
+                                'namespace="monitoring-node"}'
+                            ),
+                            "values": "0+1x200",
+                        },
+                        {
+                            "series": (
+                                "otelcol_exporter_sent_log_records{"
+                                'pod="log-collector-agent-b", '
+                                'namespace="monitoring-node"}'
+                            ),
+                            "values": "0+1x200",
+                        },
+                        {
+                            "series": (
+                                "otelcol_exporter_sent_log_records{"
+                                'pod="log-collector-agent-c", '
+                                'namespace="monitoring-node"}'
+                            ),
+                            "values": "0x200",
+                        },
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "20m",
+                            "alertname": "LogsNotArriving",
+                            "exp_alerts": [
+                                {
+                                    "exp_labels": {
+                                        "severity": "warning",
+                                        "node": "node03",
+                                    },
+                                    "exp_annotations": {
+                                        "summary": "No logs arrive from node03",
+                                        "description": (
+                                            "No collector on node03 "
+                                            "has sent logs for 2 hours."
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        )
+
+    def test_log_collector_logs_not_arriving_promtool_missing_metrics(self) -> None:
+        self.run_log_collector_promtool_rule_test(
+            [
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {
+                            "series": 'kube_node_info{node="node01"}',
+                            "values": "1x200",
+                        },
+                        {
+                            "series": 'kube_node_info{node="node02"}',
+                            "values": "1x200",
+                        },
+                        {
+                            "series": 'kube_node_info{node="node03"}',
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                'kube_pod_info{pod="log-collector-agent-a", '
+                                'namespace="monitoring-node", node="node01"}'
+                            ),
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                'kube_pod_info{pod="log-collector-agent-b", '
+                                'namespace="monitoring-node", node="node02"}'
+                            ),
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                'kube_pod_info{pod="log-collector-agent-c", '
+                                'namespace="monitoring-node", node="node03"}'
+                            ),
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                'kube_pod_info{pod="node-exporter-node03", '
+                                'namespace="monitoring-node", node="node03"}'
+                            ),
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                "otelcol_exporter_sent_log_records{"
+                                'pod="log-collector-agent-a", '
+                                'namespace="monitoring-node"}'
+                            ),
+                            "values": "0+1x200",
+                        },
+                        {
+                            "series": (
+                                "otelcol_exporter_sent_log_records{"
+                                'pod="log-collector-agent-b", '
+                                'namespace="monitoring-node"}'
+                            ),
+                            "values": "0+1x200",
+                        },
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "20m",
+                            "alertname": "LogsNotArriving",
+                            "exp_alerts": [
+                                {
+                                    "exp_labels": {
+                                        "severity": "warning",
+                                        "node": "node03",
+                                    },
+                                    "exp_annotations": {
+                                        "summary": "No logs arrive from node03",
+                                        "description": (
+                                            "No collector on node03 "
+                                            "has sent logs for 2 hours."
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        )
+
+    def test_log_collector_logs_not_arriving_promtool_all_working(self) -> None:
+        self.run_log_collector_promtool_rule_test(
+            [
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {
+                            "series": 'kube_node_info{node="node01"}',
+                            "values": "1x200",
+                        },
+                        {
+                            "series": 'kube_node_info{node="node02"}',
+                            "values": "1x200",
+                        },
+                        {
+                            "series": 'kube_node_info{node="node03"}',
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                'kube_pod_info{pod="log-collector-agent-a", '
+                                'namespace="monitoring-node", node="node01"}'
+                            ),
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                'kube_pod_info{pod="log-collector-agent-b", '
+                                'namespace="monitoring-node", node="node02"}'
+                            ),
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                'kube_pod_info{pod="log-collector-agent-c", '
+                                'namespace="monitoring-node", node="node03"}'
+                            ),
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                'kube_pod_info{pod="node-exporter-node03", '
+                                'namespace="monitoring-node", node="node03"}'
+                            ),
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                "otelcol_exporter_sent_log_records{"
+                                'pod="log-collector-agent-a", '
+                                'namespace="monitoring-node"}'
+                            ),
+                            "values": "0+1x200",
+                        },
+                        {
+                            "series": (
+                                "otelcol_exporter_sent_log_records{"
+                                'pod="log-collector-agent-b", '
+                                'namespace="monitoring-node"}'
+                            ),
+                            "values": "0+1x200",
+                        },
+                        {
+                            "series": (
+                                "otelcol_exporter_sent_log_records{"
+                                'pod="log-collector-agent-c", '
+                                'namespace="monitoring-node"}'
+                            ),
+                            "values": "0+1x200",
+                        },
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "20m",
+                            "alertname": "LogsNotArriving",
+                            "exp_alerts": [],
+                        }
+                    ],
+                }
+            ]
+        )
+
+    def test_log_collector_logs_not_arriving_promtool_removal_wait(self) -> None:
+        self.run_log_collector_promtool_rule_test(
+            [
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {
+                            "series": 'kube_node_info{node="node01"}',
+                            "values": "1x200",
+                        },
+                        {
+                            "series": 'kube_node_info{node="node02"}',
+                            "values": "1x200",
+                        },
+                        {
+                            "series": 'kube_node_info{node="node03"}',
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                'kube_pod_info{pod="log-collector-agent-a", '
+                                'namespace="monitoring-node", node="node01"}'
+                            ),
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                'kube_pod_info{pod="log-collector-agent-b", '
+                                'namespace="monitoring-node", node="node02"}'
+                            ),
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                'kube_pod_info{pod="log-collector-agent-c", '
+                                'namespace="monitoring-node", node="node03"}'
+                            ),
+                            "values": "1x20 stale",
+                        },
+                        {
+                            "series": (
+                                'kube_pod_info{pod="node-exporter-node03", '
+                                'namespace="monitoring-node", node="node03"}'
+                            ),
+                            "values": "1x200",
+                        },
+                        {
+                            "series": (
+                                "otelcol_exporter_sent_log_records{"
+                                'pod="log-collector-agent-a", '
+                                'namespace="monitoring-node"}'
+                            ),
+                            "values": "0+1x200",
+                        },
+                        {
+                            "series": (
+                                "otelcol_exporter_sent_log_records{"
+                                'pod="log-collector-agent-b", '
+                                'namespace="monitoring-node"}'
+                            ),
+                            "values": "0+1x200",
+                        },
+                        {
+                            "series": (
+                                "otelcol_exporter_sent_log_records{"
+                                'pod="log-collector-agent-c", '
+                                'namespace="monitoring-node"}'
+                            ),
+                            "values": "0+1x20 stale",
+                        },
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "60m",
+                            "alertname": "LogsNotArriving",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "140m",
+                            "alertname": "LogsNotArriving",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "150m",
+                            "alertname": "LogsNotArriving",
+                            "exp_alerts": [
+                                {
+                                    "exp_labels": {
+                                        "severity": "warning",
+                                        "node": "node03",
+                                    },
+                                    "exp_annotations": {
+                                        "summary": "No logs arrive from node03",
+                                        "description": (
+                                            "No collector on node03 "
+                                            "has sent logs for 2 hours."
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    ],
+                }
+            ]
+        )
 
     def test_secret_scan_skips_only_explicit_known_bad_fixtures(self) -> None:
         leak_content = "token: " + "abcdefghijklmnopqrstuvwxyz123456\n"
