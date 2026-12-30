@@ -41,7 +41,7 @@ flowchart LR
 | `mouseion-boundary` | Creates the active Mouseion namespace, with gateway access, limits, network policies, CA, cache claims and secrets. | local source | 14 |
 | `mouseion` | Runs Mouseion from its pinned published chart, one values file and wave-0 route. | pinned in release.yaml | 15 |
 | `monitoring` | Collects Node and Kubernetes metrics with Prometheus and its exporters. | `96.11.2` | 16 |
-| `loki` | Stores container logs and Kubernetes events for 30 days. | `22.8.1` | 17 |
+| `loki` | Stores container logs for 30 days and searches them beside metrics in Grafana. | `22.8.1` | 17 |
 
 Application `mouseion` is the active Mouseion Workload Application in the
 restricted `mouseion` project (wave 15). Its chart source is the published OCI
