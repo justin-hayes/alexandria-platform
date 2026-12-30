@@ -495,7 +495,7 @@ and rules without Helm release labels. Alertmanager also runs on `node03`
 with a 1 GiB `ReadWriteOnce` `local-path` claim, uses the existing
 `alertmanager-config` Secret, and requests 25m CPU and 64Mi memory with a
 128Mi memory limit and no CPU limit. Grafana runs without a volume, requests
-100m CPU and 256Mi memory with a 512Mi memory limit and no CPU limit, reads its
+100m CPU and 256Mi memory with a 1Gi memory limit and no CPU limit, reads its
 GitHub OAuth client ID and secret from Secret `grafana-github` via
 `envFromSecret`, takes its sign-in settings from the chart ConfigMap with the
 GitHub provider enabled, login form and anonymous access off, initial
