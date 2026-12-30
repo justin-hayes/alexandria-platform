@@ -1,10 +1,10 @@
 # The Mouseion release these values pin; not a Kubernetes resource.
 follow: main
 chart:
-  version: "0.0.0-main.3.1"
-  digest: sha256:6c136215dac62ef6c900118f8a5a52704d4bc5e01655b0d72c02f419156c4c81
+  version: "0.0.0-main.4.1"
+  digest: sha256:346ed1c816ec354615e09f481a7ba50ca6a66527adc8b2cace60bea206907c03
 web:
-  digest: sha256:73542f67b9cdea8133988b480fcfb5d54037975eb5baa03888129aa1ff120bc0
+  digest: sha256:432fece6b6a4f732b65d1829b9618c8a20b284d8262cf3372607792570ea8ecc
 nlp:
   digest: sha256:1fb119aafc639e9cfe3c8252e32b220f2083cf17d2ebf63c3007e8b729f4fe5e
 dictionary:
