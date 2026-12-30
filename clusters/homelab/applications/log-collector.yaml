@@ -56,19 +56,35 @@ spec:
                   - memory_limiter
                   - transform/redact
                   - batch
-                  receivers: []
+                  receivers:
+                  - k8sobjects
                 metrics: null
                 traces: null
               extensions:
               - health_check
               - file_storage
+              - k8s_leader_elector/events
             receivers:
               otlp: null
               jaeger: null
               zipkin: null
               prometheus: null
+              k8sobjects:
+                auth_type: serviceAccount
+                k8s_leader_elector: k8s_leader_elector/events
+                objects:
+                - name: events
+                  group: events.k8s.io
+                  mode: watch
+                  exclude_watch_type:
+                  - DELETED
               file_log:
                 start_at: beginning
+            extensions:
+              k8s_leader_elector/events:
+                auth_type: serviceAccount
+                lease_name: log-collector-events
+                lease_namespace: monitoring-node
           ports:
             otlp:
               enabled: false
@@ -92,6 +108,16 @@ spec:
               memory: 256Mi
           podMonitor:
             enabled: true
+          clusterRole:
+            rules:
+            - apiGroups:
+              - events.k8s.io
+              resources:
+              - events
+              verbs:
+              - get
+              - list
+              - watch
     - repoURL: https://github.com/justin-hayes/alexandria-platform.git
       targetRevision: main
       path: components/log-collector
