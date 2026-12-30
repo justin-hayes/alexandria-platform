@@ -16,8 +16,8 @@ If the build is newer than the pinned one, it prepares the
 ``automation/mouseion`` branch with one commit and prints a JSON metadata
 object to stdout; otherwise it prints nothing and changes nothing.  The
 metadata includes whether the branch changed and its commit so the workflow
-can reconcile the pull request, validation dispatch and auto-merge on every
-run, even when the branch already matches.  A missing or malformed digest
+can reconcile the pull request and auto-merge on every run, even when the
+branch already matches.  A missing or malformed digest
 fails the run before anything is changed.
 
 Options and environment overrides (command-line options win):
@@ -29,9 +29,8 @@ Options and environment overrides (command-line options win):
 ``--registry-base`` replaces the https origin of the chart repository and is
 used by the local fake-registry tests.  ``--registry-repository`` defaults to
 ``oci://ghcr.io/justin-hayes/mouseion/chart`` and ``--work-branch`` to
-``automation/mouseion``.  The ``--select-pr`` and ``--needs-dispatch`` modes
-apply the workflow's safe PR selection and validation dispatch decisions to
-json files from ``gh``.
+``automation/mouseion``.  The ``--select-pr`` mode applies the workflow's
+safe PR selection to a json file from ``gh``.
 """
 
 from __future__ import annotations
@@ -936,16 +935,6 @@ def select_open_pr(
     return number
 
 
-def validate_dispatch_needed(runs: list, head_sha: str) -> bool:
-    """Whether no validate run exists yet for the branch head commit."""
-    if not isinstance(runs, list):
-        raise UpdateError("workflow run list is malformed")
-    for run in runs:
-        if isinstance(run, dict) and run.get("headSha") == head_sha:
-            return False
-    return True
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -975,7 +964,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--head-sha",
-        help="branch head commit for --select-pr or --needs-dispatch",
+        help="branch head commit for --select-pr",
     )
     parser.add_argument(
         "--pr-repository",
@@ -987,12 +976,6 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         metavar="PRS_JSON",
         help="filter a gh pr list JSON file and print the matching PR number",
-    )
-    parser.add_argument(
-        "--needs-dispatch",
-        type=Path,
-        metavar="RUNS_JSON",
-        help="print dispatch or skip from a gh run list JSON file",
     )
     args = parser.parse_args(argv)
     try:
@@ -1016,18 +999,6 @@ def main(argv: list[str] | None = None) -> int:
             )
             if number is not None:
                 print(number)
-            return 0
-        if args.needs_dispatch is not None:
-            if not args.head_sha:
-                parser.error("--needs-dispatch requires --head-sha")
-            runs = json.loads(
-                args.needs_dispatch.read_text(encoding="utf-8")
-            )
-            print(
-                "dispatch"
-                if validate_dispatch_needed(runs, args.head_sha)
-                else "skip"
-            )
             return 0
         metadata = update(
             args.repo_root.resolve(),
