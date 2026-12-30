@@ -600,6 +600,13 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                         self.assertNotIn("secrets", resources, str(component))
                         self.assertNotIn("*", resources, str(component))
                     continue
+                if component.name == "log-collector":
+                    self.assertEqual(namespace, "monitoring-node", str(component))
+                    for rule in document.get("rules", []):
+                        resources = rule.get("resources", [])
+                        self.assertNotIn("secrets", resources, str(component))
+                        self.assertNotIn("*", resources, str(component))
+                    continue
                 self.assertEqual(
                     namespace,
                     "platform-gateway",
@@ -7709,19 +7716,42 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                                     "transform/redact",
                                     "batch",
                                 ],
-                                "receivers": [],
+                                "receivers": ["k8sobjects"],
                             },
                             "metrics": None,
                             "traces": None,
                         },
-                        "extensions": ["health_check", "file_storage"],
+                        "extensions": [
+                            "health_check",
+                            "file_storage",
+                            "k8s_leader_elector/events",
+                        ],
                     },
                     "receivers": {
                         "otlp": None,
                         "jaeger": None,
                         "zipkin": None,
                         "prometheus": None,
+                        "k8sobjects": {
+                            "auth_type": "serviceAccount",
+                            "k8s_leader_elector": "k8s_leader_elector/events",
+                            "objects": [
+                                {
+                                    "name": "events",
+                                    "group": "events.k8s.io",
+                                    "mode": "watch",
+                                    "exclude_watch_type": ["DELETED"],
+                                }
+                            ],
+                        },
                         "file_log": {"start_at": "beginning"},
+                    },
+                    "extensions": {
+                        "k8s_leader_elector/events": {
+                            "auth_type": "serviceAccount",
+                            "lease_name": "log-collector-events",
+                            "lease_namespace": "monitoring-node",
+                        }
                     },
                 },
                 "ports": {
@@ -7738,6 +7768,15 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     "limits": {"memory": "256Mi"},
                 },
                 "podMonitor": {"enabled": True},
+                "clusterRole": {
+                    "rules": [
+                        {
+                            "apiGroups": ["events.k8s.io"],
+                            "resources": ["events"],
+                            "verbs": ["get", "list", "watch"],
+                        }
+                    ]
+                },
             },
         )
         self.assertEqual(
@@ -7850,7 +7889,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         relay = yaml.safe_load(
             by_kind_name[("ConfigMap", "log-collector-agent")]["data"]["relay"]
         )
-        self.assertEqual(set(relay["receivers"]), {"file_log"})
+        self.assertEqual(set(relay["receivers"]), {"file_log", "k8sobjects"})
         file_log = relay["receivers"]["file_log"]
         self.assertEqual(file_log["start_at"], "beginning")
         self.assertEqual(file_log["include"], ["/var/log/pods/*/*/*.log"])
@@ -7861,8 +7900,23 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "opentelemetry-collector/*.log"
             ],
         )
+        self.assertEqual(
+            relay["receivers"]["k8sobjects"],
+            {
+                "auth_type": "serviceAccount",
+                "k8s_leader_elector": "k8s_leader_elector/events",
+                "objects": [
+                    {
+                        "name": "events",
+                        "group": "events.k8s.io",
+                        "mode": "watch",
+                        "exclude_watch_type": ["DELETED"],
+                    }
+                ],
+            },
+        )
         pipeline = relay["service"]["pipelines"]["logs"]
-        self.assertEqual(pipeline["receivers"], ["file_log"])
+        self.assertEqual(pipeline["receivers"], ["k8sobjects", "file_log"])
         self.assertEqual(pipeline["exporters"], ["otlp_http/loki"])
         processors = pipeline["processors"]
         self.assertEqual(
@@ -7887,7 +7941,16 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             ],
         )
         self.assertEqual(
-            relay["service"]["extensions"], ["health_check", "file_storage"]
+            relay["extensions"]["k8s_leader_elector/events"],
+            {
+                "auth_type": "serviceAccount",
+                "lease_name": "log-collector-events",
+                "lease_namespace": "monitoring-node",
+            },
+        )
+        self.assertEqual(
+            relay["service"]["extensions"],
+            ["health_check", "file_storage", "k8s_leader_elector/events"],
         )
         exporter = relay["exporters"]["otlp_http/loki"]
         self.assertEqual(
@@ -7898,8 +7961,6 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertEqual(
             exporter["retry_on_failure"], {"max_elapsed_time": "0s"}
         )
-        self.assertNotIn("k8sobjects", relay["receivers"])
-        self.assertNotIn("k8s_leader_elector/events", relay.get("extensions", {}))
         daemonset = by_kind_name[("DaemonSet", "log-collector-agent")]
         pod_spec = daemonset["spec"]["template"]["spec"]
         self.assertEqual(pod_spec["serviceAccountName"], "log-collector")
@@ -7958,6 +8019,11 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             cluster_role["rules"],
             [
                 {
+                    "apiGroups": ["events.k8s.io"],
+                    "resources": ["events"],
+                    "verbs": ["get", "list", "watch"],
+                },
+                {
                     "apiGroups": [""],
                     "resources": ["pods", "namespaces"],
                     "verbs": ["get", "watch", "list"],
@@ -7981,10 +8047,11 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             for rule in cluster_role["rules"]
             for resource in rule["resources"]
         }
-        self.assertEqual(resources, {"pods", "namespaces", "replicasets"})
+        self.assertEqual(
+            resources, {"pods", "namespaces", "replicasets", "events"}
+        )
         self.assertNotIn("secrets", resources)
         self.assertNotIn("leases", resources)
-        self.assertNotIn("events", resources)
         binding = by_kind_name[("ClusterRoleBinding", "log-collector")]
         self.assertEqual(
             binding["roleRef"],
@@ -8005,10 +8072,79 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             ],
         )
 
+    def test_log_collector_events_role_declares_exact_rights(self) -> None:
+        documents = self.render_component("components/log-collector")
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        self.assertEqual(
+            set(by_kind_name),
+            {
+                ("CiliumNetworkPolicy", "allow-prometheus-to-log-collector"),
+                ("Role", "log-collector-events"),
+                ("RoleBinding", "log-collector-events"),
+            },
+        )
+        self.assertFalse(
+            any(document["kind"] == "ClusterRole" for document in documents)
+        )
+        role = by_kind_name[("Role", "log-collector-events")]
+        self.assertEqual(role["metadata"]["namespace"], "monitoring-node")
+        self.assertEqual(
+            role["metadata"]["annotations"],
+            {"argocd.argoproj.io/sync-wave": "-1"},
+        )
+        self.assertEqual(
+            role["rules"],
+            [
+                {
+                    "apiGroups": ["coordination.k8s.io"],
+                    "resources": ["leases"],
+                    "verbs": ["create"],
+                },
+                {
+                    "apiGroups": ["coordination.k8s.io"],
+                    "resources": ["leases"],
+                    "resourceNames": ["log-collector-events"],
+                    "verbs": ["get", "update", "patch"],
+                },
+            ],
+        )
+        binding = by_kind_name[("RoleBinding", "log-collector-events")]
+        self.assertEqual(binding["metadata"]["namespace"], "monitoring-node")
+        self.assertEqual(
+            binding["metadata"]["annotations"],
+            {"argocd.argoproj.io/sync-wave": "-1"},
+        )
+        self.assertEqual(
+            binding["roleRef"],
+            {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "Role",
+                "name": "log-collector-events",
+            },
+        )
+        self.assertEqual(
+            binding["subjects"],
+            [
+                {
+                    "kind": "ServiceAccount",
+                    "name": "log-collector",
+                    "namespace": "monitoring-node",
+                }
+            ],
+        )
+
     def test_log_collector_network_policy_declares_exact_rules(self) -> None:
         documents = self.render_component("components/log-collector")
-        self.assertEqual(len(documents), 1)
-        policy = documents[0]
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        policy = by_kind_name[
+            ("CiliumNetworkPolicy", "allow-prometheus-to-log-collector")
+        ]
         self.assertEqual(policy["kind"], "CiliumNetworkPolicy")
         self.assertEqual(policy["metadata"]["name"], "allow-prometheus-to-log-collector")
         self.assertEqual(policy["metadata"]["namespace"], "monitoring-node")

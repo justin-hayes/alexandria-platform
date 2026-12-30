@@ -591,12 +591,23 @@ processor replaces the path of every `hc-ping.com` address in `log.body` with
 `hc-ping.com/[redacted]`, and `error_mode: propagate` drops lines when the
 replacement fails (ADR 0018 §4, `alexandria-infra#381`). Log positions and the
 sending queue are stored on each Node's disk under `/var/lib/otelcol`, and
-retries have no time limit. Its cluster role reads Pods, Namespaces and
-ReplicaSets with `get`, `list` and `watch` only, naming no Secrets and no
-leases; the events receiver and its lease arrive separately. The chart's
-`PodMonitor` scrapes its telemetry on TCP 8888, which is its only declared
-container port. `components/log-collector` declares one `CiliumNetworkPolicy`,
+retries have no time limit. Its cluster role reads Pods, Namespaces,
+ReplicaSets and `events.k8s.io` events with `get`, `list` and `watch` only,
+naming no Secrets and no leases. The `k8sobjects` receiver watches only
+`events.k8s.io` events, excluding `DELETED`, and uses the
+`k8s_leader_elector/events` extension so that one collector at a time collects
+events while holding the lease `log-collector-events` in `monitoring-node`. The
+chart's `kubernetesEvents` preset is off and the receiver and leader elector
+are configured manually; the chart's `kubernetesObjects` and `clusterMetrics`
+presets are also off, because their leader election would grant every Node's
+collector change over every lease in the cluster. In
+`components/log-collector`, the `log-collector-events` Role and RoleBinding in
+`monitoring-node`, in resource sync-wave `-1`, bind ServiceAccount
+`log-collector` to let it create leases and get, update and patch only the
+lease `log-collector-events`. The chart's `PodMonitor` scrapes its telemetry on
+TCP 8888, which is its only declared container port.
+`components/log-collector` also declares one `CiliumNetworkPolicy`,
 `allow-prometheus-to-log-collector` in resource sync-wave `-1`, allowing the
 Prometheus Pods in `monitoring` to reach the collector Pods on TCP 8888. The
-`log-collector` Application owns the chart resources, its PodMonitor, the
-network policy and its catalog entry.
+`log-collector` Application owns the chart resources, its PodMonitor, its
+events Role and RoleBinding, the network policy and its catalog entry.
