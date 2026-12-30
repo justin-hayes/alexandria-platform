@@ -19,3 +19,4 @@ resources:
   - applications/mouseion-boundary.yaml
   - applications/mouseion.yaml
   - applications/monitoring.yaml
+  - applications/loki.yaml
