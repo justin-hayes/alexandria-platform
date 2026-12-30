@@ -1,0 +1,155 @@
+name: Update Mouseion pins
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: update-mouseion
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      HEAD_BRANCH: automation/mouseion
+      PR_REPOSITORY: justin-hayes/alexandria-platform
+    steps:
+      - name: Check out main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Fetch main and the automation branch
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if git ls-remote --exit-code --heads origin "$HEAD_BRANCH" >/dev/null 2>&1; then
+            git fetch --no-tags origin "+refs/heads/$HEAD_BRANCH:refs/remotes/origin/$HEAD_BRANCH"
+          else
+            git update-ref -d "refs/remotes/origin/$HEAD_BRANCH" 2>/dev/null || true
+          fi
+
+      - name: Configure git author
+        run: |
+          git config user.name "github-actions[bot]"
+          email_local="41898282+github-actions[bot]"
+          email_domain="users.noreply.github.com"
+          git config user.email "${email_local}@${email_domain}"
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+
+      - name: Install validation dependency
+        run: python -m pip install --disable-pip-version-check pyyaml==6.0.2
+
+      - name: Compute and prepare the Mouseion pin update
+        id: update
+        run: |
+          metadata="$RUNNER_TEMP/mouseion-update.json"
+          rm -f "$metadata"
+          python scripts/update_mouseion.py \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --work-branch "$HEAD_BRANCH" > "$metadata"
+          if [ -s "$metadata" ]; then
+            echo "updated=true" >> "$GITHUB_OUTPUT"
+            python - "$metadata" "$GITHUB_OUTPUT" \
+              "$RUNNER_TEMP/pr-title" "$RUNNER_TEMP/pr-body" <<'PY'
+          import json
+          import sys
+
+          metadata_path, output_path, title_path, body_path = sys.argv[1:]
+          with open(metadata_path, encoding="utf-8") as source:
+              metadata = json.load(source)
+          with open(title_path, "w", encoding="utf-8") as target:
+              target.write(metadata["title"] + "\n")
+          with open(body_path, "w", encoding="utf-8") as target:
+              target.write(metadata["body"])
+          with open(output_path, "a", encoding="utf-8") as target:
+              changed = "true" if metadata["branch_changed"] else "false"
+              target.write("branch_changed=" + changed + "\n")
+              target.write("branch_commit=" + metadata["branch_commit"] + "\n")
+          PY
+          else
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push the automation branch
+        if: steps.update.outputs.updated == 'true' && steps.update.outputs.branch_changed == 'true'
+        run: |
+          if git rev-parse --verify --quiet "refs/remotes/origin/$HEAD_BRANCH^{commit}" >/dev/null; then
+            remote_sha="$(git rev-parse "refs/remotes/origin/$HEAD_BRANCH")"
+            git push \
+              --force-with-lease="refs/heads/$HEAD_BRANCH:$remote_sha" \
+              origin "HEAD:refs/heads/$HEAD_BRANCH"
+          else
+            git push origin "HEAD:refs/heads/$HEAD_BRANCH"
+          fi
+
+      - name: Reconcile the pull request, validation and auto-merge
+        if: steps.update.outputs.updated == 'true'
+        env:
+          BRANCH_COMMIT: ${{ steps.update.outputs.branch_commit }}
+        run: |
+          title="$(cat "$RUNNER_TEMP/pr-title")"
+          prs_file="$RUNNER_TEMP/mouseion-prs.json"
+          gh pr list \
+            --repo "$PR_REPOSITORY" \
+            --base main \
+            --state open \
+            --limit 100 \
+            --json number,headRefName,headRepositoryOwner,headRepository,headRefOid \
+            > "$prs_file"
+          pr_number="$(python scripts/update_mouseion.py \
+            --work-branch "$HEAD_BRANCH" \
+            --head-sha "$BRANCH_COMMIT" \
+            --pr-repository "$PR_REPOSITORY" \
+            --select-pr "$prs_file")"
+          if [ -z "$pr_number" ]; then
+            pr_url="$(gh pr create \
+              --repo "$PR_REPOSITORY" \
+              --base main \
+              --head "$HEAD_BRANCH" \
+              --title "$title" \
+              --body-file "$RUNNER_TEMP/pr-body")"
+            pr_number="${pr_url##*/}"
+          else
+            gh pr edit "$pr_number" \
+              --repo "$PR_REPOSITORY" \
+              --title "$title" \
+              --body-file "$RUNNER_TEMP/pr-body"
+          fi
+          runs_file="$RUNNER_TEMP/mouseion-validate-runs.json"
+          gh run list \
+            --repo "$PR_REPOSITORY" \
+            --workflow validate.yml \
+            --branch "$HEAD_BRANCH" \
+            --limit 100 \
+            --json headSha \
+            > "$runs_file"
+          dispatch="$(python scripts/update_mouseion.py \
+            --head-sha "$BRANCH_COMMIT" \
+            --needs-dispatch "$runs_file")"
+          if [ "$dispatch" = "dispatch" ]; then
+            gh workflow run validate.yml \
+              --repo "$PR_REPOSITORY" \
+              --ref "$HEAD_BRANCH"
+          fi
+          auto_merge="$(gh pr view "$pr_number" \
+            --repo "$PR_REPOSITORY" \
+            --json autoMergeRequest --jq '.autoMergeRequest // empty')"
+          if [ -z "$auto_merge" ]; then
+            gh pr merge "$pr_number" \
+              --repo "$PR_REPOSITORY" \
+              --auto --squash
+          fi

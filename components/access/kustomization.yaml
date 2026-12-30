@@ -3,3 +3,4 @@ kind: Kustomization
 resources:
   - route.yaml
   - dex-github.yaml
+  - argocd-notifications-healthchecks.yaml
