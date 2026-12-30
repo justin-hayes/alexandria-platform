@@ -380,6 +380,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "mouseion-boundary": 14,
             "mouseion": 15,
             "monitoring": 16,
+            "loki": 17,
         }
         found: dict[str, int] = {}
         for path in sorted((ROOT / "clusters/homelab/applications").glob("*.yaml")):
@@ -6534,6 +6535,18 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                         "role_attribute_strict": True,
                     },
                 },
+                "podAnnotations": {
+                    "alexandria.io/datasources": "prometheus-alertmanager-loki",
+                },
+                "additionalDataSources": [
+                    {
+                        "name": "Loki",
+                        "type": "loki",
+                        "uid": "loki",
+                        "access": "proxy",
+                        "url": "http://loki.monitoring.svc.cluster.local:3100",
+                    }
+                ],
                 "rbac": {"namespaced": True},
                 "sidecar": {
                     "image": {
@@ -6782,8 +6795,41 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "[id==`1644362`][0] && 'GrafanaAdmin'",
         )
         self.assertNotIn("login", ini["auth.github"]["role_attribute_path"])
+        datasource_config = by_kind_name[
+            ("ConfigMap", "monitoring-grafana-datasource")
+        ]
+        self.assertEqual(datasource_config["metadata"]["namespace"], "monitoring")
+        datasource_documents = yaml.safe_load(
+            datasource_config["data"]["datasource.yaml"]
+        )
+        loki_datasources = [
+            datasource
+            for datasource in datasource_documents["datasources"]
+            if datasource.get("uid") == "loki"
+        ]
+        self.assertEqual(
+            loki_datasources,
+            [
+                {
+                    "name": "Loki",
+                    "type": "loki",
+                    "uid": "loki",
+                    "access": "proxy",
+                    "url": "http://loki.monitoring.svc.cluster.local:3100",
+                }
+            ],
+        )
         grafana_deployment = by_kind_name[("Deployment", "monitoring-grafana")]
         self.assertEqual(grafana_deployment["metadata"]["namespace"], "monitoring")
+        self.assertEqual(
+            (
+                grafana_deployment["spec"]["template"]["metadata"].get(
+                    "annotations"
+                )
+                or {}
+            ).get("alexandria.io/datasources"),
+            "prometheus-alertmanager-loki",
+        )
         grafana_pod_labels = grafana_deployment["spec"]["template"]["metadata"][
             "labels"
         ]
@@ -7224,6 +7270,350 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         ]
         self.assertEqual(len(config_reloader_arguments), 1)
         self.assertIn("@sha256:", config_reloader_arguments[0])
+
+    def test_loki_application_is_catalogued(self) -> None:
+        application = yaml.safe_load(
+            (ROOT / "clusters/homelab/applications/loki.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(application["metadata"]["name"], "loki")
+        self.assertEqual(application["metadata"]["namespace"], "argocd")
+        self.assertEqual(
+            application["metadata"]["annotations"],
+            {
+                "argocd.argoproj.io/sync-options": "Prune=confirm",
+                "argocd.argoproj.io/sync-wave": "17",
+            },
+        )
+        self.assertIn(
+            "resources-finalizer.argocd.argoproj.io",
+            application["metadata"]["finalizers"],
+        )
+        self.assertEqual(application["spec"]["project"], "platform")
+        sources = application["spec"]["sources"]
+        self.assertEqual(len(sources), 2)
+        chart = next(source for source in sources if "chart" in source)
+        local = next(source for source in sources if "chart" not in source)
+        self.assertEqual(
+            chart["repoURL"], "https://grafana-community.github.io/helm-charts"
+        )
+        self.assertEqual(chart["chart"], "loki")
+        self.assertEqual(chart["targetRevision"], "22.8.1")
+        self.assertEqual(chart["helm"]["releaseName"], "loki")
+        self.assertEqual(
+            local,
+            {
+                "repoURL": PLATFORM_REPO_URL,
+                "targetRevision": "main",
+                "path": "components/loki",
+            },
+        )
+        values = yaml.safe_load(chart["helm"]["values"])
+        self.assertEqual(
+            values,
+            {
+                "fullnameOverride": "loki",
+                "deploymentMode": "Monolithic",
+                "loki": {
+                    "auth_enabled": False,
+                    "commonConfig": {"replication_factor": 1},
+                    "storage": {"type": "filesystem"},
+                    "schemaConfig": {
+                        "configs": [
+                            {
+                                "from": "2026-12-30",
+                                "store": "tsdb",
+                                "object_store": "filesystem",
+                                "schema": "v13",
+                                "index": {
+                                    "prefix": "index_",
+                                    "period": "24h",
+                                },
+                            }
+                        ]
+                    },
+                    "limits_config": {
+                        "retention_period": "720h",
+                        "allow_structured_metadata": True,
+                        "volume_enabled": True,
+                    },
+                    "compactor": {
+                        "retention_enabled": True,
+                        "delete_request_store": "filesystem",
+                    },
+                    "analytics": {"reporting_enabled": False},
+                    "image": {
+                        "digest": (
+                            "sha256:"
+                            "4c86f2ad5003304c8da84d29da2279b04eb999d716f8089c88e4fa4a44b0781e"
+                        ),
+                    },
+                },
+                "singleBinary": {
+                    "replicas": 1,
+                    "sidecar": False,
+                    "nodeSelector": {
+                        "kubernetes.io/hostname": "node03",
+                    },
+                    "persistence": {
+                        "enabled": True,
+                        "size": "10Gi",
+                        "storageClass": "local-path",
+                    },
+                    "podDisruptionBudget": {"enabled": False},
+                    "resources": {
+                        "requests": {
+                            "cpu": "50m",
+                            "memory": "256Mi",
+                        },
+                        "limits": {
+                            "memory": "1Gi",
+                        },
+                    },
+                },
+                "gateway": {"enabled": False},
+                "lokiCanary": {"enabled": False},
+                "test": {"enabled": False},
+                "chunksCache": {"enabled": False},
+                "resultsCache": {"enabled": False},
+                "sidecar": {
+                    "rules": {"enabled": False},
+                    "enableUniqueFilenames": False,
+                },
+                "rbac": {"namespaced": True},
+                "monitoring": {"serviceMonitor": {"enabled": True}},
+                "read": {"replicas": 0},
+                "write": {"replicas": 0},
+                "backend": {"replicas": 0},
+            },
+        )
+        self.assertEqual(
+            application["spec"]["destination"],
+            {
+                "server": "https://kubernetes.default.svc",
+                "namespace": "monitoring",
+            },
+        )
+        self.assertEqual(
+            application["spec"]["syncPolicy"]["automated"],
+            {"allowEmpty": False, "prune": True, "selfHeal": True},
+        )
+        self.assertEqual(
+            application["spec"]["syncPolicy"]["syncOptions"],
+            ["Prune=confirm"],
+        )
+        self.assertIn(
+            "applications/loki.yaml",
+            yaml.safe_load(
+                (ROOT / "clusters/homelab/kustomization.yaml").read_text(
+                    encoding="utf-8"
+                )
+            )["resources"],
+        )
+        projects = {
+            document["metadata"]["name"]: document["spec"]
+            for document in yaml.safe_load_all(
+                (ROOT / "clusters/homelab/bootstrap/projects.yaml").read_text(
+                    encoding="utf-8"
+                )
+            )
+        }
+        self.assertIn(
+            "https://grafana-community.github.io/helm-charts",
+            projects["platform"]["sourceRepos"],
+        )
+        self.assertIn(
+            {"group": "apps", "kind": "StatefulSet"},
+            projects["platform"]["namespaceResourceWhitelist"],
+        )
+        destination = {
+            "namespace": "monitoring",
+            "server": "https://kubernetes.default.svc",
+        }
+        self.assertIn(destination, projects["platform"]["destinations"])
+        self.assertNotIn(destination, projects["mouseion"]["destinations"])
+        catalog = json.loads(
+            (ROOT / "validation/catalog.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("loki", catalog["lifecycle_units"])
+        self.assertIn(
+            {
+                "name": "loki",
+                "path": "components/loki",
+                "project": "platform",
+                "namespace": "monitoring",
+                "wave": 17,
+                "chart": {
+                    "repoURL": "https://grafana-community.github.io/helm-charts",
+                    "chart": "loki",
+                    "version": "22.8.1",
+                },
+            },
+            catalog["applications"],
+        )
+        waves = {entry["name"]: entry["wave"] for entry in catalog["applications"]}
+        self.assertGreater(waves["loki"], waves["monitoring"])
+        ownership = json.loads(
+            (ROOT / "validation/ownership.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("loki", ownership["reconciled"])
+        self.assertIn(
+            "argoproj.io/v1alpha1/Application/argocd/loki",
+            ownership["resource_claims"]["reconciled"],
+        )
+
+    def test_loki_chart_render_meets_loki_requirements(self) -> None:
+        documents = self.render_application_chart("loki")
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        self.assertEqual(
+            set(by_kind_name),
+            {
+                ("ServiceAccount", "loki"),
+                ("ServiceAccount", "loki-memcached"),
+                ("ConfigMap", "loki"),
+                ("ConfigMap", "loki-runtime"),
+                ("Service", "loki"),
+                ("Service", "loki-headless"),
+                ("Service", "loki-memberlist"),
+                ("StatefulSet", "loki"),
+                ("ServiceMonitor", "loki"),
+            },
+        )
+        for document in documents:
+            self.assertEqual(document["metadata"].get("namespace"), "monitoring")
+            self.assertNotIn(
+                document["kind"],
+                {
+                    "Role",
+                    "ClusterRole",
+                    "RoleBinding",
+                    "ClusterRoleBinding",
+                    "HTTPRoute",
+                    "Ingress",
+                },
+            )
+        statefulset = by_kind_name[("StatefulSet", "loki")]
+        self.assertEqual(statefulset["spec"]["replicas"], 1)
+        pod_spec = statefulset["spec"]["template"]["spec"]
+        self.assertEqual(
+            pod_spec["nodeSelector"],
+            {"kubernetes.io/hostname": "node03"},
+        )
+        containers = {
+            container["name"]: container
+            for container in pod_spec["containers"]
+        }
+        self.assertEqual(set(containers), {"loki"})
+        loki_container = containers["loki"]
+        self.assertTrue(
+            loki_container["image"].endswith(
+                "@sha256:"
+                "4c86f2ad5003304c8da84d29da2279b04eb999d716f8089c88e4fa4a44b0781e"
+            )
+        )
+        self.assertEqual(
+            loki_container["resources"],
+            {
+                "requests": {"cpu": "50m", "memory": "256Mi"},
+                "limits": {"memory": "1Gi"},
+            },
+        )
+        self.assertNotIn("cpu", loki_container["resources"]["limits"])
+        self.assertIn("-target=all", loki_container["args"])
+        claims = statefulset["spec"]["volumeClaimTemplates"]
+        self.assertEqual(len(claims), 1)
+        claim_spec = claims[0]["spec"]
+        self.assertEqual(claim_spec["storageClassName"], "local-path")
+        self.assertEqual(claim_spec["accessModes"], ["ReadWriteOnce"])
+        self.assertEqual(
+            claim_spec["resources"]["requests"]["storage"],
+            "10Gi",
+        )
+        config = yaml.safe_load(
+            by_kind_name[("ConfigMap", "loki")]["data"]["config.yaml"]
+        )
+        self.assertIs(config["auth_enabled"], False)
+        self.assertIs(config["analytics"]["reporting_enabled"], False)
+        self.assertEqual(
+            config["common"]["storage"]["filesystem"]["chunks_directory"],
+            "/var/loki/chunks",
+        )
+        self.assertEqual(
+            config["limits_config"]["retention_period"],
+            "720h",
+        )
+        self.assertIs(config["limits_config"]["allow_structured_metadata"], True)
+        self.assertIs(config["limits_config"]["volume_enabled"], True)
+        self.assertIs(config["compactor"]["retention_enabled"], True)
+        self.assertEqual(
+            config["compactor"]["delete_request_store"],
+            "filesystem",
+        )
+        schema_config = config["schema_config"]["configs"][0]
+        self.assertEqual(schema_config["store"], "tsdb")
+        self.assertEqual(schema_config["object_store"], "filesystem")
+        self.assertEqual(schema_config["schema"], "v13")
+        service_monitor = by_kind_name[("ServiceMonitor", "loki")]
+        self.assertEqual(
+            service_monitor["spec"]["selector"]["matchLabels"],
+            {
+                "app.kubernetes.io/name": "loki",
+                "app.kubernetes.io/instance": "loki",
+            },
+        )
+        loki_service = by_kind_name[("Service", "loki")]
+        self.assertIn(
+            3100,
+            [port["port"] for port in loki_service["spec"]["ports"]],
+        )
+
+    def test_loki_network_policy_declares_exact_rules(self) -> None:
+        documents = self.render_component("components/loki")
+        self.assertEqual(len(documents), 1)
+        policy = documents[0]
+        self.assertEqual(policy["kind"], "CiliumNetworkPolicy")
+        self.assertEqual(policy["metadata"]["name"], "allow-log-collector-to-loki")
+        self.assertEqual(policy["metadata"]["namespace"], "monitoring")
+        self.assertEqual(
+            policy["metadata"]["annotations"],
+            {"argocd.argoproj.io/sync-wave": "-1"},
+        )
+        self.assertEqual(
+            policy["spec"],
+            {
+                "endpointSelector": {
+                    "matchLabels": {
+                        "app.kubernetes.io/name": "loki",
+                        "app.kubernetes.io/instance": "loki",
+                    }
+                },
+                "ingress": [
+                    {
+                        "fromEndpoints": [
+                            {
+                                "matchLabels": {
+                                    "k8s:io.kubernetes.pod.namespace": "monitoring-node",
+                                    "app.kubernetes.io/name": "opentelemetry-collector",
+                                    "app.kubernetes.io/instance": "log-collector",
+                                }
+                            }
+                        ],
+                        "toPorts": [
+                            {
+                                "ports": [
+                                    {"port": "3100", "protocol": "TCP"}
+                                ]
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+        self.assertNotIn("egress", policy["spec"])
 
     def test_secret_scan_skips_only_explicit_known_bad_fixtures(self) -> None:
         leak_content = "token: " + "abcdefghijklmnopqrstuvwxyz123456\n"

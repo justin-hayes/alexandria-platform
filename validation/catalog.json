@@ -19,7 +19,8 @@
     "local-path-storage",
     "metrics-server",
     "mouseion-boundary",
-    "monitoring"
+    "monitoring",
+    "loki"
   ],
   "workload_bindings": [
     "workloads/mouseion"
@@ -172,6 +173,18 @@
         "repoURL": "https://prometheus-community.github.io/helm-charts",
         "chart": "kube-prometheus-stack",
         "version": "96.11.2"
+      }
+    },
+    {
+      "name": "loki",
+      "path": "components/loki",
+      "project": "platform",
+      "namespace": "monitoring",
+      "wave": 17,
+      "chart": {
+        "repoURL": "https://grafana-community.github.io/helm-charts",
+        "chart": "loki",
+        "version": "22.8.1"
       }
     }
   ]

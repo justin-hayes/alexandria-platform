@@ -236,7 +236,7 @@ express their lifecycle order: cert-manager, external-secrets,
 cert-manager-desec-webhook, tailscale-operator, private-dns, gateway,
 tailnet-route, platform-smoke-boundary, platform-smoke, readonly-access, access,
 kubelet-serving-cert-approver, local-path-storage, metrics-server,
-mouseion-boundary, mouseion, monitoring.
+mouseion-boundary, mouseion, monitoring, loki.
 Local resources in
 chart-backed packages carry nonzero resource-level
 `argocd.argoproj.io/sync-wave` annotations so they apply after their chart's
@@ -547,8 +547,33 @@ at the Healthchecks.io ping URL with route `group_interval: 5m` and
 post-send deduplication and recovery notifications off, routes `warning` or
 `critical` alerts to the Telegram receiver with
 recovery notifications enabled, and leaves `info` and `InfoInhibitor`
-unmatched at the root `null` receiver. The `monitoring` Application owns the
+unmatched at the root `null` receiver. Grafana's `additionalDataSources` adds
+the Loki data source with uid `loki` at
+`http://loki.monitoring.svc.cluster.local:3100`, and the
+`alexandria.io/datasources: prometheus-alertmanager-loki` Pod annotation
+replaces the Grafana Pod so its datasources sidecar reads the new data source
+at start. The `monitoring` Application owns the
 chart resources, the two Namespaces, the network policies, the Alertmanager
 configuration and Grafana OAuth ExternalSecrets, the Grafana route and its
 catalog entry. Grafana is the only routed monitoring component; Prometheus and
 Alertmanager are reached by port-forward.
+
+The `loki` package installs `loki` chart `22.8.1` from
+`https://grafana-community.github.io/helm-charts` in wave 17, with release name
+and `fullnameOverride` `loki`, destination `monitoring` and the local
+`components/loki` source. It runs one monolithic single-binary instance on
+`node03` with a 10 GiB `ReadWriteOnce` `local-path` claim, keeping logs for 30
+days (`retention_period: 720h`) with compactor retention enabled and deleting
+from filesystem storage. Logs are filesystem storage, not backed up, and lost
+with the Node, like metrics (`alexandria-infra` ADR 0016 §3); `local-path` does
+not enforce the claim size and Loki has no size limit, so the retention period
+and the Node's disk alerts are the protection. Authentication is off, the
+gateway, caches, canary and chart test are disabled, usage reporting to Grafana
+Labs is off, the image is pinned by digest, and the container requests 50m CPU
+and 256Mi memory with a 1Gi memory limit and no CPU limit. The chart's
+`ServiceMonitor` is enabled; Loki has no sign-in and no route. `components/loki`
+declares one `CiliumNetworkPolicy`, `allow-log-collector-to-loki` in resource
+sync-wave `-1`, allowing the log collector Pods in `monitoring-node` to reach
+Loki Pods on TCP 3100; existing `allow-monitoring-internal` already allows
+Pods in `monitoring` to reach Loki. The `loki` Application owns the chart
+resources, its ServiceMonitor, the network policy and its catalog entry.
