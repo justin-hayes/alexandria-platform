@@ -6141,7 +6141,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "testFramework": {"enabled": False},
                 "resources": {
                     "requests": {"cpu": "100m", "memory": "256Mi"},
-                    "limits": {"memory": "512Mi"},
+                    "limits": {"memory": "1Gi"},
                 },
             },
         )
@@ -6394,7 +6394,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             grafana_container["resources"],
             {
                 "requests": {"cpu": "100m", "memory": "256Mi"},
-                "limits": {"memory": "512Mi"},
+                "limits": {"memory": "1Gi"},
             },
         )
         self.assertNotIn("cpu", grafana_container["resources"]["limits"])
