@@ -40,6 +40,12 @@ spec:
                 - context: log
                   statements:
                   - replace_pattern(log.body, "(?i)(^|[^A-Za-z0-9.-])hc-ping\\.com(?::[0-9]+)?(?:/|\\\\/)(?:[^\\s\"'\\\\]|\\\\/)+", "$${1}hc-ping.com/[redacted]")
+              transform/events:
+                error_mode: ignore
+                log_statements:
+                - context: log
+                  statements:
+                  - set(resource.attributes["service.name"], "kubernetes-events") where attributes["k8s.resource.name"] == "events"
             exporters:
               otlp_http/loki:
                 endpoint: http://loki.monitoring.svc.cluster.local:3100/otlp
@@ -56,6 +62,7 @@ spec:
                   processors:
                   - memory_limiter
                   - transform/redact
+                  - transform/events
                   receivers:
                   - k8sobjects
                 metrics: null
