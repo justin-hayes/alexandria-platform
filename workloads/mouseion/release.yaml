@@ -1,5 +1,5 @@
 # The Mouseion release these values pin; not a Kubernetes resource.
-follow: hold
+follow: main
 chart:
   version: "0.0.0-main.3.1"
   digest: sha256:6c136215dac62ef6c900118f8a5a52704d4bc5e01655b0d72c02f419156c4c81
