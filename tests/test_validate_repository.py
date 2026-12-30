@@ -239,6 +239,81 @@ MOUSEION_RELEASE = mouseion_release()
 MOUSEION_CA_SHA256 = "d8afb03ddc698b79b2607ed451d2df8297e6dabad818465ca6a45f0c4051c22c"
 
 
+LOG_COLLECTOR_AGENTS = (
+    ("log-collector-agent-a", "node01"),
+    ("log-collector-agent-b", "node02"),
+    ("log-collector-agent-c", "node03"),
+)
+LOG_COLLECTOR_NODES = ("node01", "node02", "node03")
+
+
+def logs_not_arriving_series(
+    *,
+    node_values: dict[str, str | None] | None = None,
+    pod_values: dict[str, str | None] | None = None,
+    sent_values: dict[str, str | None] | None = None,
+) -> list[dict[str, str]]:
+    node_overrides = node_values or {}
+    pod_overrides = pod_values or {}
+    sent_overrides = sent_values or {}
+    series: list[dict[str, str]] = []
+    for node in LOG_COLLECTOR_NODES:
+        values = node_overrides.get(node, "1x200")
+        if values is not None:
+            series.append(
+                {
+                    "series": f'kube_node_info{{node="{node}"}}',
+                    "values": values,
+                }
+            )
+    for agent, node in LOG_COLLECTOR_AGENTS:
+        values = pod_overrides.get(agent, "1x200")
+        if values is not None:
+            series.append(
+                {
+                    "series": (
+                        f'kube_pod_info{{pod="{agent}", '
+                        f'namespace="monitoring-node", node="{node}"}}'
+                    ),
+                    "values": values,
+                }
+            )
+    exporter_values = pod_overrides.get("node-exporter-node03", "1x200")
+    if exporter_values is not None:
+        series.append(
+            {
+                "series": (
+                    'kube_pod_info{pod="node-exporter-node03", '
+                    'namespace="monitoring-node", node="node03"}'
+                ),
+                "values": exporter_values,
+            }
+        )
+    for agent, _node in LOG_COLLECTOR_AGENTS:
+        values = sent_overrides.get(agent, "0+1x200")
+        if values is not None:
+            series.append(
+                {
+                    "series": (
+                        "otelcol_exporter_sent_log_records{"
+                        f'pod="{agent}", namespace="monitoring-node"}}'
+                    ),
+                    "values": values,
+                }
+            )
+    return series
+
+
+def logs_not_arriving_alert(node: str) -> dict:
+    return {
+        "exp_labels": {"severity": "warning", "node": node},
+        "exp_annotations": {
+            "summary": f"No logs arrive from {node}",
+            "description": f"No collector on {node} has sent logs for 2 hours.",
+        },
+    }
+
+
 class PlatformRepositoryValidationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -585,6 +660,11 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertEqual(
             self.validator.check_rendered_documents([chart_role], "chart"), []
         )
+        role_namespaces = {
+            "local-path-storage": "local-path-storage",
+            "log-collector": "monitoring-node",
+        }
+        role_secret_exceptions = {"platform-gateway"}
         for component in sorted((ROOT / "components").iterdir()):
             if not (component / "kustomization.yaml").is_file():
                 continue
@@ -593,25 +673,17 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 if document.get("kind") != "Role":
                     continue
                 namespace = document.get("metadata", {}).get("namespace")
-                if component.name == "local-path-storage":
-                    self.assertEqual(namespace, "local-path-storage", str(component))
-                    for rule in document.get("rules", []):
-                        resources = rule.get("resources", [])
-                        self.assertNotIn("secrets", resources, str(component))
-                        self.assertNotIn("*", resources, str(component))
-                    continue
-                if component.name == "log-collector":
-                    self.assertEqual(namespace, "monitoring-node", str(component))
-                    for rule in document.get("rules", []):
-                        resources = rule.get("resources", [])
-                        self.assertNotIn("secrets", resources, str(component))
-                        self.assertNotIn("*", resources, str(component))
-                    continue
                 self.assertEqual(
                     namespace,
-                    "platform-gateway",
+                    role_namespaces.get(component.name, "platform-gateway"),
                     str(component),
                 )
+                if component.name in role_secret_exceptions:
+                    continue
+                for rule in document.get("rules", []):
+                    resources = rule.get("resources", [])
+                    self.assertNotIn("secrets", resources, str(component))
+                    self.assertNotIn("*", resources, str(component))
             self.assertEqual(
                 self.validator.check_rendered_documents(
                     rendered, str(component.relative_to(ROOT))
@@ -7279,19 +7351,32 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertEqual(len(config_reloader_arguments), 1)
         self.assertIn("@sha256:", config_reloader_arguments[0])
 
-    def test_loki_application_is_catalogued(self) -> None:
+    def assert_catalogued_platform_application(
+        self,
+        *,
+        name: str,
+        wave: int,
+        chart_repo_url: str,
+        chart_name: str,
+        chart_version: str,
+        local_path: str,
+        namespace: str,
+        project_source_repo: str,
+        project_resource: dict[str, str],
+        earlier_application: str,
+    ) -> dict:
         application = yaml.safe_load(
-            (ROOT / "clusters/homelab/applications/loki.yaml").read_text(
+            (ROOT / f"clusters/homelab/applications/{name}.yaml").read_text(
                 encoding="utf-8"
             )
         )
-        self.assertEqual(application["metadata"]["name"], "loki")
+        self.assertEqual(application["metadata"]["name"], name)
         self.assertEqual(application["metadata"]["namespace"], "argocd")
         self.assertEqual(
             application["metadata"]["annotations"],
             {
                 "argocd.argoproj.io/sync-options": "Prune=confirm",
-                "argocd.argoproj.io/sync-wave": "17",
+                "argocd.argoproj.io/sync-wave": str(wave),
             },
         )
         self.assertIn(
@@ -7303,21 +7388,109 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertEqual(len(sources), 2)
         chart = next(source for source in sources if "chart" in source)
         local = next(source for source in sources if "chart" not in source)
-        self.assertEqual(
-            chart["repoURL"], "https://grafana-community.github.io/helm-charts"
-        )
-        self.assertEqual(chart["chart"], "loki")
-        self.assertEqual(chart["targetRevision"], "22.8.1")
-        self.assertEqual(chart["helm"]["releaseName"], "loki")
+        self.assertEqual(chart["repoURL"], chart_repo_url)
+        self.assertEqual(chart["chart"], chart_name)
+        self.assertEqual(chart["targetRevision"], chart_version)
+        self.assertEqual(chart["helm"]["releaseName"], name)
         self.assertEqual(
             local,
             {
                 "repoURL": PLATFORM_REPO_URL,
                 "targetRevision": "main",
-                "path": "components/loki",
+                "path": local_path,
             },
         )
         values = yaml.safe_load(chart["helm"]["values"])
+        self.assertEqual(
+            application["spec"]["destination"],
+            {
+                "server": "https://kubernetes.default.svc",
+                "namespace": namespace,
+            },
+        )
+        self.assertEqual(
+            application["spec"]["syncPolicy"]["automated"],
+            {"allowEmpty": False, "prune": True, "selfHeal": True},
+        )
+        self.assertEqual(
+            application["spec"]["syncPolicy"]["syncOptions"],
+            ["Prune=confirm"],
+        )
+        resources = yaml.safe_load(
+            (ROOT / "clusters/homelab/kustomization.yaml").read_text(
+                encoding="utf-8"
+            )
+        )["resources"]
+        self.assertIn(f"applications/{name}.yaml", resources)
+        self.assertLess(
+            resources.index(f"applications/{earlier_application}.yaml"),
+            resources.index(f"applications/{name}.yaml"),
+        )
+        projects = {
+            document["metadata"]["name"]: document["spec"]
+            for document in yaml.safe_load_all(
+                (ROOT / "clusters/homelab/bootstrap/projects.yaml").read_text(
+                    encoding="utf-8"
+                )
+            )
+        }
+        self.assertIn(project_source_repo, projects["platform"]["sourceRepos"])
+        self.assertIn(
+            project_resource,
+            projects["platform"]["namespaceResourceWhitelist"],
+        )
+        destination = {
+            "namespace": namespace,
+            "server": "https://kubernetes.default.svc",
+        }
+        self.assertIn(destination, projects["platform"]["destinations"])
+        self.assertNotIn(destination, projects["mouseion"]["destinations"])
+        catalog = json.loads(
+            (ROOT / "validation/catalog.json").read_text(encoding="utf-8")
+        )
+        self.assertIn(name, catalog["lifecycle_units"])
+        self.assertIn(
+            {
+                "name": name,
+                "path": local_path,
+                "project": "platform",
+                "namespace": namespace,
+                "wave": wave,
+                "chart": {
+                    "repoURL": chart_repo_url,
+                    "chart": chart_name,
+                    "version": chart_version,
+                },
+            },
+            catalog["applications"],
+        )
+        waves = {entry["name"]: entry["wave"] for entry in catalog["applications"]}
+        self.assertGreater(waves[name], waves[earlier_application])
+        ownership = json.loads(
+            (ROOT / "validation/ownership.json").read_text(encoding="utf-8")
+        )
+        self.assertIn(name, ownership["reconciled"])
+        self.assertIn(
+            f"argoproj.io/v1alpha1/Application/argocd/{name}",
+            ownership["resource_claims"]["reconciled"],
+        )
+        return values
+
+    def test_loki_application_is_catalogued(self) -> None:
+        values = self.assert_catalogued_platform_application(
+            name="loki",
+            wave=17,
+            chart_repo_url="https://grafana-community.github.io/helm-charts",
+            chart_name="loki",
+            chart_version="22.8.1",
+            local_path="components/loki",
+            namespace="monitoring",
+            project_source_repo=(
+                "https://grafana-community.github.io/helm-charts"
+            ),
+            project_resource={"group": "apps", "kind": "StatefulSet"},
+            earlier_application="monitoring",
+        )
         self.assertEqual(
             values,
             {
@@ -7330,7 +7503,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     "schemaConfig": {
                         "configs": [
                             {
-                                "from": "2026-12-30",
+                                "from": "2020-01-01",
                                 "store": "tsdb",
                                 "object_store": "filesystem",
                                 "schema": "v13",
@@ -7345,6 +7518,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                         "retention_period": "720h",
                         "allow_structured_metadata": True,
                         "volume_enabled": True,
+                        "reject_old_samples": False,
                     },
                     "compactor": {
                         "retention_enabled": True,
@@ -7395,80 +7569,6 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "write": {"replicas": 0},
                 "backend": {"replicas": 0},
             },
-        )
-        self.assertEqual(
-            application["spec"]["destination"],
-            {
-                "server": "https://kubernetes.default.svc",
-                "namespace": "monitoring",
-            },
-        )
-        self.assertEqual(
-            application["spec"]["syncPolicy"]["automated"],
-            {"allowEmpty": False, "prune": True, "selfHeal": True},
-        )
-        self.assertEqual(
-            application["spec"]["syncPolicy"]["syncOptions"],
-            ["Prune=confirm"],
-        )
-        self.assertIn(
-            "applications/loki.yaml",
-            yaml.safe_load(
-                (ROOT / "clusters/homelab/kustomization.yaml").read_text(
-                    encoding="utf-8"
-                )
-            )["resources"],
-        )
-        projects = {
-            document["metadata"]["name"]: document["spec"]
-            for document in yaml.safe_load_all(
-                (ROOT / "clusters/homelab/bootstrap/projects.yaml").read_text(
-                    encoding="utf-8"
-                )
-            )
-        }
-        self.assertIn(
-            "https://grafana-community.github.io/helm-charts",
-            projects["platform"]["sourceRepos"],
-        )
-        self.assertIn(
-            {"group": "apps", "kind": "StatefulSet"},
-            projects["platform"]["namespaceResourceWhitelist"],
-        )
-        destination = {
-            "namespace": "monitoring",
-            "server": "https://kubernetes.default.svc",
-        }
-        self.assertIn(destination, projects["platform"]["destinations"])
-        self.assertNotIn(destination, projects["mouseion"]["destinations"])
-        catalog = json.loads(
-            (ROOT / "validation/catalog.json").read_text(encoding="utf-8")
-        )
-        self.assertIn("loki", catalog["lifecycle_units"])
-        self.assertIn(
-            {
-                "name": "loki",
-                "path": "components/loki",
-                "project": "platform",
-                "namespace": "monitoring",
-                "wave": 17,
-                "chart": {
-                    "repoURL": "https://grafana-community.github.io/helm-charts",
-                    "chart": "loki",
-                    "version": "22.8.1",
-                },
-            },
-            catalog["applications"],
-        )
-        waves = {entry["name"]: entry["wave"] for entry in catalog["applications"]}
-        self.assertGreater(waves["loki"], waves["monitoring"])
-        ownership = json.loads(
-            (ROOT / "validation/ownership.json").read_text(encoding="utf-8")
-        )
-        self.assertIn("loki", ownership["reconciled"])
-        self.assertIn(
-            "argoproj.io/v1alpha1/Application/argocd/loki",
-            ownership["resource_claims"]["reconciled"],
         )
 
     def test_loki_chart_render_meets_loki_requirements(self) -> None:
@@ -7556,12 +7656,14 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
         self.assertIs(config["limits_config"]["allow_structured_metadata"], True)
         self.assertIs(config["limits_config"]["volume_enabled"], True)
+        self.assertIs(config["limits_config"]["reject_old_samples"], False)
         self.assertIs(config["compactor"]["retention_enabled"], True)
         self.assertEqual(
             config["compactor"]["delete_request_store"],
             "filesystem",
         )
         schema_config = config["schema_config"]["configs"][0]
+        self.assertEqual(str(schema_config["from"]), "2020-01-01")
         self.assertEqual(schema_config["store"], "tsdb")
         self.assertEqual(schema_config["object_store"], "filesystem")
         self.assertEqual(schema_config["schema"], "v13")
@@ -7624,45 +7726,25 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertNotIn("egress", policy["spec"])
 
     def test_log_collector_application_is_catalogued(self) -> None:
-        application = yaml.safe_load(
-            (ROOT / "clusters/homelab/applications/log-collector.yaml").read_text(
-                encoding="utf-8"
-            )
-        )
-        self.assertEqual(application["metadata"]["name"], "log-collector")
-        self.assertEqual(application["metadata"]["namespace"], "argocd")
-        self.assertEqual(
-            application["metadata"]["annotations"],
-            {
-                "argocd.argoproj.io/sync-options": "Prune=confirm",
-                "argocd.argoproj.io/sync-wave": "18",
+        values = self.assert_catalogued_platform_application(
+            name="log-collector",
+            wave=18,
+            chart_repo_url=(
+                "https://open-telemetry.github.io/opentelemetry-helm-charts"
+            ),
+            chart_name="opentelemetry-collector",
+            chart_version="0.185.0",
+            local_path="components/log-collector",
+            namespace="monitoring-node",
+            project_source_repo=(
+                "https://open-telemetry.github.io/opentelemetry-helm-charts"
+            ),
+            project_resource={
+                "group": "monitoring.coreos.com",
+                "kind": "PodMonitor",
             },
+            earlier_application="loki",
         )
-        self.assertIn(
-            "resources-finalizer.argocd.argoproj.io",
-            application["metadata"]["finalizers"],
-        )
-        self.assertEqual(application["spec"]["project"], "platform")
-        sources = application["spec"]["sources"]
-        self.assertEqual(len(sources), 2)
-        chart = next(source for source in sources if "chart" in source)
-        local = next(source for source in sources if "chart" not in source)
-        self.assertEqual(
-            chart["repoURL"],
-            "https://open-telemetry.github.io/opentelemetry-helm-charts",
-        )
-        self.assertEqual(chart["chart"], "opentelemetry-collector")
-        self.assertEqual(chart["targetRevision"], "0.185.0")
-        self.assertEqual(chart["helm"]["releaseName"], "log-collector")
-        self.assertEqual(
-            local,
-            {
-                "repoURL": PLATFORM_REPO_URL,
-                "targetRevision": "main",
-                "path": "components/log-collector",
-            },
-        )
-        values = yaml.safe_load(chart["helm"]["values"])
         self.assertEqual(
             values,
             {
@@ -7692,7 +7774,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                                 {
                                     "context": "log",
                                     "statements": [
-                                        r'''replace_pattern(log.body, "hc-ping\\.com/[^\\s\"'\\\\]+", "hc-ping.com/[redacted]")'''
+                                        r'''replace_pattern(log.body, "(?i)(^|[^A-Za-z0-9.-])hc-ping\\.com(?::[0-9]+)?(?:/|\\\\/)(?:[^\\s\"'\\\\]|\\\\/)+", "$${1}hc-ping.com/[redacted]")'''
                                     ],
                                 }
                             ],
@@ -7703,7 +7785,10 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                             "endpoint": (
                                 "http://loki.monitoring.svc.cluster.local:3100/otlp"
                             ),
-                            "sending_queue": {"storage": "file_storage"},
+                            "sending_queue": {
+                                "storage": "file_storage",
+                                "block_on_overflow": True,
+                            },
                             "retry_on_failure": {"max_elapsed_time": "0s"},
                         }
                     },
@@ -7714,7 +7799,6 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                                 "processors": [
                                     "memory_limiter",
                                     "transform/redact",
-                                    "batch",
                                 ],
                                 "receivers": ["k8sobjects"],
                             },
@@ -7744,7 +7828,20 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                                 }
                             ],
                         },
-                        "file_log": {"start_at": "beginning"},
+                        "file_log": {
+                            "include": [
+                                "/var/log/pods/*/*/*.log",
+                                "/var/log/pods/*/*/*.log.*",
+                            ],
+                            "exclude": [
+                                "/var/log/pods/monitoring-node_log-collector*_*/"
+                                "opentelemetry-collector/*.log",
+                                "/var/log/pods/monitoring-node_log-collector*_*/"
+                                "opentelemetry-collector/*.log.*",
+                            ],
+                            "start_at": "beginning",
+                            "retry_on_failure": {"max_elapsed_time": "0s"},
+                        },
                     },
                     "extensions": {
                         "k8s_leader_elector/events": {
@@ -7778,84 +7875,6 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     ]
                 },
             },
-        )
-        self.assertEqual(
-            application["spec"]["destination"],
-            {
-                "server": "https://kubernetes.default.svc",
-                "namespace": "monitoring-node",
-            },
-        )
-        self.assertEqual(
-            application["spec"]["syncPolicy"]["automated"],
-            {"allowEmpty": False, "prune": True, "selfHeal": True},
-        )
-        self.assertEqual(
-            application["spec"]["syncPolicy"]["syncOptions"],
-            ["Prune=confirm"],
-        )
-        resources = yaml.safe_load(
-            (ROOT / "clusters/homelab/kustomization.yaml").read_text(
-                encoding="utf-8"
-            )
-        )["resources"]
-        self.assertIn("applications/log-collector.yaml", resources)
-        self.assertLess(
-            resources.index("applications/loki.yaml"),
-            resources.index("applications/log-collector.yaml"),
-        )
-        projects = {
-            document["metadata"]["name"]: document["spec"]
-            for document in yaml.safe_load_all(
-                (ROOT / "clusters/homelab/bootstrap/projects.yaml").read_text(
-                    encoding="utf-8"
-                )
-            )
-        }
-        self.assertIn(
-            "https://open-telemetry.github.io/opentelemetry-helm-charts",
-            projects["platform"]["sourceRepos"],
-        )
-        self.assertIn(
-            {"group": "monitoring.coreos.com", "kind": "PodMonitor"},
-            projects["platform"]["namespaceResourceWhitelist"],
-        )
-        destination = {
-            "namespace": "monitoring-node",
-            "server": "https://kubernetes.default.svc",
-        }
-        self.assertIn(destination, projects["platform"]["destinations"])
-        self.assertNotIn(destination, projects["mouseion"]["destinations"])
-        catalog = json.loads(
-            (ROOT / "validation/catalog.json").read_text(encoding="utf-8")
-        )
-        self.assertIn("log-collector", catalog["lifecycle_units"])
-        self.assertIn(
-            {
-                "name": "log-collector",
-                "path": "components/log-collector",
-                "project": "platform",
-                "namespace": "monitoring-node",
-                "wave": 18,
-                "chart": {
-                    "repoURL": (
-                        "https://open-telemetry.github.io/opentelemetry-helm-charts"
-                    ),
-                    "chart": "opentelemetry-collector",
-                    "version": "0.185.0",
-                },
-            },
-            catalog["applications"],
-        )
-        waves = {entry["name"]: entry["wave"] for entry in catalog["applications"]}
-        self.assertGreater(waves["log-collector"], waves["loki"])
-        ownership = json.loads(
-            (ROOT / "validation/ownership.json").read_text(encoding="utf-8")
-        )
-        self.assertIn("log-collector", ownership["reconciled"])
-        self.assertIn(
-            "argoproj.io/v1alpha1/Application/argocd/log-collector",
-            ownership["resource_claims"]["reconciled"],
         )
 
     def test_log_collector_chart_render_meets_log_collector_requirements(self) -> None:
@@ -7892,13 +7911,25 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertEqual(set(relay["receivers"]), {"file_log", "k8sobjects"})
         file_log = relay["receivers"]["file_log"]
         self.assertEqual(file_log["start_at"], "beginning")
-        self.assertEqual(file_log["include"], ["/var/log/pods/*/*/*.log"])
+        self.assertEqual(
+            file_log["include"],
+            [
+                "/var/log/pods/*/*/*.log",
+                "/var/log/pods/*/*/*.log.*",
+            ],
+        )
         self.assertEqual(
             file_log["exclude"],
             [
                 "/var/log/pods/monitoring-node_log-collector*_*/"
-                "opentelemetry-collector/*.log"
+                "opentelemetry-collector/*.log",
+                "/var/log/pods/monitoring-node_log-collector*_*/"
+                "opentelemetry-collector/*.log.*",
             ],
+        )
+        self.assertEqual(
+            file_log["retry_on_failure"],
+            {"enabled": True, "max_elapsed_time": "0s"},
         )
         self.assertEqual(
             relay["receivers"]["k8sobjects"],
@@ -7921,11 +7952,13 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         processors = pipeline["processors"]
         self.assertEqual(
             [name for name in processors if name != "k8s_attributes"],
-            ["memory_limiter", "transform/redact", "batch"],
+            ["memory_limiter", "transform/redact"],
         )
+        self.assertNotIn("batch", processors)
         self.assertIn("memory_limiter", processors)
         self.assertLess(
-            processors.index("transform/redact"), processors.index("batch")
+            processors.index("memory_limiter"),
+            processors.index("transform/redact"),
         )
         redact = relay["processors"]["transform/redact"]
         self.assertEqual(redact["error_mode"], "propagate")
@@ -7935,7 +7968,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 {
                     "context": "log",
                     "statements": [
-                        r'''replace_pattern(log.body, "hc-ping\\.com/[^\\s\"'\\\\]+", "hc-ping.com/[redacted]")'''
+                        r'''replace_pattern(log.body, "(?i)(^|[^A-Za-z0-9.-])hc-ping\\.com(?::[0-9]+)?(?:/|\\\\/)(?:[^\\s\"'\\\\]|\\\\/)+", "$${1}hc-ping.com/[redacted]")'''
                     ],
                 }
             ],
@@ -7957,7 +7990,10 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             exporter["endpoint"],
             "http://loki.monitoring.svc.cluster.local:3100/otlp",
         )
-        self.assertEqual(exporter["sending_queue"], {"storage": "file_storage"})
+        self.assertEqual(
+            exporter["sending_queue"],
+            {"storage": "file_storage", "block_on_overflow": True},
+        )
         self.assertEqual(
             exporter["retry_on_failure"], {"max_elapsed_time": "0s"}
         )
@@ -8071,6 +8107,119 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 }
             ],
         )
+
+    def test_log_collector_health_probes_use_local_health_check_not_policy_ports(
+        self,
+    ) -> None:
+        documents = self.render_application_chart("log-collector")
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        relay = yaml.safe_load(
+            by_kind_name[("ConfigMap", "log-collector-agent")]["data"]["relay"]
+        )
+        self.assertEqual(
+            relay["extensions"]["health_check"],
+            {"endpoint": "${env:MY_POD_IP}:13133"},
+        )
+        daemonset = by_kind_name[("DaemonSet", "log-collector-agent")]
+        collector = next(
+            container
+            for container in daemonset["spec"]["template"]["spec"]["containers"]
+            if container["name"] == "opentelemetry-collector"
+        )
+        expected_probe = {"httpGet": {"path": "/", "port": 13133}}
+        self.assertEqual(collector["livenessProbe"], expected_probe)
+        self.assertEqual(collector["readinessProbe"], expected_probe)
+        self.assertEqual(
+            collector["ports"],
+            [{"name": "metrics", "containerPort": 8888, "protocol": "TCP"}],
+        )
+        component_documents = self.render_component("components/log-collector")
+        policy = next(
+            document
+            for document in component_documents
+            if document["kind"] == "CiliumNetworkPolicy"
+            and document["metadata"]["name"]
+            == "allow-prometheus-to-log-collector"
+        )
+        policy_ports = [
+            port
+            for rule in policy["spec"]["ingress"]
+            for to_ports in rule.get("toPorts", [])
+            for port in to_ports["ports"]
+        ]
+        self.assertEqual(policy_ports, [{"port": "8888", "protocol": "TCP"}])
+        self.assertEqual(
+            [
+                rule["fromEndpoints"][0]["matchLabels"]
+                for rule in policy["spec"]["ingress"]
+            ],
+            [
+                {
+                    "k8s:io.kubernetes.pod.namespace": "monitoring",
+                    "app.kubernetes.io/name": "prometheus",
+                    "operator.prometheus.io/name": "monitoring-prometheus",
+                }
+            ],
+        )
+
+    def test_log_collector_redaction_pattern_rewrites_hc_ping_addresses(self) -> None:
+        application = yaml.safe_load(
+            (ROOT / "clusters/homelab/applications/log-collector.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        chart = next(
+            source for source in application["spec"]["sources"] if "chart" in source
+        )
+        values = yaml.safe_load(chart["helm"]["values"])
+        statement = values["config"]["processors"]["transform/redact"][
+            "log_statements"
+        ][0]["statements"][0]
+        match = re.fullmatch(
+            r'replace_pattern\(log\.body, "((?:[^"\\]|\\.)*)", '
+            r'"((?:[^"\\]|\\.)*)"\)',
+            statement,
+        )
+        self.assertIsNotNone(match, statement)
+        assert match is not None
+        pattern = json.loads(f'"{match.group(1)}"')
+        replacement = json.loads(f'"{match.group(2)}"').replace("$$", "$")
+        python_replacement = replacement.replace("${1}", r"\g<1>")
+        cases = {
+            "prefix https://hc-ping.com/dummy-path-1 suffix": (
+                "prefix https://hc-ping.com/[redacted] suffix"
+            ),
+            "https://HC-PING.COM/Dummy-Path-2": (
+                "https://hc-ping.com/[redacted]"
+            ),
+            "http://hc-ping.com:8080/dummy-3": "http://hc-ping.com/[redacted]",
+            "HC-PING.COM:8443/UP-Path-4": "hc-ping.com/[redacted]",
+            '{"url":"https:\\/\\/hc-ping.com\\/dummy-5"}': (
+                '{"url":"https:\\/\\/hc-ping.com/[redacted]"}'
+            ),
+            '{"url":"https:\\/\\/hc-ping.com:443\\/dummy-6\\/more"}': (
+                '{"url":"https:\\/\\/hc-ping.com/[redacted]"}'
+            ),
+            "not-hc-ping.com/dummy-7": "not-hc-ping.com/dummy-7",
+            "hc-ping.com.evil/dummy-8": "hc-ping.com.evil/dummy-8",
+            "xhc-ping.com/dummy-9": "xhc-ping.com/dummy-9",
+            (
+                "two https://hc-ping.com/dummy-a and "
+                "https://hc-ping.com/dummy-b done"
+            ): (
+                "two https://hc-ping.com/[redacted] and "
+                "https://hc-ping.com/[redacted] done"
+            ),
+        }
+        for original, expected in cases.items():
+            self.assertEqual(
+                re.sub(pattern, python_replacement, original),
+                expected,
+                original,
+            )
 
     def test_log_collector_events_role_declares_exact_rights(self) -> None:
         documents = self.render_component("components/log-collector")
@@ -8212,18 +8361,35 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                                 "alert": "LogsNotArriving",
                                 "expr": (
                                     "(\n"
-                                    "  max by (node) (kube_node_info)\n"
+                                    "  max by (node) "
+                                    "(kube_node_info offset 2h)\n"
                                     "  unless on (node)\n"
                                     "  (\n"
                                     "    max by (node) (\n"
                                     "      (\n"
-                                    "        increase("
+                                    "        (\n"
+                                    "          increase("
                                     "otelcol_exporter_sent_log_records[2h]) > 0\n"
-                                    "      )\n"
-                                    "      * on (pod, namespace) group_left (node)\n"
-                                    "        max by (pod, namespace, node) (\n"
-                                    "          last_over_time(kube_pod_info[2h])\n"
                                     "        )\n"
+                                    "        * on (pod, namespace) group_left (node)\n"
+                                    "          max by (pod, namespace, node) (\n"
+                                    "            last_over_time(kube_pod_info[2h])\n"
+                                    "          )\n"
+                                    "      )\n"
+                                    "      or\n"
+                                    "      (\n"
+                                    "        (\n"
+                                    "          otelcol_exporter_sent_log_records\n"
+                                    "          unless on (pod, namespace) (\n"
+                                    "            otelcol_exporter_sent_log_records "
+                                    "offset 2h\n"
+                                    "          )\n"
+                                    "        )\n"
+                                    "        * on (pod, namespace) group_left (node)\n"
+                                    "          max by (pod, namespace, node) (\n"
+                                    "            last_over_time(kube_pod_info[2h])\n"
+                                    "          )\n"
+                                    "      )\n"
                                     "    )\n"
                                     "  )\n"
                                     ")\n"
@@ -8288,92 +8454,20 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             [
                 {
                     "interval": "1m",
-                    "input_series": [
-                        {
-                            "series": 'kube_node_info{node="node01"}',
-                            "values": "1x200",
-                        },
-                        {
-                            "series": 'kube_node_info{node="node02"}',
-                            "values": "1x200",
-                        },
-                        {
-                            "series": 'kube_node_info{node="node03"}',
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                'kube_pod_info{pod="log-collector-agent-a", '
-                                'namespace="monitoring-node", node="node01"}'
-                            ),
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                'kube_pod_info{pod="log-collector-agent-b", '
-                                'namespace="monitoring-node", node="node02"}'
-                            ),
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                'kube_pod_info{pod="log-collector-agent-c", '
-                                'namespace="monitoring-node", node="node03"}'
-                            ),
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                'kube_pod_info{pod="node-exporter-node03", '
-                                'namespace="monitoring-node", node="node03"}'
-                            ),
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                "otelcol_exporter_sent_log_records{"
-                                'pod="log-collector-agent-a", '
-                                'namespace="monitoring-node"}'
-                            ),
-                            "values": "0+1x200",
-                        },
-                        {
-                            "series": (
-                                "otelcol_exporter_sent_log_records{"
-                                'pod="log-collector-agent-b", '
-                                'namespace="monitoring-node"}'
-                            ),
-                            "values": "0+1x200",
-                        },
-                        {
-                            "series": (
-                                "otelcol_exporter_sent_log_records{"
-                                'pod="log-collector-agent-c", '
-                                'namespace="monitoring-node"}'
-                            ),
-                            "values": "0x200",
-                        },
-                    ],
+                    "input_series": logs_not_arriving_series(
+                        sent_values={"log-collector-agent-c": "0x200"}
+                    ),
                     "alert_rule_test": [
                         {
                             "eval_time": "20m",
                             "alertname": "LogsNotArriving",
-                            "exp_alerts": [
-                                {
-                                    "exp_labels": {
-                                        "severity": "warning",
-                                        "node": "node03",
-                                    },
-                                    "exp_annotations": {
-                                        "summary": "No logs arrive from node03",
-                                        "description": (
-                                            "No collector on node03 "
-                                            "has sent logs for 2 hours."
-                                        ),
-                                    },
-                                }
-                            ],
-                        }
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "130m",
+                            "alertname": "LogsNotArriving",
+                            "exp_alerts": [logs_not_arriving_alert("node03")],
+                        },
                     ],
                 }
             ]
@@ -8384,84 +8478,20 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             [
                 {
                     "interval": "1m",
-                    "input_series": [
-                        {
-                            "series": 'kube_node_info{node="node01"}',
-                            "values": "1x200",
-                        },
-                        {
-                            "series": 'kube_node_info{node="node02"}',
-                            "values": "1x200",
-                        },
-                        {
-                            "series": 'kube_node_info{node="node03"}',
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                'kube_pod_info{pod="log-collector-agent-a", '
-                                'namespace="monitoring-node", node="node01"}'
-                            ),
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                'kube_pod_info{pod="log-collector-agent-b", '
-                                'namespace="monitoring-node", node="node02"}'
-                            ),
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                'kube_pod_info{pod="log-collector-agent-c", '
-                                'namespace="monitoring-node", node="node03"}'
-                            ),
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                'kube_pod_info{pod="node-exporter-node03", '
-                                'namespace="monitoring-node", node="node03"}'
-                            ),
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                "otelcol_exporter_sent_log_records{"
-                                'pod="log-collector-agent-a", '
-                                'namespace="monitoring-node"}'
-                            ),
-                            "values": "0+1x200",
-                        },
-                        {
-                            "series": (
-                                "otelcol_exporter_sent_log_records{"
-                                'pod="log-collector-agent-b", '
-                                'namespace="monitoring-node"}'
-                            ),
-                            "values": "0+1x200",
-                        },
-                    ],
+                    "input_series": logs_not_arriving_series(
+                        sent_values={"log-collector-agent-c": None}
+                    ),
                     "alert_rule_test": [
                         {
                             "eval_time": "20m",
                             "alertname": "LogsNotArriving",
-                            "exp_alerts": [
-                                {
-                                    "exp_labels": {
-                                        "severity": "warning",
-                                        "node": "node03",
-                                    },
-                                    "exp_annotations": {
-                                        "summary": "No logs arrive from node03",
-                                        "description": (
-                                            "No collector on node03 "
-                                            "has sent logs for 2 hours."
-                                        ),
-                                    },
-                                }
-                            ],
-                        }
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "130m",
+                            "alertname": "LogsNotArriving",
+                            "exp_alerts": [logs_not_arriving_alert("node03")],
+                        },
                     ],
                 }
             ]
@@ -8472,78 +8502,18 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             [
                 {
                     "interval": "1m",
-                    "input_series": [
-                        {
-                            "series": 'kube_node_info{node="node01"}',
-                            "values": "1x200",
-                        },
-                        {
-                            "series": 'kube_node_info{node="node02"}',
-                            "values": "1x200",
-                        },
-                        {
-                            "series": 'kube_node_info{node="node03"}',
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                'kube_pod_info{pod="log-collector-agent-a", '
-                                'namespace="monitoring-node", node="node01"}'
-                            ),
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                'kube_pod_info{pod="log-collector-agent-b", '
-                                'namespace="monitoring-node", node="node02"}'
-                            ),
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                'kube_pod_info{pod="log-collector-agent-c", '
-                                'namespace="monitoring-node", node="node03"}'
-                            ),
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                'kube_pod_info{pod="node-exporter-node03", '
-                                'namespace="monitoring-node", node="node03"}'
-                            ),
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                "otelcol_exporter_sent_log_records{"
-                                'pod="log-collector-agent-a", '
-                                'namespace="monitoring-node"}'
-                            ),
-                            "values": "0+1x200",
-                        },
-                        {
-                            "series": (
-                                "otelcol_exporter_sent_log_records{"
-                                'pod="log-collector-agent-b", '
-                                'namespace="monitoring-node"}'
-                            ),
-                            "values": "0+1x200",
-                        },
-                        {
-                            "series": (
-                                "otelcol_exporter_sent_log_records{"
-                                'pod="log-collector-agent-c", '
-                                'namespace="monitoring-node"}'
-                            ),
-                            "values": "0+1x200",
-                        },
-                    ],
+                    "input_series": logs_not_arriving_series(),
                     "alert_rule_test": [
                         {
                             "eval_time": "20m",
                             "alertname": "LogsNotArriving",
                             "exp_alerts": [],
-                        }
+                        },
+                        {
+                            "eval_time": "130m",
+                            "alertname": "LogsNotArriving",
+                            "exp_alerts": [],
+                        },
                     ],
                 }
             ]
@@ -8554,72 +8524,10 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             [
                 {
                     "interval": "1m",
-                    "input_series": [
-                        {
-                            "series": 'kube_node_info{node="node01"}',
-                            "values": "1x200",
-                        },
-                        {
-                            "series": 'kube_node_info{node="node02"}',
-                            "values": "1x200",
-                        },
-                        {
-                            "series": 'kube_node_info{node="node03"}',
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                'kube_pod_info{pod="log-collector-agent-a", '
-                                'namespace="monitoring-node", node="node01"}'
-                            ),
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                'kube_pod_info{pod="log-collector-agent-b", '
-                                'namespace="monitoring-node", node="node02"}'
-                            ),
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                'kube_pod_info{pod="log-collector-agent-c", '
-                                'namespace="monitoring-node", node="node03"}'
-                            ),
-                            "values": "1x20 stale",
-                        },
-                        {
-                            "series": (
-                                'kube_pod_info{pod="node-exporter-node03", '
-                                'namespace="monitoring-node", node="node03"}'
-                            ),
-                            "values": "1x200",
-                        },
-                        {
-                            "series": (
-                                "otelcol_exporter_sent_log_records{"
-                                'pod="log-collector-agent-a", '
-                                'namespace="monitoring-node"}'
-                            ),
-                            "values": "0+1x200",
-                        },
-                        {
-                            "series": (
-                                "otelcol_exporter_sent_log_records{"
-                                'pod="log-collector-agent-b", '
-                                'namespace="monitoring-node"}'
-                            ),
-                            "values": "0+1x200",
-                        },
-                        {
-                            "series": (
-                                "otelcol_exporter_sent_log_records{"
-                                'pod="log-collector-agent-c", '
-                                'namespace="monitoring-node"}'
-                            ),
-                            "values": "0+1x20 stale",
-                        },
-                    ],
+                    "input_series": logs_not_arriving_series(
+                        pod_values={"log-collector-agent-c": "1x20 stale"},
+                        sent_values={"log-collector-agent-c": "0+1x20 stale"},
+                    ),
                     "alert_rule_test": [
                         {
                             "eval_time": "60m",
@@ -8634,21 +8542,97 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                         {
                             "eval_time": "150m",
                             "alertname": "LogsNotArriving",
-                            "exp_alerts": [
-                                {
-                                    "exp_labels": {
-                                        "severity": "warning",
-                                        "node": "node03",
-                                    },
-                                    "exp_annotations": {
-                                        "summary": "No logs arrive from node03",
-                                        "description": (
-                                            "No collector on node03 "
-                                            "has sent logs for 2 hours."
-                                        ),
-                                    },
-                                }
-                            ],
+                            "exp_alerts": [logs_not_arriving_alert("node03")],
+                        },
+                    ],
+                }
+            ]
+        )
+
+    def test_log_collector_logs_not_arriving_promtool_first_scrape_positive(
+        self,
+    ) -> None:
+        self.run_log_collector_promtool_rule_test(
+            [
+                {
+                    "interval": "1m",
+                    "input_series": logs_not_arriving_series(
+                        sent_values={"log-collector-agent-c": "5x200"}
+                    ),
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "60m",
+                            "alertname": "LogsNotArriving",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "130m",
+                            "alertname": "LogsNotArriving",
+                            "exp_alerts": [logs_not_arriving_alert("node03")],
+                        },
+                    ],
+                }
+            ]
+        )
+
+    def test_log_collector_logs_not_arriving_promtool_new_node_wait(self) -> None:
+        self.run_log_collector_promtool_rule_test(
+            [
+                {
+                    "interval": "1m",
+                    "input_series": logs_not_arriving_series(
+                        node_values={"node03": "_x30 1x170"},
+                        pod_values={"log-collector-agent-c": "_x30 1x170"},
+                        sent_values={"log-collector-agent-c": "_x30 0x170"},
+                    ),
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "20m",
+                            "alertname": "LogsNotArriving",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "130m",
+                            "alertname": "LogsNotArriving",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "160m",
+                            "alertname": "LogsNotArriving",
+                            "exp_alerts": [logs_not_arriving_alert("node03")],
+                        },
+                    ],
+                }
+            ]
+        )
+
+    def test_log_collector_logs_not_arriving_promtool_young_series_wait(
+        self,
+    ) -> None:
+        self.run_log_collector_promtool_rule_test(
+            [
+                {
+                    "interval": "1m",
+                    "input_series": logs_not_arriving_series(
+                        sent_values={
+                            "log-collector-agent-c": "_x30 5x170"
+                        }
+                    ),
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "60m",
+                            "alertname": "LogsNotArriving",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "130m",
+                            "alertname": "LogsNotArriving",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "160m",
+                            "alertname": "LogsNotArriving",
+                            "exp_alerts": [logs_not_arriving_alert("node03")],
                         },
                     ],
                 }

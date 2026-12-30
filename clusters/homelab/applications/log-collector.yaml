@@ -39,12 +39,13 @@ spec:
                 log_statements:
                 - context: log
                   statements:
-                  - replace_pattern(log.body, "hc-ping\\.com/[^\\s\"'\\\\]+", "hc-ping.com/[redacted]")
+                  - replace_pattern(log.body, "(?i)(^|[^A-Za-z0-9.-])hc-ping\\.com(?::[0-9]+)?(?:/|\\\\/)(?:[^\\s\"'\\\\]|\\\\/)+", "$${1}hc-ping.com/[redacted]")
             exporters:
               otlp_http/loki:
                 endpoint: http://loki.monitoring.svc.cluster.local:3100/otlp
                 sending_queue:
                   storage: file_storage
+                  block_on_overflow: true
                 retry_on_failure:
                   max_elapsed_time: 0s
             service:
@@ -55,7 +56,6 @@ spec:
                   processors:
                   - memory_limiter
                   - transform/redact
-                  - batch
                   receivers:
                   - k8sobjects
                 metrics: null
@@ -79,7 +79,15 @@ spec:
                   exclude_watch_type:
                   - DELETED
               file_log:
+                include:
+                - /var/log/pods/*/*/*.log
+                - /var/log/pods/*/*/*.log.*
+                exclude:
+                - /var/log/pods/monitoring-node_log-collector*_*/opentelemetry-collector/*.log
+                - /var/log/pods/monitoring-node_log-collector*_*/opentelemetry-collector/*.log.*
                 start_at: beginning
+                retry_on_failure:
+                  max_elapsed_time: 0s
             extensions:
               k8s_leader_elector/events:
                 auth_type: serviceAccount
