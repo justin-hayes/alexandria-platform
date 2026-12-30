@@ -239,15 +239,21 @@ kubelet-serving-cert-approver, local-path-storage, metrics-server,
 mouseion-boundary, mouseion, monitoring, loki, log-collector.
 Local resources in
 chart-backed packages carry nonzero resource-level
-`argocd.argoproj.io/sync-wave` annotations so they apply after their chart's
-CRDs and controllers. The exceptions are `operator-oauth`, which the Tailscale
-operator mounts and so applies before the chart in the wave of its Namespace,
-Mouseion's `HTTPRoute`, which applies in wave `"0"` with the chart's
-Deployments and Services so the public route does not wait for the NLP model
-download, and the monitoring package, whose Namespaces, `ExternalSecret`s and
-`CiliumNetworkPolicy` resources apply in wave `"-1"` before the chart workloads
-so default-deny and allow policies precede them, while its `HTTPRoute` applies
-in wave `"1"`. Every child
+`argocd.argoproj.io/sync-wave` annotations. Resources in positive waves apply
+after their chart's CRDs and controllers, while resources in wave `"-1"` such
+as network policies, `Role`/`RoleBinding` pairs and `PrometheusRule` resources
+apply before the chart workloads and controllers so policies, permissions and
+alert rules precede them. The exceptions to the positive-wave rule are
+`operator-oauth`, which the Tailscale operator mounts and so applies before the
+chart in the wave of its Namespace, Mouseion's `HTTPRoute`, which applies in
+wave `"0"` with the chart's Deployments and Services so the public route does
+not wait for the NLP model download, the monitoring package, whose Namespaces,
+`ExternalSecret`s and `CiliumNetworkPolicy` resources apply in wave `"-1"`
+before the chart workloads so default-deny and allow policies precede them
+while its `HTTPRoute` applies in wave `"1"`, and the `loki` and `log-collector`
+packages, whose `CiliumNetworkPolicy` resources, collector events
+`Role`/`RoleBinding` and `PrometheusRule` apply in wave `"-1"` before their
+chart workloads so policies, permissions and alert rules precede them. Every child
 Application sets `Prune=confirm` in both its `argocd.argoproj.io/sync-options`
 annotation and `spec.syncPolicy.syncOptions`, and carries the
 `resources-finalizer.argocd.argoproj.io` finalizer so deletion cascades.
@@ -564,7 +570,10 @@ and `fullnameOverride` `loki`, destination `monitoring` and the local
 `components/loki` source. It runs one monolithic single-binary instance on
 `node03` with a 10 GiB `ReadWriteOnce` `local-path` claim, keeping logs for 30
 days (`retention_period: 720h`) with compactor retention enabled and deleting
-from filesystem storage. Logs are filesystem storage, not backed up, and lost
+from filesystem storage. Its schema configuration starts at `2020-01-01` and
+`limits_config` sets `reject_old_samples: false`, so pre-cutover and delayed
+logs within the retention period are accepted and have a schema store. Logs
+are filesystem storage, not backed up, and lost
 with the Node, like metrics (`alexandria-infra` ADR 0016 §3); `local-path` does
 not enforce the claim size and Loki has no size limit, so the retention period
 and the Node's disk alerts are the protection. Authentication is off, the
@@ -586,12 +595,24 @@ DaemonSet of the smaller `k8s` Collector image pinned by digest, running as root
 in the privileged `monitoring-node` namespace and reading `/var/log/pods` to
 send every container's log except its own to
 `http://loki.monitoring.svc.cluster.local:3100/otlp`, starting at the beginning
-of existing files. Before a line is queued or sent, the `transform/redact`
-processor replaces the path of every `hc-ping.com` address in `log.body` with
-`hc-ping.com/[redacted]`, and `error_mode: propagate` drops lines when the
-replacement fails (ADR 0018 §4, `alexandria-infra#381`). Log positions and the
-sending queue are stored on each Node's disk under `/var/lib/otelcol`, and
-retries have no time limit. Its cluster role reads Pods, Namespaces,
+of existing files. The `file_log` receiver includes both
+`/var/log/pods/*/*/*.log` and retained rotations
+`/var/log/pods/*/*/*.log.*`, and excludes the collector's own current and
+rotated logs under
+`/var/log/pods/monitoring-node_log-collector*_*/opentelemetry-collector/`.
+Before a line is queued or sent, the `transform/redact` processor replaces the
+path of every `hc-ping.com` address in `log.body` with
+`hc-ping.com/[redacted]`. Its pattern matches the host case-insensitively with
+an optional explicit port and optional JSON-escaped slashes, and requires a
+host boundary so lookalike hostnames are unchanged; `error_mode: propagate`
+drops lines when the replacement fails (ADR 0018 §4, `alexandria-infra#381`).
+The logs pipeline has only `k8s_attributes`, `memory_limiter` and
+`transform/redact` processors, with no batch processor, so the exporter disk
+queue acknowledges before receiver checkpoints. Log positions and the sending
+queue are stored on each Node's disk under `/var/lib/otelcol`; the queue uses
+`file_storage` with `block_on_overflow: true`, and receiver and exporter
+retries set `max_elapsed_time: 0s` so retries have no time limit. Its cluster
+role reads Pods, Namespaces,
 ReplicaSets and `events.k8s.io` events with `get`, `list` and `watch` only,
 naming no Secrets and no leases. The `k8sobjects` receiver watches only
 `events.k8s.io` events, excluding `DELETED`, and uses the
@@ -607,8 +628,12 @@ collector change over every lease in the cluster. In
 lease `log-collector-events`. The chart's `PodMonitor` scrapes its telemetry on
 TCP 8888, which is its only declared container port.
 `components/log-collector` also declares one `CiliumNetworkPolicy`,
-`allow-prometheus-to-log-collector` in resource sync-wave `-1`, allowing the
-Prometheus Pods in `monitoring` to reach the collector Pods on TCP 8888. It
+`allow-prometheus-to-log-collector` in resource sync-wave `-1`, allowing only
+the Prometheus Pods in `monitoring` to reach the collector Pods on TCP 8888.
+The chart's liveness and readiness probes use the `health_check` extension
+endpoint `${env:MY_POD_IP}:13133`; kubelet reaches that port locally on the
+Node only, so it is an intended exception to the policy's only-Prometheus rule
+and no network policy allows it. It
 declares `PrometheusRule` `log-collector` in `monitoring-node`, in resource
 sync-wave `-1`, with one group `log-collector` and one rule `LogsNotArriving`
 (`severity: warning`, `for: 10m`): a Node in `kube_node_info` with no collector

@@ -7330,7 +7330,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     "schemaConfig": {
                         "configs": [
                             {
-                                "from": "2026-12-30",
+                                "from": "2020-01-01",
                                 "store": "tsdb",
                                 "object_store": "filesystem",
                                 "schema": "v13",
@@ -7345,6 +7345,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                         "retention_period": "720h",
                         "allow_structured_metadata": True,
                         "volume_enabled": True,
+                        "reject_old_samples": False,
                     },
                     "compactor": {
                         "retention_enabled": True,
@@ -7556,12 +7557,14 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
         self.assertIs(config["limits_config"]["allow_structured_metadata"], True)
         self.assertIs(config["limits_config"]["volume_enabled"], True)
+        self.assertIs(config["limits_config"]["reject_old_samples"], False)
         self.assertIs(config["compactor"]["retention_enabled"], True)
         self.assertEqual(
             config["compactor"]["delete_request_store"],
             "filesystem",
         )
         schema_config = config["schema_config"]["configs"][0]
+        self.assertEqual(str(schema_config["from"]), "2020-01-01")
         self.assertEqual(schema_config["store"], "tsdb")
         self.assertEqual(schema_config["object_store"], "filesystem")
         self.assertEqual(schema_config["schema"], "v13")
@@ -7692,7 +7695,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                                 {
                                     "context": "log",
                                     "statements": [
-                                        r'''replace_pattern(log.body, "hc-ping\\.com/[^\\s\"'\\\\]+", "hc-ping.com/[redacted]")'''
+                                        r'''replace_pattern(log.body, "(?i)(^|[^A-Za-z0-9.-])hc-ping\\.com(?::[0-9]+)?(?:/|\\\\/)(?:[^\\s\"'\\\\]|\\\\/)+", "$${1}hc-ping.com/[redacted]")'''
                                     ],
                                 }
                             ],
@@ -7703,7 +7706,10 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                             "endpoint": (
                                 "http://loki.monitoring.svc.cluster.local:3100/otlp"
                             ),
-                            "sending_queue": {"storage": "file_storage"},
+                            "sending_queue": {
+                                "storage": "file_storage",
+                                "block_on_overflow": True,
+                            },
                             "retry_on_failure": {"max_elapsed_time": "0s"},
                         }
                     },
@@ -7714,7 +7720,6 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                                 "processors": [
                                     "memory_limiter",
                                     "transform/redact",
-                                    "batch",
                                 ],
                                 "receivers": ["k8sobjects"],
                             },
@@ -7744,7 +7749,20 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                                 }
                             ],
                         },
-                        "file_log": {"start_at": "beginning"},
+                        "file_log": {
+                            "include": [
+                                "/var/log/pods/*/*/*.log",
+                                "/var/log/pods/*/*/*.log.*",
+                            ],
+                            "exclude": [
+                                "/var/log/pods/monitoring-node_log-collector*_*/"
+                                "opentelemetry-collector/*.log",
+                                "/var/log/pods/monitoring-node_log-collector*_*/"
+                                "opentelemetry-collector/*.log.*",
+                            ],
+                            "start_at": "beginning",
+                            "retry_on_failure": {"max_elapsed_time": "0s"},
+                        },
                     },
                     "extensions": {
                         "k8s_leader_elector/events": {
@@ -7892,13 +7910,25 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertEqual(set(relay["receivers"]), {"file_log", "k8sobjects"})
         file_log = relay["receivers"]["file_log"]
         self.assertEqual(file_log["start_at"], "beginning")
-        self.assertEqual(file_log["include"], ["/var/log/pods/*/*/*.log"])
+        self.assertEqual(
+            file_log["include"],
+            [
+                "/var/log/pods/*/*/*.log",
+                "/var/log/pods/*/*/*.log.*",
+            ],
+        )
         self.assertEqual(
             file_log["exclude"],
             [
                 "/var/log/pods/monitoring-node_log-collector*_*/"
-                "opentelemetry-collector/*.log"
+                "opentelemetry-collector/*.log",
+                "/var/log/pods/monitoring-node_log-collector*_*/"
+                "opentelemetry-collector/*.log.*",
             ],
+        )
+        self.assertEqual(
+            file_log["retry_on_failure"],
+            {"enabled": True, "max_elapsed_time": "0s"},
         )
         self.assertEqual(
             relay["receivers"]["k8sobjects"],
@@ -7921,11 +7951,13 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         processors = pipeline["processors"]
         self.assertEqual(
             [name for name in processors if name != "k8s_attributes"],
-            ["memory_limiter", "transform/redact", "batch"],
+            ["memory_limiter", "transform/redact"],
         )
+        self.assertNotIn("batch", processors)
         self.assertIn("memory_limiter", processors)
         self.assertLess(
-            processors.index("transform/redact"), processors.index("batch")
+            processors.index("memory_limiter"),
+            processors.index("transform/redact"),
         )
         redact = relay["processors"]["transform/redact"]
         self.assertEqual(redact["error_mode"], "propagate")
@@ -7935,7 +7967,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 {
                     "context": "log",
                     "statements": [
-                        r'''replace_pattern(log.body, "hc-ping\\.com/[^\\s\"'\\\\]+", "hc-ping.com/[redacted]")'''
+                        r'''replace_pattern(log.body, "(?i)(^|[^A-Za-z0-9.-])hc-ping\\.com(?::[0-9]+)?(?:/|\\\\/)(?:[^\\s\"'\\\\]|\\\\/)+", "$${1}hc-ping.com/[redacted]")'''
                     ],
                 }
             ],
@@ -7957,7 +7989,10 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             exporter["endpoint"],
             "http://loki.monitoring.svc.cluster.local:3100/otlp",
         )
-        self.assertEqual(exporter["sending_queue"], {"storage": "file_storage"})
+        self.assertEqual(
+            exporter["sending_queue"],
+            {"storage": "file_storage", "block_on_overflow": True},
+        )
         self.assertEqual(
             exporter["retry_on_failure"], {"max_elapsed_time": "0s"}
         )
@@ -8071,6 +8106,119 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 }
             ],
         )
+
+    def test_log_collector_health_probes_use_local_health_check_not_policy_ports(
+        self,
+    ) -> None:
+        documents = self.render_application_chart("log-collector")
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        relay = yaml.safe_load(
+            by_kind_name[("ConfigMap", "log-collector-agent")]["data"]["relay"]
+        )
+        self.assertEqual(
+            relay["extensions"]["health_check"],
+            {"endpoint": "${env:MY_POD_IP}:13133"},
+        )
+        daemonset = by_kind_name[("DaemonSet", "log-collector-agent")]
+        collector = next(
+            container
+            for container in daemonset["spec"]["template"]["spec"]["containers"]
+            if container["name"] == "opentelemetry-collector"
+        )
+        expected_probe = {"httpGet": {"path": "/", "port": 13133}}
+        self.assertEqual(collector["livenessProbe"], expected_probe)
+        self.assertEqual(collector["readinessProbe"], expected_probe)
+        self.assertEqual(
+            collector["ports"],
+            [{"name": "metrics", "containerPort": 8888, "protocol": "TCP"}],
+        )
+        component_documents = self.render_component("components/log-collector")
+        policy = next(
+            document
+            for document in component_documents
+            if document["kind"] == "CiliumNetworkPolicy"
+            and document["metadata"]["name"]
+            == "allow-prometheus-to-log-collector"
+        )
+        policy_ports = [
+            port
+            for rule in policy["spec"]["ingress"]
+            for to_ports in rule.get("toPorts", [])
+            for port in to_ports["ports"]
+        ]
+        self.assertEqual(policy_ports, [{"port": "8888", "protocol": "TCP"}])
+        self.assertEqual(
+            [
+                rule["fromEndpoints"][0]["matchLabels"]
+                for rule in policy["spec"]["ingress"]
+            ],
+            [
+                {
+                    "k8s:io.kubernetes.pod.namespace": "monitoring",
+                    "app.kubernetes.io/name": "prometheus",
+                    "operator.prometheus.io/name": "monitoring-prometheus",
+                }
+            ],
+        )
+
+    def test_log_collector_redaction_pattern_rewrites_hc_ping_addresses(self) -> None:
+        application = yaml.safe_load(
+            (ROOT / "clusters/homelab/applications/log-collector.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        chart = next(
+            source for source in application["spec"]["sources"] if "chart" in source
+        )
+        values = yaml.safe_load(chart["helm"]["values"])
+        statement = values["config"]["processors"]["transform/redact"][
+            "log_statements"
+        ][0]["statements"][0]
+        match = re.fullmatch(
+            r'replace_pattern\(log\.body, "((?:[^"\\]|\\.)*)", '
+            r'"((?:[^"\\]|\\.)*)"\)',
+            statement,
+        )
+        self.assertIsNotNone(match, statement)
+        assert match is not None
+        pattern = json.loads(f'"{match.group(1)}"')
+        replacement = json.loads(f'"{match.group(2)}"').replace("$$", "$")
+        python_replacement = replacement.replace("${1}", r"\g<1>")
+        cases = {
+            "prefix https://hc-ping.com/dummy-path-1 suffix": (
+                "prefix https://hc-ping.com/[redacted] suffix"
+            ),
+            "https://HC-PING.COM/Dummy-Path-2": (
+                "https://hc-ping.com/[redacted]"
+            ),
+            "http://hc-ping.com:8080/dummy-3": "http://hc-ping.com/[redacted]",
+            "HC-PING.COM:8443/UP-Path-4": "hc-ping.com/[redacted]",
+            '{"url":"https:\\/\\/hc-ping.com\\/dummy-5"}': (
+                '{"url":"https:\\/\\/hc-ping.com/[redacted]"}'
+            ),
+            '{"url":"https:\\/\\/hc-ping.com:443\\/dummy-6\\/more"}': (
+                '{"url":"https:\\/\\/hc-ping.com/[redacted]"}'
+            ),
+            "not-hc-ping.com/dummy-7": "not-hc-ping.com/dummy-7",
+            "hc-ping.com.evil/dummy-8": "hc-ping.com.evil/dummy-8",
+            "xhc-ping.com/dummy-9": "xhc-ping.com/dummy-9",
+            (
+                "two https://hc-ping.com/dummy-a and "
+                "https://hc-ping.com/dummy-b done"
+            ): (
+                "two https://hc-ping.com/[redacted] and "
+                "https://hc-ping.com/[redacted] done"
+            ),
+        }
+        for original, expected in cases.items():
+            self.assertEqual(
+                re.sub(pattern, python_replacement, original),
+                expected,
+                original,
+            )
 
     def test_log_collector_events_role_declares_exact_rights(self) -> None:
         documents = self.render_component("components/log-collector")
