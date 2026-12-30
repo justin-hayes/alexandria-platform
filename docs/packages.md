@@ -572,7 +572,10 @@ and `fullnameOverride` `loki`, destination `monitoring` and the local
 days (`retention_period: 720h`) with compactor retention enabled and deleting
 from filesystem storage. Its schema configuration starts at `2020-01-01` and
 `limits_config` sets `reject_old_samples: false`, so pre-cutover and delayed
-logs within the retention period are accepted and have a schema store. Logs
+logs within the retention period are accepted and have a schema store.
+`ingester` sets `max_chunk_age: 48h`: Loki refuses a line older than half of that
+behind the newest line of its stream, and the collectors drop refused lines, so
+logs delayed by up to 24 hours are kept. Logs
 are filesystem storage, not backed up, and lost
 with the Node, like metrics (`alexandria-infra` ADR 0016 §3); `local-path` does
 not enforce the claim size and Loki has no size limit, so the retention period
