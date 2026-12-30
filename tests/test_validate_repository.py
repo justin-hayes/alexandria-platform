@@ -7514,6 +7514,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                             }
                         ]
                     },
+                    "ingester": {"max_chunk_age": "48h"},
                     "limits_config": {
                         "retention_period": "720h",
                         "allow_structured_metadata": True,
@@ -7657,6 +7658,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertIs(config["limits_config"]["allow_structured_metadata"], True)
         self.assertIs(config["limits_config"]["volume_enabled"], True)
         self.assertIs(config["limits_config"]["reject_old_samples"], False)
+        self.assertEqual(config["ingester"]["max_chunk_age"], "48h")
         self.assertIs(config["compactor"]["retention_enabled"], True)
         self.assertEqual(
             config["compactor"]["delete_request_store"],
