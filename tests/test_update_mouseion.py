@@ -1,4 +1,5 @@
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -18,6 +19,14 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/update_mouseion.py"
 VALIDATOR = ROOT / "scripts/validate_repository.py"
+
+
+def load_updater():
+    spec = importlib.util.spec_from_file_location("update_mouseion", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 RELEASE_PATH = "workloads/mouseion/release.yaml"
 APPLICATION_PATH = "clusters/homelab/applications/mouseion.yaml"
 CATALOG_PATH = "validation/catalog.json"
@@ -426,7 +435,9 @@ class UpdateMouseionTests(unittest.TestCase):
         self.assert_migration_contract(
             metadata, candidate.version, "e" * 40, "adds migrations"
         )
+        self.assertTrue(metadata["branch_changed"])
         head = self.head(repo)
+        self.assertEqual(metadata["branch_commit"], head)
         branch = self.git(repo, "branch", "--show-current").stdout.decode().strip()
         self.assertEqual(branch, "automation/mouseion")
         message = self.git(repo, "log", "-1", "--format=%s").stdout.decode().strip()
@@ -579,6 +590,9 @@ class UpdateMouseionTests(unittest.TestCase):
                 "0.0.0-main.x.1",
                 "0.0.0-main.11.1.1",
                 "0.0.0-main.",
+                "0.0.0-main.011.1",
+                "0.0.0-main.1.01",
+                "0.0.0-main.00.1",
             ]
         )
         repo, _ = self.make_repo(pinned)
@@ -617,8 +631,15 @@ class UpdateMouseionTests(unittest.TestCase):
             annotations=main_annotations("2" * 40, "1", "v0.51.3"),
         )
         registry.add(pinned)
-        registry.add(candidate)
         registry.tags.extend(["0.0.0-main.1.1", "0.0.0-main.2.1"])
+        registry.add(candidate)
+        self.assertEqual(registry.tags[-1], candidate.version)
+        self.assertGreater(
+            registry.tags.index(candidate.version), registry.page_size - 1
+        )
+        self.assertEqual(
+            len(registry.tags) // registry.page_size, 2
+        )
         repo, _ = self.make_repo(pinned)
         _, metadata = self.run_updater(repo, registry)
         self.assertIsNotNone(metadata)
@@ -626,7 +647,7 @@ class UpdateMouseionTests(unittest.TestCase):
         tag_requests = [
             path for path, _ in registry.requests if "/tags/list" in path
         ]
-        self.assertGreaterEqual(len(tag_requests), 2)
+        self.assertEqual(len(tag_requests), 2)
         self.assertTrue(any("last=" in path for path in tag_requests))
 
     def test_missing_or_malformed_digest_fails_without_changes(self) -> None:
@@ -825,7 +846,9 @@ class UpdateMouseionTests(unittest.TestCase):
             "automation/mouseion",
         )
         _, third = self.run_updater(repo, registry)
-        self.assertIsNone(third)
+        self.assertIsNotNone(third)
+        self.assertFalse(third["branch_changed"])
+        self.assertEqual(third["branch_commit"], rebuilt)
         self.assertEqual(self.head(repo), rebuilt)
 
     def test_branch_with_a_foreign_commit_is_rebuilt(self) -> None:
@@ -849,12 +872,231 @@ class UpdateMouseionTests(unittest.TestCase):
         foreign = self.head(repo)
         _, second = self.run_updater(repo, registry)
         self.assertIsNotNone(second)
+        self.assertTrue(second["branch_changed"])
+        self.assertEqual(second["branch_commit"], self.head(repo))
         self.assertNotEqual(self.head(repo), foreign)
         message = self.git(repo, "log", "-1", "--format=%s").stdout.decode().strip()
         self.assertEqual(message, second["title"])
         self.assertEqual(
             self.git(repo, "rev-parse", "HEAD^").stdout.decode().strip(), main_sha
         )
+
+    def test_branch_with_an_extra_file_is_rebuilt(self) -> None:
+        registry = self.registry()
+        pinned = make_chart(
+            "0.0.0-main.1.1",
+            annotations=main_annotations("1" * 40, "1", "v0.51.3"),
+        )
+        candidate = make_chart(
+            "0.0.0-main.2.1",
+            web_digest=digest("c"),
+            nlp_digest=digest("d"),
+            annotations=main_annotations("2" * 40, "1", "v0.51.3"),
+        )
+        registry.add(pinned)
+        registry.add(candidate)
+        repo, main_sha = self.make_repo(pinned)
+        _, first = self.run_updater(repo, registry)
+        self.assertIsNotNone(first)
+        extra = repo / "docs" / "extra.md"
+        extra.parent.mkdir(parents=True, exist_ok=True)
+        extra.write_text("not a pin file\n", encoding="utf-8")
+        self.git(repo, "add", "docs/extra.md")
+        self.git(repo, "commit", "--amend", "-q", "--no-edit")
+        foreign = self.head(repo)
+        _, second = self.run_updater(repo, registry)
+        self.assertIsNotNone(second)
+        self.assertTrue(second["branch_changed"])
+        self.assertNotEqual(self.head(repo), foreign)
+        self.assertFalse(extra.exists())
+        self.assertNotEqual(
+            self.git(
+                repo,
+                "cat-file",
+                "-e",
+                f"{self.head(repo)}:docs/extra.md",
+                check=False,
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            self.git(repo, "rev-parse", "HEAD^").stdout.decode().strip(), main_sha
+        )
+        self.assertEqual(
+            self.git(repo, "log", "-1", "--format=%s").stdout.decode().strip(),
+            second["title"],
+        )
+
+    def test_branch_with_a_changed_workflow_is_rebuilt(self) -> None:
+        registry = self.registry()
+        pinned = make_chart(
+            "0.0.0-main.1.1",
+            annotations=main_annotations("1" * 40, "1", "v0.51.3"),
+        )
+        candidate = make_chart(
+            "0.0.0-main.2.1",
+            web_digest=digest("c"),
+            nlp_digest=digest("d"),
+            annotations=main_annotations("2" * 40, "1", "v0.51.3"),
+        )
+        registry.add(pinned)
+        registry.add(candidate)
+        repo, _ = self.make_repo(pinned)
+        workflow_path = ".github/workflows/validate.yml"
+        workflow = repo / workflow_path
+        workflow.parent.mkdir(parents=True, exist_ok=True)
+        workflow.write_text("name: Validate platform desired state\non: push\n", encoding="utf-8")
+        self.git(repo, "add", workflow_path)
+        self.git(repo, "commit", "-q", "-m", "ci: add validate workflow")
+        main_sha = self.head(repo)
+        _, first = self.run_updater(repo, registry)
+        self.assertIsNotNone(first)
+        self.git(repo, "checkout", "-q", "automation/mouseion")
+        workflow.write_text("name: Tampered\non: push\n", encoding="utf-8")
+        self.git(repo, "add", workflow_path)
+        self.git(repo, "commit", "--amend", "-q", "--no-edit")
+        foreign = self.head(repo)
+        _, second = self.run_updater(repo, registry)
+        self.assertIsNotNone(second)
+        self.assertTrue(second["branch_changed"])
+        self.assertNotEqual(self.head(repo), foreign)
+        expected_workflow = self.git(
+            repo, "show", f"{main_sha}:{workflow_path}"
+        ).stdout.decode()
+        self.assertEqual(workflow.read_text(encoding="utf-8"), expected_workflow)
+        self.assertEqual(
+            self.git(repo, "rev-parse", "HEAD^").stdout.decode().strip(), main_sha
+        )
+
+    def test_branch_already_prepared_reports_no_branch_change(self) -> None:
+        registry = self.registry()
+        pinned = make_chart(
+            "0.0.0-main.1.1",
+            annotations=main_annotations("1" * 40, "1", "v0.51.3"),
+        )
+        candidate = make_chart(
+            "0.0.0-main.2.1",
+            web_digest=digest("c"),
+            nlp_digest=digest("d"),
+            annotations=main_annotations("2" * 40, "1", "v0.51.3"),
+        )
+        registry.add(pinned)
+        registry.add(candidate)
+        repo, _ = self.make_repo(pinned)
+        _, first = self.run_updater(repo, registry)
+        self.assertIsNotNone(first)
+        branch_commit = self.head(repo)
+        _, second = self.run_updater(repo, registry)
+        self.assertIsNotNone(second)
+        self.assertFalse(second["branch_changed"])
+        self.assertEqual(second["branch_commit"], branch_commit)
+        self.assertEqual(self.head(repo), branch_commit)
+        self.assertEqual(second["title"], first["title"])
+        self.assertEqual(second["body"], first["body"])
+        self.assert_migration_contract(
+            second, candidate.version, "2" * 40, "no migrations"
+        )
+
+    def test_reordered_application_and_catalog_keys_keep_other_bytes(self) -> None:
+        registry = self.registry()
+        pinned = make_chart(
+            "0.0.0-main.1.1",
+            annotations=main_annotations("1" * 40, "1", "v0.51.3"),
+        )
+        candidate = make_chart(
+            "0.0.0-main.2.1",
+            web_digest=digest("c"),
+            nlp_digest=digest("d"),
+            annotations=main_annotations("2" * 40, "1", "v0.51.3"),
+        )
+        registry.add(pinned)
+        registry.add(candidate)
+        repo, _ = self.make_repo(pinned)
+        application_text = f"""# Chart source keys may be in any order.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: mouseion
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=confirm
+spec:
+  sources:
+    - ref: values
+      path: workloads/mouseion
+      targetRevision: main
+      repoURL: https://github.com/justin-hayes/alexandria-platform.git
+      # The local source stays untouched.
+    - path: .
+      targetRevision: "{pinned.version}"
+      repoURL: oci://ghcr.io/justin-hayes/mouseion/chart
+      helm:
+        valueFiles:
+          - $values/workloads/mouseion/values.yaml
+        releaseName: mouseion
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: mouseion
+"""
+        catalog = json.loads((repo / CATALOG_PATH).read_text(encoding="utf-8"))
+        applications = catalog["applications"]
+        index = next(
+            index
+            for index, entry in enumerate(applications)
+            if entry.get("name") == "mouseion"
+        )
+        entry = applications.pop(index)
+        chart = entry.pop("chart")
+        reordered = {"chart": {"version": chart["version"], "path": chart["path"], "repoURL": chart["repoURL"]}}
+        for key in reversed(list(entry)):
+            reordered[key] = entry[key]
+        reordered["name"] = "mouseion"
+        applications.append(reordered)
+        catalog_text = json.dumps(catalog, indent="\t") + "\n"
+        (repo / APPLICATION_PATH).write_text(application_text, encoding="utf-8")
+        (repo / CATALOG_PATH).write_text(catalog_text, encoding="utf-8")
+        self.git(repo, "add", APPLICATION_PATH, CATALOG_PATH)
+        self.git(repo, "commit", "-q", "-m", "chore: reorder configuration keys")
+        main_sha = self.head(repo)
+        _, metadata = self.run_updater(repo, registry)
+        self.assertIsNotNone(metadata)
+        self.assertEqual(metadata["version"], candidate.version)
+        expected_application = self.replace_once(
+            application_text,
+            f'targetRevision: "{pinned.version}"',
+            f'targetRevision: "{candidate.version}"',
+        )
+        self.assertEqual(
+            (repo / APPLICATION_PATH).read_text(encoding="utf-8"),
+            expected_application,
+        )
+        expected_catalog = self.replace_once(
+            catalog_text,
+            f'"version": "{pinned.version}"',
+            f'"version": "{candidate.version}"',
+        )
+        self.assertEqual(
+            (repo / CATALOG_PATH).read_text(encoding="utf-8"), expected_catalog
+        )
+        self.assertIn(
+            "targetRevision: main",
+            (repo / APPLICATION_PATH).read_text(encoding="utf-8"),
+        )
+        self.assertEqual(
+            self.git(repo, "rev-parse", "HEAD^").stdout.decode().strip(), main_sha
+        )
+        result = subprocess.run(
+            [sys.executable, str(VALIDATOR), "updater-diff", "main"],
+            cwd=repo,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, "")
 
     def test_updater_diff_accepts_the_script_output(self) -> None:
         registry = self.registry()
@@ -885,6 +1127,198 @@ class UpdateMouseionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertEqual(result.stderr, "")
+
+
+class SelectionDecisionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.updater = load_updater()
+
+    @staticmethod
+    def pull_request(
+        number: int,
+        *,
+        owner: str = "justin-hayes",
+        repository: str = "alexandria-platform",
+        branch: str = "automation/mouseion",
+        sha: str = "a" * 40,
+    ) -> dict:
+        return {
+            "number": number,
+            "headRefName": branch,
+            "headRefOid": sha,
+            "headRepositoryOwner": {"login": owner},
+            "headRepository": {"name": repository},
+        }
+
+    def select(self, pull_requests, sha: str = "a" * 40) -> int | None:
+        return self.updater.select_open_pr(
+            pull_requests,
+            "justin-hayes",
+            "alexandria-platform",
+            "automation/mouseion",
+            sha,
+        )
+
+    def test_selects_the_one_matching_repository_branch_and_head(self) -> None:
+        sha = "a" * 40
+        own = self.pull_request(12, sha=sha)
+        self.assertEqual(
+            self.select(
+                [
+                    self.pull_request(13, owner="someone", sha=sha),
+                    self.pull_request(14, branch="feature", sha=sha),
+                    self.pull_request(15, sha=sha, owner="someone"),
+                    own,
+                ],
+                sha,
+            ),
+            12,
+        )
+
+    def test_same_named_fork_pr_is_ignored(self) -> None:
+        self.assertIsNone(
+            self.select([self.pull_request(13, owner="someone")])
+        )
+        self.assertIsNone(
+            self.select(
+                [self.pull_request(14, repository="alexandria-platform-mirror")]
+            )
+        )
+        self.assertIsNone(self.select([]))
+
+    def test_own_pr_with_a_stale_head_fails_safely(self) -> None:
+        with self.assertRaises(self.updater.UpdateError):
+            self.select([self.pull_request(12, sha="b" * 40)])
+
+    def test_multiple_matching_own_prs_fail_safely(self) -> None:
+        with self.assertRaises(self.updater.UpdateError):
+            self.select([self.pull_request(12), self.pull_request(13)])
+
+    def test_validate_dispatch_is_needed_only_without_a_run_for_head(self) -> None:
+        sha = "a" * 40
+        self.assertTrue(self.updater.validate_dispatch_needed([], sha))
+        self.assertFalse(
+            self.updater.validate_dispatch_needed([{"headSha": sha}], sha)
+        )
+        self.assertFalse(
+            self.updater.validate_dispatch_needed(
+                [{"headSha": sha, "conclusion": "failure"}], sha
+            )
+        )
+        self.assertTrue(
+            self.updater.validate_dispatch_needed(
+                [{"headSha": "b" * 40}], sha
+            )
+        )
+
+    def test_cli_selection_and_dispatch_modes(self) -> None:
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory() as temp:
+            prs = Path(temp) / "prs.json"
+            prs.write_text(
+                json.dumps(
+                    [
+                        self.pull_request(13, owner="someone", sha=sha),
+                        self.pull_request(12, sha=sha),
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--select-pr",
+                    str(prs),
+                    "--work-branch",
+                    "automation/mouseion",
+                    "--head-sha",
+                    sha,
+                    "--pr-repository",
+                    "justin-hayes/alexandria-platform",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "12\n")
+            prs.write_text(
+                json.dumps([self.pull_request(13, owner="someone", sha=sha)]),
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--select-pr",
+                    str(prs),
+                    "--head-sha",
+                    sha,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "")
+            prs.write_text(
+                json.dumps([self.pull_request(12, sha="b" * 40)]),
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--select-pr",
+                    str(prs),
+                    "--head-sha",
+                    sha,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            runs = Path(temp) / "runs.json"
+            runs.write_text(json.dumps([{"headSha": "b" * 40}]), encoding="utf-8")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--needs-dispatch",
+                    str(runs),
+                    "--head-sha",
+                    sha,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "dispatch\n")
+            runs.write_text(json.dumps([{"headSha": sha}]), encoding="utf-8")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--needs-dispatch",
+                    str(runs),
+                    "--head-sha",
+                    sha,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "skip\n")
 
 
 if __name__ == "__main__":

@@ -14,8 +14,11 @@ rewrites only the six pin values in the three allowed files:
 
 If the build is newer than the pinned one, it prepares the
 ``automation/mouseion`` branch with one commit and prints a JSON metadata
-object to stdout; otherwise it prints nothing and changes nothing.  A missing
-or malformed digest fails the run before anything is changed.
+object to stdout; otherwise it prints nothing and changes nothing.  The
+metadata includes whether the branch changed and its commit so the workflow
+can reconcile the pull request, validation dispatch and auto-merge on every
+run, even when the branch already matches.  A missing or malformed digest
+fails the run before anything is changed.
 
 Options and environment overrides (command-line options win):
   --repo-root            MOUSEION_REPO_ROOT            git repo to update
@@ -26,7 +29,9 @@ Options and environment overrides (command-line options win):
 ``--registry-base`` replaces the https origin of the chart repository and is
 used by the local fake-registry tests.  ``--registry-repository`` defaults to
 ``oci://ghcr.io/justin-hayes/mouseion/chart`` and ``--work-branch`` to
-``automation/mouseion``.
+``automation/mouseion``.  The ``--select-pr`` and ``--needs-dispatch`` modes
+apply the workflow's safe PR selection and validation dispatch decisions to
+json files from ``gh``.
 """
 
 from __future__ import annotations
@@ -40,8 +45,10 @@ import re
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.parse
 from dataclasses import dataclass
+from json.decoder import scanstring
 from pathlib import Path
 
 import yaml
@@ -59,10 +66,11 @@ from render_sources import (  # noqa: E402
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REPOSITORY = "oci://ghcr.io/justin-hayes/mouseion/chart"
 DEFAULT_WORK_BRANCH = "automation/mouseion"
+DEFAULT_PR_REPOSITORY = "justin-hayes/alexandria-platform"
 RELEASE_PATH = "workloads/mouseion/release.yaml"
 APPLICATION_PATH = "clusters/homelab/applications/mouseion.yaml"
 CATALOG_PATH = "validation/catalog.json"
-MAIN_BUILD = re.compile(r"^0\.0\.0-main\.([0-9]+)\.([0-9]+)$")
+MAIN_BUILD = re.compile(r"^0\.0\.0-main\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 SHA256_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 COMMIT_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 ANNOTATION_COMMIT = "io.github.justin-hayes.mouseion/commit"
@@ -83,9 +91,20 @@ class Pins:
     nlp_digest: str
 
 
-def _run_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+def _run_git(
+    repo: Path,
+    *args: str,
+    check: bool = True,
+    env: dict[str, str] | None = None,
+    input: bytes | None = None,
+) -> subprocess.CompletedProcess[bytes]:
     result = subprocess.run(
-        ["git", *args], cwd=repo, capture_output=True, check=False
+        ["git", *args],
+        cwd=repo,
+        env=env,
+        input=input,
+        capture_output=True,
+        check=False,
     )
     if check and result.returncode != 0:
         detail = result.stderr.decode("utf-8", "replace").strip()
@@ -472,116 +491,307 @@ def _rewrite_release(
     return "".join(output)
 
 
+def _yaml_mapping_fields(node, description: str) -> dict[str, yaml.Node]:
+    if not isinstance(node, yaml.MappingNode):
+        raise UpdateError(f"{description} must be a mapping")
+    fields: dict[str, yaml.Node] = {}
+    for key_node, value_node in node.value:
+        if not isinstance(key_node, yaml.ScalarNode):
+            raise UpdateError(f"{description} has a non-scalar key")
+        if key_node.value in fields:
+            raise UpdateError(f"{description} repeats key {key_node.value!r}")
+        fields[key_node.value] = value_node
+    return fields
+
+
+def _replace_yaml_scalar(
+    text: str,
+    node: yaml.ScalarNode,
+    label: str,
+    old_value: str,
+    new_value: str,
+) -> str:
+    start = node.start_mark.index
+    end = node.end_mark.index
+    if start < 0 or end > len(text) or start > end:
+        raise UpdateError(f"{label} has invalid source positions")
+    raw = text[start:end]
+    if raw == old_value:
+        replacement = new_value
+    elif (
+        node.style in ('"', "'")
+        and len(raw) >= 2
+        and raw[0] == raw[-1] == node.style
+        and raw[1:-1] == old_value
+    ):
+        replacement = raw[0] + new_value + raw[-1]
+    else:
+        raise UpdateError(f"{label} is {node.value!r}, expected {old_value!r}")
+    return text[:start] + replacement + text[end:]
+
+
 def _rewrite_application(
     text: str,
     chart_repository: str,
     old_version: str,
     new_version: str,
 ) -> str:
-    lines = text.splitlines(keepends=True)
-    output: list[str] = []
-    in_chart_source = False
-    source_indent = 0
-    chart_sources = 0
-    source_targets = 0
-    replacement_count = 0
-    for raw in lines:
-        body, ending = _split_line(raw)
-        stripped = body.strip()
-        if not stripped or stripped.startswith("#"):
-            output.append(raw)
+    try:
+        documents = [
+            document
+            for document in yaml.compose_all(text, Loader=yaml.SafeLoader)
+            if document is not None
+        ]
+    except yaml.YAMLError as error:
+        raise UpdateError(f"invalid Application YAML: {error}") from error
+    if len(documents) != 1:
+        raise UpdateError("Application must contain exactly one YAML document")
+    root = _yaml_mapping_fields(documents[0], "Application")
+    spec = root.get("spec")
+    if spec is None:
+        raise UpdateError("Application has no spec")
+    sources = _yaml_mapping_fields(spec, "Application spec").get("sources")
+    if not isinstance(sources, yaml.SequenceNode):
+        raise UpdateError("Application sources must be a list")
+    chart_revisions: list[yaml.Node] = []
+    for source in sources.value:
+        fields = _yaml_mapping_fields(source, "Application source")
+        repository = fields.get("repoURL")
+        if not isinstance(repository, yaml.ScalarNode):
             continue
-        indent = len(body) - len(body.lstrip(" "))
-        if in_chart_source:
-            if indent <= source_indent:
-                if source_targets != 1:
-                    raise UpdateError(
-                        "chart source targetRevision must appear exactly once"
-                    )
-                in_chart_source = False
-                source_targets = 0
-            else:
-                if re.match(r"^\s*targetRevision:", body):
-                    body = _rewrite_scalar_line(
-                        body, "targetRevision", old_version, new_version
-                    )
-                    source_targets += 1
-                    replacement_count += 1
-                output.append(body + ending)
-                continue
-        source_match = re.match(
-            r"^(\s*)-\s+repoURL:\s*(['\"]?)([^'\"\s#]+)\2(?:\s*(?:#.*)?)?$",
-            body,
+        if repository.value != chart_repository:
+            continue
+        revision = fields.get("targetRevision")
+        if revision is None:
+            raise UpdateError("chart source targetRevision is missing")
+        if not isinstance(revision, yaml.ScalarNode):
+            raise UpdateError("chart source targetRevision must be a scalar")
+        chart_revisions.append(revision)
+    if len(chart_revisions) > 1:
+        raise UpdateError("Application has more than one chart source")
+    if not chart_revisions:
+        raise UpdateError("Application chart source was not found")
+    return _replace_yaml_scalar(
+        text, chart_revisions[0], "targetRevision", old_version, new_version
+    )
+
+
+class _JsonLocator:
+    """Find a JSON scalar's source span without reformatting the document."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.length = len(text)
+
+    def _skip_ws(self, index: int) -> int:
+        while index < self.length and self.text[index] in " \t\r\n":
+            index += 1
+        return index
+
+    def _string(self, index: int) -> tuple[str, int]:
+        if index >= self.length or self.text[index] != '"':
+            raise UpdateError("validation/catalog.json is malformed")
+        try:
+            value, end = scanstring(self.text, index + 1)
+        except ValueError as error:
+            raise UpdateError("validation/catalog.json is malformed") from error
+        return value, end
+
+    def value(self, index: int):
+        index = self._skip_ws(index)
+        if index >= self.length:
+            raise UpdateError("validation/catalog.json is malformed")
+        char = self.text[index]
+        if char == '"':
+            value, end = self._string(index)
+            return ("string", value, index, end), end
+        if char == "{":
+            return self._object(index)
+        if char == "[":
+            return self._array(index)
+        match = re.match(
+            r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null",
+            self.text[index:],
         )
-        if source_match is not None:
-            indent_text, _, repository = source_match.groups()
-            if repository == chart_repository:
-                chart_sources += 1
-                if chart_sources > 1:
-                    raise UpdateError("Application has more than one chart source")
-                in_chart_source = True
-                source_indent = len(indent_text)
-                source_targets = 0
-        output.append(body + ending)
-    if in_chart_source:
-        if source_targets != 1:
-            raise UpdateError("chart source targetRevision must appear exactly once")
-    if chart_sources != 1 or replacement_count != 1:
-        raise UpdateError("Application chart source targetRevision was not rewritten")
-    return "".join(output)
+        if match is None:
+            raise UpdateError("validation/catalog.json is malformed")
+        end = index + match.end()
+        return ("literal", match.group(0), index, end), end
+
+    def _object(self, index: int):
+        start = index
+        if index >= self.length or self.text[index] != "{":
+            raise UpdateError("validation/catalog.json is malformed")
+        index = self._skip_ws(index + 1)
+        entries = {}
+        if index < self.length and self.text[index] == "}":
+            return ("object", entries, start, index + 1), index + 1
+        while True:
+            index = self._skip_ws(index)
+            key, index = self._string(index)
+            index = self._skip_ws(index)
+            if index >= self.length or self.text[index] != ":":
+                raise UpdateError("validation/catalog.json is malformed")
+            value, index = self.value(index + 1)
+            if key in entries:
+                raise UpdateError(
+                    f"validation/catalog.json repeats key {key!r}"
+                )
+            entries[key] = value
+            index = self._skip_ws(index)
+            if index < self.length and self.text[index] == ",":
+                index = self._skip_ws(index + 1)
+                continue
+            if index < self.length and self.text[index] == "}":
+                return ("object", entries, start, index + 1), index + 1
+            raise UpdateError("validation/catalog.json is malformed")
+
+    def _array(self, index: int):
+        start = index
+        if index >= self.length or self.text[index] != "[":
+            raise UpdateError("validation/catalog.json is malformed")
+        index = self._skip_ws(index + 1)
+        items = []
+        if index < self.length and self.text[index] == "]":
+            return ("array", items, start, index + 1), index + 1
+        while True:
+            value, index = self.value(index)
+            items.append(value)
+            index = self._skip_ws(index)
+            if index < self.length and self.text[index] == ",":
+                index = self._skip_ws(index + 1)
+                continue
+            if index < self.length and self.text[index] == "]":
+                return ("array", items, start, index + 1), index + 1
+            raise UpdateError("validation/catalog.json is malformed")
+
+    def parse(self):
+        value, end = self.value(0)
+        if self._skip_ws(end) != self.length:
+            raise UpdateError("validation/catalog.json has trailing data")
+        return value
 
 
 def _rewrite_catalog(text: str, old_version: str, new_version: str) -> str:
     try:
-        catalog = json.loads(text)
+        expected = json.loads(text)
     except ValueError as error:
         raise UpdateError(f"invalid validation/catalog.json: {error}") from error
-    lines = text.splitlines(keepends=True)
-    name_lines = [
-        index
-        for index, line in enumerate(lines)
-        if re.search(r'"name"\s*:\s*"mouseion"', line)
-    ]
-    if len(name_lines) != 1:
-        raise UpdateError("validation/catalog.json must name mouseion once")
-    chart_line = None
-    for index in range(name_lines[0] + 1, len(lines)):
-        if re.search(r'"chart"\s*:\s*\{', lines[index]):
-            chart_line = index
-            break
-    if chart_line is None:
-        raise UpdateError("mouseion entry in validation/catalog.json has no chart")
-    replaced = False
-    for index in range(chart_line + 1, len(lines)):
-        body, ending = _split_line(lines[index])
-        match = re.match(
-            r'^(\s*"version":\s*)"([^"]*)"(\s*,?\s*(?:#.*)?)$', body
-        )
-        if match is None:
+    root = _JsonLocator(text).parse()
+    if root[0] != "object":
+        raise UpdateError("validation/catalog.json must be a JSON object")
+    applications = root[1].get("applications")
+    if applications is None or applications[0] != "array":
+        raise UpdateError("validation/catalog.json has no applications list")
+    mouseion_entries = []
+    for entry in applications[1]:
+        if entry[0] != "object":
             continue
-        prefix, value, suffix = match.groups()
-        if value != old_version:
-            raise UpdateError(
-                f"catalog mouseion chart.version is {value!r}, "
-                f"expected {old_version!r}"
-            )
-        lines[index] = prefix + json.dumps(new_version) + suffix + ending
-        replaced = True
-        break
-    if not replaced:
-        raise UpdateError("catalog mouseion chart.version was not found")
-    updated_text = "".join(lines)
+        name = entry[1].get("name")
+        if name is not None and name[0] == "string" and name[1] == "mouseion":
+            mouseion_entries.append(entry)
+    if len(mouseion_entries) != 1:
+        raise UpdateError("validation/catalog.json must name mouseion once")
+    chart = mouseion_entries[0][1].get("chart")
+    if chart is None or chart[0] != "object":
+        raise UpdateError("mouseion entry in validation/catalog.json has no chart")
+    version = chart[1].get("version")
+    if version is None or version[0] != "string":
+        raise UpdateError(
+            "mouseion entry in validation/catalog.json has no chart version"
+        )
+    value, start, end = version[1], version[2], version[3]
+    if value != old_version:
+        raise UpdateError(
+            f"catalog mouseion chart.version is {value!r}, "
+            f"expected {old_version!r}"
+        )
+    updated_text = text[:start] + json.dumps(new_version) + text[end:]
     try:
         updated = json.loads(updated_text)
     except ValueError as error:
-        raise UpdateError(f"rewritten validation/catalog.json is invalid: {error}") from error
-    expected = json.loads(text)
+        raise UpdateError(
+            f"rewritten validation/catalog.json is invalid: {error}"
+        ) from error
     for application in expected.get("applications", []):
         if isinstance(application, dict) and application.get("name") == "mouseion":
             application.get("chart", {})["version"] = new_version
     if updated != expected:
-        raise UpdateError("catalog rewrite changed more than the mouseion chart version")
+        raise UpdateError(
+            "catalog rewrite changed more than the mouseion chart version"
+        )
     return updated_text
+
+
+def _expected_tree(
+    repo: Path,
+    main_commit: str,
+    desired: dict[str, str],
+) -> str:
+    with tempfile.TemporaryDirectory() as temp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(temp) / "index")}
+        _run_git(repo, "read-tree", main_commit, env=env)
+        for path, content in desired.items():
+            listing = _run_git(repo, "ls-tree", main_commit, "--", path)
+            line = listing.stdout.decode("utf-8", "replace").strip()
+            if not line:
+                raise UpdateError(f"{path} is missing on main")
+            mode = line.split(" ", 1)[0]
+            blob = (
+                _run_git(
+                    repo,
+                    "hash-object",
+                    "-w",
+                    "--stdin",
+                    input=content.encode("utf-8"),
+                )
+                .stdout.decode()
+                .strip()
+            )
+            _run_git(
+                repo,
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                f"{mode},{blob},{path}",
+                env=env,
+            )
+        return _run_git(repo, "write-tree", env=env).stdout.decode().strip()
+
+
+def _branch_matches(
+    repo: Path,
+    branch_commit: str,
+    main_commit: str,
+    expected_tree: str,
+    commit_message: str,
+) -> bool:
+    tree = _run_git(
+        repo, "rev-parse", f"{branch_commit}^{{tree}}", check=False
+    )
+    if tree.returncode != 0 or tree.stdout.decode().strip() != expected_tree:
+        return False
+    ancestor = _run_git(
+        repo, "merge-base", "--is-ancestor", main_commit, branch_commit, check=False
+    )
+    if ancestor.returncode != 0:
+        return False
+    count = _run_git(
+        repo,
+        "rev-list",
+        "--count",
+        f"{main_commit}..{branch_commit}",
+        check=False,
+    )
+    subject = _run_git(
+        repo, "log", "-1", "--format=%s", branch_commit, check=False
+    )
+    return (
+        count.returncode == 0
+        and count.stdout.strip() == b"1"
+        and subject.returncode == 0
+        and subject.stdout.decode("utf-8", "replace").strip() == commit_message
+    )
 
 
 def _prepare_work_branch(
@@ -590,40 +800,19 @@ def _prepare_work_branch(
     main_commit: str,
     desired: dict[str, str],
     commit_message: str,
-) -> bool:
+) -> tuple[bool, str]:
+    expected_tree = _expected_tree(repo, main_commit, desired)
     branch_commit = _resolve_commit(
         repo, f"refs/remotes/origin/{work_branch}"
     ) or _resolve_commit(repo, f"refs/heads/{work_branch}")
-    if branch_commit is not None:
-        same_files = True
-        for path, content in desired.items():
-            shown = _run_git(repo, "show", f"{branch_commit}:{path}", check=False)
-            if shown.returncode != 0 or shown.stdout != content.encode("utf-8"):
-                same_files = False
-                break
-        if same_files:
-            ancestor = _run_git(
-                repo, "merge-base", "--is-ancestor", main_commit, branch_commit, check=False
-            )
-            if ancestor.returncode == 0:
-                count = _run_git(
-                    repo,
-                    "rev-list",
-                    "--count",
-                    f"{main_commit}..{branch_commit}",
-                    check=False,
-                )
-                subject = _run_git(
-                    repo, "log", "-1", "--format=%s", branch_commit, check=False
-                )
-                if (
-                    count.returncode == 0
-                    and count.stdout.strip() == b"1"
-                    and subject.returncode == 0
-                    and subject.stdout.decode("utf-8", "replace").strip()
-                    == commit_message
-                ):
-                    return False
+    if branch_commit is not None and _branch_matches(
+        repo,
+        branch_commit,
+        main_commit,
+        expected_tree,
+        commit_message,
+    ):
+        return False, branch_commit
     status = _run_git(repo, "status", "--porcelain")
     if status.stdout.strip():
         raise UpdateError("working tree has uncommitted changes")
@@ -634,7 +823,8 @@ def _prepare_work_branch(
         target.write_bytes(content.encode("utf-8"))
     _run_git(repo, "add", "--", *desired)
     _run_git(repo, "commit", "-q", "-m", commit_message)
-    return True
+    commit = _run_git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+    return True, commit
 
 
 def update(
@@ -684,11 +874,9 @@ def update(
         ),
     }
     title = f"build(mouseion): deploy {candidate}"
-    prepared = _prepare_work_branch(
+    branch_changed, branch_commit = _prepare_work_branch(
         repo_root, work_branch, main_commit, desired, title
     )
-    if not prepared:
-        return None
     body = (
         f"Deploys Mouseion main build {candidate}.\n\n"
         f"Mouseion commit: https://github.com/justin-hayes/mouseion/commit/{mouseion_commit}\n"
@@ -700,7 +888,62 @@ def update(
         "migration": migration,
         "title": title,
         "body": body,
+        "branch_changed": branch_changed,
+        "branch_commit": branch_commit,
     }
+
+
+def select_open_pr(
+    pull_requests: list,
+    repository_owner: str,
+    repository_name: str,
+    branch: str,
+    head_sha: str,
+) -> int | None:
+    """The one matching open PR from the base repository and branch head."""
+    if not isinstance(pull_requests, list):
+        raise UpdateError("pull request list is malformed")
+    own: list[dict] = []
+    for pull_request in pull_requests:
+        if not isinstance(pull_request, dict):
+            raise UpdateError("pull request list is malformed")
+        owner = pull_request.get("headRepositoryOwner")
+        owner_login = owner.get("login") if isinstance(owner, dict) else None
+        repository = pull_request.get("headRepository")
+        repository_label = (
+            repository.get("name") if isinstance(repository, dict) else None
+        )
+        if pull_request.get("headRefName") != branch:
+            continue
+        if owner_login != repository_owner or repository_label != repository_name:
+            continue
+        own.append(pull_request)
+    if not own:
+        return None
+    if len(own) > 1:
+        raise UpdateError(
+            "more than one open pull request from the Mouseion automation branch"
+        )
+    pull_request = own[0]
+    if pull_request.get("headRefOid") != head_sha:
+        raise UpdateError(
+            "open Mouseion update pull request head does not match the "
+            "automation branch"
+        )
+    number = pull_request.get("number")
+    if not isinstance(number, int) or isinstance(number, bool):
+        raise UpdateError("open Mouseion update pull request has no number")
+    return number
+
+
+def validate_dispatch_needed(runs: list, head_sha: str) -> bool:
+    """Whether no validate run exists yet for the branch head commit."""
+    if not isinstance(runs, list):
+        raise UpdateError("workflow run list is malformed")
+    for run in runs:
+        if isinstance(run, dict) and run.get("headSha") == head_sha:
+            return False
+    return True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -720,7 +963,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--registry-repository",
-        default=os.environ.get("MOUSEION_REGISTRY_REPOSITORY", DEFAULT_REPOSITORY),
+        default=os.environ.get(
+            "MOUSEION_REGISTRY_REPOSITORY", DEFAULT_REPOSITORY
+        ),
         help="chart OCI repository",
     )
     parser.add_argument(
@@ -728,8 +973,62 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("MOUSEION_REGISTRY_BASE") or None,
         help="registry URL override for tests",
     )
+    parser.add_argument(
+        "--head-sha",
+        help="branch head commit for --select-pr or --needs-dispatch",
+    )
+    parser.add_argument(
+        "--pr-repository",
+        default=DEFAULT_PR_REPOSITORY,
+        help="base repository owner/name (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--select-pr",
+        type=Path,
+        metavar="PRS_JSON",
+        help="filter a gh pr list JSON file and print the matching PR number",
+    )
+    parser.add_argument(
+        "--needs-dispatch",
+        type=Path,
+        metavar="RUNS_JSON",
+        help="print dispatch or skip from a gh run list JSON file",
+    )
     args = parser.parse_args(argv)
     try:
+        if args.select_pr is not None:
+            if not args.head_sha:
+                parser.error("--select-pr requires --head-sha")
+            owner, separator, name = args.pr_repository.partition("/")
+            if not separator or not owner or not name:
+                raise UpdateError(
+                    f"invalid PR repository {args.pr_repository!r}"
+                )
+            pull_requests = json.loads(
+                args.select_pr.read_text(encoding="utf-8")
+            )
+            number = select_open_pr(
+                pull_requests,
+                owner,
+                name,
+                args.work_branch,
+                args.head_sha,
+            )
+            if number is not None:
+                print(number)
+            return 0
+        if args.needs_dispatch is not None:
+            if not args.head_sha:
+                parser.error("--needs-dispatch requires --head-sha")
+            runs = json.loads(
+                args.needs_dispatch.read_text(encoding="utf-8")
+            )
+            print(
+                "dispatch"
+                if validate_dispatch_needed(runs, args.head_sha)
+                else "skip"
+            )
+            return 0
         metadata = update(
             args.repo_root.resolve(),
             args.work_branch,
