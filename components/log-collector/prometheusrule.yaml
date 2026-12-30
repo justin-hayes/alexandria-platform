@@ -12,17 +12,32 @@ spec:
         - alert: LogsNotArriving
           expr: |
             (
-              max by (node) (kube_node_info)
+              max by (node) (kube_node_info offset 2h)
               unless on (node)
               (
                 max by (node) (
                   (
-                    increase(otelcol_exporter_sent_log_records[2h]) > 0
-                  )
-                  * on (pod, namespace) group_left (node)
-                    max by (pod, namespace, node) (
-                      last_over_time(kube_pod_info[2h])
+                    (
+                      increase(otelcol_exporter_sent_log_records[2h]) > 0
                     )
+                    * on (pod, namespace) group_left (node)
+                      max by (pod, namespace, node) (
+                        last_over_time(kube_pod_info[2h])
+                      )
+                  )
+                  or
+                  (
+                    (
+                      otelcol_exporter_sent_log_records
+                      unless on (pod, namespace) (
+                        otelcol_exporter_sent_log_records offset 2h
+                      )
+                    )
+                    * on (pod, namespace) group_left (node)
+                      max by (pod, namespace, node) (
+                        last_over_time(kube_pod_info[2h])
+                      )
+                  )
                 )
               )
             )

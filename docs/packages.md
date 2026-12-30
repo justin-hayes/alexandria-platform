@@ -636,12 +636,16 @@ Node only, so it is an intended exception to the policy's only-Prometheus rule
 and no network policy allows it. It
 declares `PrometheusRule` `log-collector` in `monitoring-node`, in resource
 sync-wave `-1`, with one group `log-collector` and one rule `LogsNotArriving`
-(`severity: warning`, `for: 10m`): a Node in `kube_node_info` with no collector
-Pod whose `otelcol_exporter_sent_log_records` increased in the last 2 hours.
-It starts from the Node list, so it fires when a collector is gone and has no
-metrics, attributes collector Pod metrics to Nodes with `kube_pod_info` over
-the same 2-hour window so a removed collector waits the full 2 hours, and its
-annotations name the Node. The rule is tested with `promtool test rules` in the
+(`severity: warning`, `for: 10m`): a Node that existed 2 hours ago
+(`kube_node_info offset 2h`) with no collector Pod whose
+`otelcol_exporter_sent_log_records` increased in the last 2 hours. It starts
+from the Node list, so it fires when a collector is gone and has no metrics,
+attributes collector Pod metrics to Nodes with `kube_pod_info` over the same
+2-hour window so a removed collector waits the full 2 hours, and suppresses
+Nodes with a collector whose metrics series is younger than 2 hours, so a
+newly joined Node or newly scraped collector waits 2 hours of observation
+before it can alert; its annotations name the Node. The rule is tested with
+`promtool test rules` in the
 unit tests, and the pull-request check installs pinned Prometheus `promtool`
 3.17.0. The `log-collector` Application owns the chart resources, its
 PodMonitor, its events Role and RoleBinding, the PrometheusRule, the network
