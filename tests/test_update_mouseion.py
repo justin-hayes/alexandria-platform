@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -19,6 +20,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/update_mouseion.py"
 VALIDATOR = ROOT / "scripts/validate_repository.py"
+WORKFLOW = ROOT / ".github/workflows/update-mouseion.yml"
 
 
 def load_updater():
@@ -1195,24 +1197,7 @@ class SelectionDecisionTests(unittest.TestCase):
         with self.assertRaises(self.updater.UpdateError):
             self.select([self.pull_request(12), self.pull_request(13)])
 
-    def test_validate_dispatch_is_needed_only_without_a_run_for_head(self) -> None:
-        sha = "a" * 40
-        self.assertTrue(self.updater.validate_dispatch_needed([], sha))
-        self.assertFalse(
-            self.updater.validate_dispatch_needed([{"headSha": sha}], sha)
-        )
-        self.assertFalse(
-            self.updater.validate_dispatch_needed(
-                [{"headSha": sha, "conclusion": "failure"}], sha
-            )
-        )
-        self.assertTrue(
-            self.updater.validate_dispatch_needed(
-                [{"headSha": "b" * 40}], sha
-            )
-        )
-
-    def test_cli_selection_and_dispatch_modes(self) -> None:
+    def test_cli_selection_mode(self) -> None:
         sha = "a" * 40
         with tempfile.TemporaryDirectory() as temp:
             prs = Path(temp) / "prs.json"
@@ -1284,41 +1269,107 @@ class SelectionDecisionTests(unittest.TestCase):
                 timeout=30,
             )
             self.assertNotEqual(result.returncode, 0)
-            runs = Path(temp) / "runs.json"
-            runs.write_text(json.dumps([{"headSha": "b" * 40}]), encoding="utf-8")
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPT),
-                    "--needs-dispatch",
-                    str(runs),
-                    "--head-sha",
-                    sha,
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
+
+
+def workflow_problems(text: str) -> list[str]:
+    """Ways an updater workflow breaks alexandria-infra ADR 0017 §2."""
+    workflow = yaml.safe_load(text)
+    problems = []
+    if "permissions" not in workflow:
+        problems.append("GITHUB_TOKEN permissions are not set")
+    for scope in (workflow, *workflow["jobs"].values()):
+        permissions = scope.get("permissions", {})
+        if permissions == "write-all" or (
+            isinstance(permissions, dict) and "write" in permissions.values()
+        ):
+            problems.append("GITHUB_TOKEN has a write permission")
+    if re.search(r"gh workflow run|/dispatches|createWorkflowDispatch", text):
+        problems.append("dispatches a workflow")
+    for job in workflow["jobs"].values():
+        environment = job.get("environment")
+        if isinstance(environment, dict):
+            environment = environment.get("name")
+        if environment != "mouseion-updater":
+            problems.append("runs outside the environment mouseion-updater")
+    return problems
+
+
+class WorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = WORKFLOW.read_text(encoding="utf-8")
+        cls.steps = yaml.safe_load(cls.text)["jobs"]["update"]["steps"]
+
+    def test_workflow_keeps_the_updater_limits(self) -> None:
+        self.assertEqual(workflow_problems(self.text), [])
+
+    def test_each_broken_limit_is_reported(self) -> None:
+        permissions = "permissions:\n  contents: read\n"
+        job = "    runs-on: ubuntu-latest\n"
+        for old, new, problem in (
+            (permissions, "", "GITHUB_TOKEN permissions are not set"),
+            (
+                permissions,
+                permissions + "  actions: write\n",
+                "GITHUB_TOKEN has a write permission",
+            ),
+            (
+                permissions,
+                "permissions: write-all\n",
+                "GITHUB_TOKEN has a write permission",
+            ),
+            (
+                job,
+                job + "    permissions:\n      contents: write\n",
+                "GITHUB_TOKEN has a write permission",
+            ),
+            (
+                "gh auth setup-git\n",
+                "gh workflow run validate.yml\n",
+                "dispatches a workflow",
+            ),
+            (
+                "name: mouseion-updater\n",
+                "name: other\n",
+                "runs outside the environment mouseion-updater",
+            ),
+        ):
+            with self.subTest(new=new):
+                self.assertEqual(self.text.count(old), 1)
+                self.assertEqual(
+                    workflow_problems(self.text.replace(old, new)), [problem]
+                )
+
+    def test_only_the_app_token_writes(self) -> None:
+        checkout, app_token = (
+            next(s for s in self.steps if s.get("uses", "").startswith(action))
+            for action in ("actions/checkout@", "actions/create-github-app-token@")
+        )
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+        self.assertEqual(
+            {
+                key: value
+                for key, value in app_token["with"].items()
+                if key.startswith("permission-")
+            },
+            {
+                "permission-contents": "write",
+                "permission-pull-requests": "write",
+            },
+        )
+        writers = [
+            step
+            for step in self.steps
+            if re.search(r"git push|gh pr ", step.get("run", ""))
+        ]
+        self.assertEqual(len(writers), 2)
+        for step in writers:
+            self.assertEqual(
+                step["env"]["GH_TOKEN"],
+                "${{ steps.app-token.outputs.token }}",
             )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, "dispatch\n")
-            runs.write_text(json.dumps([{"headSha": sha}]), encoding="utf-8")
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPT),
-                    "--needs-dispatch",
-                    str(runs),
-                    "--head-sha",
-                    sha,
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, "skip\n")
+        self.assertNotIn("secrets.GITHUB_TOKEN", self.text)
+        self.assertNotIn("github.token", self.text)
 
 
 if __name__ == "__main__":

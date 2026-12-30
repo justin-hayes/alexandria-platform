@@ -438,10 +438,13 @@ including `follow` and the dictionary pin (`alexandria-infra` ADR 0017 §2). It
 keeps one open pull request from that branch to `main`, titled
 `build(mouseion): deploy <version>`, whose body links the Mouseion commit and
 states one migration line from the chart annotations (`alexandria-infra` ADR
-0017 §3), starts `validate` on the branch by dispatch once per head commit, and
-enables squash auto-merge. The workflow acts only on a pull request whose head
+0017 §3), and enables squash auto-merge. It pushes the branch and opens the pull
+request with a short-lived token of the GitHub App
+`alexandria-mouseion-updater`, whose key is in the environment
+`mouseion-updater`, so `validate` starts from the `pull_request` event and
+counts as the required check (`alexandria-infra` ADR 0017 §2). The workflow acts only on a pull request whose head
 is this repository's `automation/mouseion` branch at the branch head commit,
-reconciles the pull request, validation dispatch and auto-merge even when the
+reconciles the pull request and auto-merge even when the
 branch already matches without needing a push, and runs the updater check for
 branch `automation/mouseion` using the script from `main`. On `hold` the updater
 does nothing, and an open pull request it left falls behind `main` and cannot
