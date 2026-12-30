@@ -161,7 +161,7 @@
       "chart": {
         "repoURL": "oci://ghcr.io/justin-hayes/mouseion/chart",
         "path": ".",
-        "version": "2.1.1"
+        "version": "0.0.0-main.3.1"
       }
     },
     {
