@@ -522,12 +522,21 @@ class UpdateMouseionTests(unittest.TestCase):
         registry.add(older)
         repo, main_sha = self.make_repo(pinned)
         _, metadata = self.run_updater(repo, registry)
-        self.assertEqual(metadata, {"state": "ahead"})
+        self.assertEqual(metadata, {"state": "current"})
         self.assertEqual(self.head(repo), main_sha)
         self.assertIsNone(self.branch_sha(repo))
         self.assertFalse(
             any("/manifests/" in path for path, _ in registry.requests)
         )
+
+    def test_pin_newer_than_every_listed_build_is_not_current(self) -> None:
+        registry = self.registry()
+        pinned = make_chart("0.0.0-main.10.2", annotations=main_annotations("1" * 40))
+        registry.add(make_chart("0.0.0-main.10.1", annotations=main_annotations("2" * 40)))
+        repo, main_sha = self.make_repo(pinned)
+        _, metadata = self.run_updater(repo, registry)
+        self.assertEqual(metadata, {"state": "ahead"})
+        self.assertEqual(self.head(repo), main_sha)
 
     def test_run_ten_sorts_after_run_nine(self) -> None:
         registry = self.registry()
