@@ -12,10 +12,13 @@ rewrites only the six pin values in the three allowed files:
 - ``workloads/mouseion/release.yaml``: ``chart.version``, ``chart.digest``,
   ``web.digest`` and ``nlp.digest``.
 
-If the build is newer than the pinned one, it prepares the
-``automation/mouseion`` branch with one commit and prints a JSON metadata
-object to stdout; otherwise it prints nothing and changes nothing.  The
-metadata includes whether the branch changed and its commit so the workflow
+It prints a JSON object to stdout whose ``state`` says where the pins on
+``main`` stand: ``hold``, ``current`` (the pinned build is the newest main
+build), ``ahead`` (the pinned build is newer than any listed), ``updating``, or
+``no-build`` (the registry lists no main build).  If the
+build is newer than the pinned one, the state is ``updating``: it prepares the
+``automation/mouseion`` branch with one commit; otherwise it changes nothing.
+The ``updating`` object also includes whether the branch changed and its commit so the workflow
 can reconcile the pull request and auto-merge on every run, even when the
 branch already matches.  A missing or malformed digest
 fails the run before anything is changed.
@@ -831,17 +834,19 @@ def update(
     work_branch: str,
     repository: str,
     registry_base: str | None,
-) -> dict | None:
+) -> dict:
     main_commit = _main_commit(repo_root)
     release_text = _git_file(repo_root, main_commit, RELEASE_PATH)
     pins = _read_release_pins(release_text)
     if pins is None:
-        return None
+        return {"state": "hold"}
     fetch, fetch_headers = _make_fetchers(repository, registry_base)
     tags = _list_tags(repository, fetch, fetch_headers)
     candidate = _highest_main_build(tags)
-    if candidate is None or not _should_update(pins.version, candidate):
-        return None
+    if candidate is None:
+        return {"state": "no-build"}
+    if not _should_update(pins.version, candidate):
+        return {"state": "current" if candidate == pins.version else "ahead"}
     manifest = _manifest_for(repository, candidate, fetch)
     candidate_digest = _sha256_digest(manifest)
     candidate_archive = _pull_chart(repository, candidate, candidate_digest, fetch)
@@ -882,6 +887,7 @@ def update(
         f"Migrations: {migration}\n"
     )
     return {
+        "state": "updating",
         "version": candidate,
         "mouseion_commit": mouseion_commit,
         "migration": migration,
@@ -1016,8 +1022,7 @@ def main(argv: list[str] | None = None) -> int:
     ) as error:
         print(f"update_mouseion: {error}", file=sys.stderr)
         return 1
-    if metadata is not None:
-        print(json.dumps(metadata, sort_keys=True))
+    print(json.dumps(metadata, sort_keys=True))
     return 0
 
 
