@@ -13,7 +13,7 @@ spec:
   sources:
     - repoURL: oci://ghcr.io/justin-hayes/mouseion/chart
       path: .
-      targetRevision: "0.0.0-main.4.1"
+      targetRevision: "0.0.0-main.6.1"
       helm:
         releaseName: mouseion
         valueFiles:
