@@ -437,6 +437,7 @@ class UpdateMouseionTests(unittest.TestCase):
         self.assert_migration_contract(
             metadata, candidate.version, "e" * 40, "adds migrations"
         )
+        self.assertEqual(metadata["state"], "updating")
         self.assertTrue(metadata["branch_changed"])
         head = self.head(repo)
         self.assertEqual(metadata["branch_commit"], head)
@@ -500,7 +501,7 @@ class UpdateMouseionTests(unittest.TestCase):
         registry.add(pinned)
         repo, main_sha = self.make_repo(pinned)
         _, metadata = self.run_updater(repo, registry)
-        self.assertIsNone(metadata)
+        self.assertEqual(metadata, {"state": "current"})
         self.assertEqual(self.head(repo), main_sha)
         self.assertIsNone(self.branch_sha(repo))
         self.assertFalse(
@@ -521,7 +522,7 @@ class UpdateMouseionTests(unittest.TestCase):
         registry.add(older)
         repo, main_sha = self.make_repo(pinned)
         _, metadata = self.run_updater(repo, registry)
-        self.assertIsNone(metadata)
+        self.assertEqual(metadata, {"state": "current"})
         self.assertEqual(self.head(repo), main_sha)
         self.assertIsNone(self.branch_sha(repo))
         self.assertFalse(
@@ -708,7 +709,7 @@ class UpdateMouseionTests(unittest.TestCase):
         repo, main_sha = self.make_repo(pinned, follow="hold")
         before = (repo / RELEASE_PATH).read_text(encoding="utf-8")
         _, metadata = self.run_updater(repo, registry)
-        self.assertIsNone(metadata)
+        self.assertEqual(metadata, {"state": "hold"})
         self.assertEqual(self.head(repo), main_sha)
         self.assertIsNone(self.branch_sha(repo))
         self.assertEqual((repo / RELEASE_PATH).read_text(encoding="utf-8"), before)
@@ -1296,6 +1297,25 @@ def workflow_problems(text: str) -> list[str]:
     return problems
 
 
+def success_signal_states(steps: list[dict]) -> set[str]:
+    """The updater states for which the workflow signals success."""
+    (signal,) = [
+        step
+        for step in steps
+        if "MOUSEION_UPDATER_HEALTHCHECKS_URL" in str(step.get("env", {}))
+    ]
+    # A status function such as always() would signal after a failed step.
+    condition = signal["if"]
+    terms = [term.strip() for term in condition.split("||")]
+    matches = [
+        re.fullmatch(r"steps\.update\.outputs\.state == '([a-z-]+)'", term)
+        for term in terms
+    ]
+    if not all(matches):
+        raise AssertionError(f"unexpected success condition {condition!r}")
+    return {match.group(1) for match in matches}
+
+
 class WorkflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -1346,6 +1366,16 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(
                     workflow_problems(self.text.replace(old, new)), [problem]
                 )
+
+    def test_runs_on_push_to_main_by_hand_and_on_the_schedule(self) -> None:
+        # PyYAML reads the key ``on`` as the boolean True.
+        triggers = yaml.safe_load(self.text)[True]
+        self.assertEqual(set(triggers), {"push", "schedule", "workflow_dispatch"})
+        self.assertEqual(triggers["push"], {"branches": ["main"]})
+        self.assertEqual(triggers["schedule"], [{"cron": "*/10 * * * *"}])
+
+    def test_success_is_signalled_only_for_current_or_held_pins(self) -> None:
+        self.assertEqual(success_signal_states(self.steps), {"current", "hold"})
 
     def test_only_the_app_token_writes(self) -> None:
         checkout, app_token = (
