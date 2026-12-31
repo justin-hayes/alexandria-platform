@@ -13,8 +13,9 @@ rewrites only the six pin values in the three allowed files:
   ``web.digest`` and ``nlp.digest``.
 
 It prints a JSON object to stdout whose ``state`` says where the pins on
-``main`` stand: ``hold``, ``current`` (no main build is newer than the pinned
-one), ``updating``, or ``no-build`` (the registry lists no main build).  If the
+``main`` stand: ``hold``, ``current`` (the pinned build is the newest main
+build), ``ahead`` (the pinned build is newer than any listed), ``updating``, or
+``no-build`` (the registry lists no main build).  If the
 build is newer than the pinned one, the state is ``updating``: it prepares the
 ``automation/mouseion`` branch with one commit; otherwise it changes nothing.
 The ``updating`` object also includes whether the branch changed and its commit so the workflow
@@ -845,7 +846,7 @@ def update(
     if candidate is None:
         return {"state": "no-build"}
     if not _should_update(pins.version, candidate):
-        return {"state": "current"}
+        return {"state": "current" if candidate == pins.version else "ahead"}
     manifest = _manifest_for(repository, candidate, fetch)
     candidate_digest = _sha256_digest(manifest)
     candidate_archive = _pull_chart(repository, candidate, candidate_digest, fetch)

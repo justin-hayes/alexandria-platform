@@ -170,4 +170,5 @@ jobs:
         if: steps.update.outputs.state == 'current' || steps.update.outputs.state == 'hold'
         env:
           HEALTHCHECKS_URL: ${{ secrets.MOUSEION_UPDATER_HEALTHCHECKS_URL }}
-        run: curl -fsS -m 10 --retry 3 -o /dev/null "$HEALTHCHECKS_URL"
+        # Healthchecks.io answers 200 to a ping it ignores; only "OK" counts.
+        run: test "$(curl -fsS -m 10 --retry 3 "$HEALTHCHECKS_URL")" = OK

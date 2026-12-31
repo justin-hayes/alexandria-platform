@@ -522,7 +522,7 @@ class UpdateMouseionTests(unittest.TestCase):
         registry.add(older)
         repo, main_sha = self.make_repo(pinned)
         _, metadata = self.run_updater(repo, registry)
-        self.assertEqual(metadata, {"state": "current"})
+        self.assertEqual(metadata, {"state": "ahead"})
         self.assertEqual(self.head(repo), main_sha)
         self.assertIsNone(self.branch_sha(repo))
         self.assertFalse(
@@ -1376,6 +1376,11 @@ class WorkflowTests(unittest.TestCase):
 
     def test_success_is_signalled_only_for_current_or_held_pins(self) -> None:
         self.assertEqual(success_signal_states(self.steps), {"current", "hold"})
+        (signal,) = [s for s in self.steps if "HEALTHCHECKS_URL" in str(s.get("env"))]
+        # Healthchecks.io answers 200 to a ping it ignores; only "OK" counts.
+        self.assertRegex(
+            signal["run"], r'^test "\$\(curl [^)]*"\$HEALTHCHECKS_URL"\)" = OK$'
+        )
 
     def test_only_the_app_token_writes(self) -> None:
         checkout, app_token = (
