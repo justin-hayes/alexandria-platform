@@ -569,9 +569,21 @@ with the VM name so the chart's `TargetDown` names the machine and the chart's
 machine rules and dashboards cover both VMs. Prometheus selects ScrapeConfigs
 without Helm release labels because the chart value
 `scrapeConfigSelectorNilUsesHelmValues: false` renders `scrapeConfigSelector: {}`.
+It also declares `ScrapeConfig vm-postgresql` in namespace `monitoring` in
+resource sync-wave `-1`, with job `postgresql` and one static target,
+`192.168.0.15:9187` for `db01`, labelled `instance` and `service` with `db01`.
+It declares `PrometheusRule postgresql` in namespace `monitoring` in resource
+sync-wave `-1`, with group `postgresql` and two rules: `PostgreSQLDown`
+(`pg_up == 0`, `severity: critical`, `for: 5m`), which fires when the exporter
+answers but PostgreSQL does not, and `PostgreSQLConnectionsHigh`
+(`sum by (service) (pg_stat_activity_count) / on (service) max by (service) (pg_settings_max_connections) > 0.8`,
+`severity: warning`, `for: 10m`), which fires when PostgreSQL on a VM uses over
+80 percent of the server's connections; both annotations name the VM, and the
+second gives the share in percent.
 The `monitoring` Application owns the
 chart resources, the two Namespaces, the network policies, the Alertmanager
-configuration and Grafana OAuth ExternalSecrets, the ScrapeConfig, the Grafana
+configuration and Grafana OAuth ExternalSecrets, the ScrapeConfigs, the
+PostgreSQL PrometheusRule, the Grafana
 route and its catalog entry. Grafana is the only routed monitoring component; Prometheus and
 Alertmanager are reached by port-forward.
 
