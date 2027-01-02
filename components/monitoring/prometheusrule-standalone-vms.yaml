@@ -1,0 +1,35 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: standalone-vms
+  namespace: monitoring
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  groups:
+    - name: standalone-vms
+      rules:
+        - alert: VMHealthCheckFailing
+          expr: alexandria_health_check_ok == 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Check {{ $labels.check }} on {{ $labels.service }} is failing"
+            description: "Check {{ $labels.check }} on {{ $labels.service }} has failed for 10 minutes."
+        - alert: VMHealthCheckNotRunning
+          expr: '(time() - alexandria_health_check_timestamp_seconds > 900) or (up{job="node-exporter",service=~"db01|obj01"} == 1 unless on (service) alexandria_health_check_timestamp_seconds)'
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Health checks on {{ $labels.service }} are not running"
+            description: "Health checks on {{ $labels.service }} have not run for over 15 minutes, or never ran."
+        - alert: BucketAlmostFull
+          expr: alexandria_bucket_bytes / alexandria_bucket_quota_bytes > 0.8
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Bucket {{ $labels.bucket }} on {{ $labels.service }} is almost full"
+            description: "Bucket {{ $labels.bucket }} on {{ $labels.service }} is using {{ $value | humanizePercentage }} of its quota."

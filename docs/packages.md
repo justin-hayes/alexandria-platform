@@ -585,10 +585,23 @@ answers but PostgreSQL does not, and `PostgreSQLConnectionsHigh`
 `severity: warning`, `for: 10m`), which fires when PostgreSQL on a VM uses over
 80 percent of the server's connections; both annotations name the VM, and the
 second gives the share in percent.
+The same local source declares `PrometheusRule standalone-vms` in namespace
+`monitoring` in resource sync-wave `-1`, with one group `standalone-vms` and
+three `warning` rules on the health-check metrics that Node Exporter reads from
+the VMs' health-check files: `VMHealthCheckFailing` (`for: 10m`) fires when
+`alexandria_health_check_ok == 0`, naming the VM and the failed check;
+`VMHealthCheckNotRunning` (`for: 5m`) fires when the last run
+(`alexandria_health_check_timestamp_seconds`) is older than 15 minutes, or when
+a VM that answers (`up` for job `node-exporter` with service `db01` or `obj01`)
+has no timestamp series at all, naming the VM; and `BucketAlmostFull`
+(`for: 15m`) fires when `alexandria_bucket_bytes` exceeds 80 percent of
+`alexandria_bucket_quota_bytes`, naming the bucket, the VM and the percentage
+in use. All three rules route to Telegram through the Alertmanager route for
+`warning` alerts and are tested with `promtool test rules` in the unit tests.
 The `monitoring` Application owns the
 chart resources, the two Namespaces, the network policies, the Alertmanager
 configuration and Grafana OAuth ExternalSecrets, the ScrapeConfigs, the
-PostgreSQL PrometheusRule, the Grafana
+PostgreSQL and standalone-vms PrometheusRules, the Grafana
 route and its catalog entry. Grafana is the only routed monitoring component; Prometheus and
 Alertmanager are reached by port-forward.
 

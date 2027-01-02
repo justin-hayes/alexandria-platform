@@ -15,3 +15,4 @@ resources:
   - scrapeconfig-vm-postgresql.yaml
   - scrapeconfig-vm-garage.yaml
   - prometheusrule-postgresql.yaml
+  - prometheusrule-standalone-vms.yaml
