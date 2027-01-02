@@ -6482,6 +6482,190 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             },
         )
 
+    def test_data_services_dashboard_queries_are_valid(self) -> None:
+        self.assertIsNotNone(
+            shutil.which("promtool"),
+            "promtool 3.17.0 must be installed and on PATH",
+        )
+        documents = self.render_component("components/monitoring")
+        configmaps = {
+            document["metadata"]["name"]: document
+            for document in documents
+            if document["kind"] == "ConfigMap"
+        }
+        self.assertEqual(set(configmaps), {"data-services"})
+        configmap = configmaps["data-services"]
+        self.assertEqual(configmap["apiVersion"], "v1")
+        self.assertEqual(configmap["metadata"]["namespace"], "monitoring")
+        self.assertEqual(
+            configmap["metadata"]["labels"], {"grafana_dashboard": "1"}
+        )
+        self.assertEqual(
+            configmap["metadata"]["annotations"],
+            {"argocd.argoproj.io/sync-wave": "-1"},
+        )
+        self.assertEqual(set(configmap["data"]), {"data-services.json"})
+        dashboard = json.loads(configmap["data"]["data-services.json"])
+        self.assertEqual(dashboard["title"], "Data services")
+        self.assertEqual(dashboard["uid"], "data-services")
+        self.assertEqual(dashboard["templating"], {"list": []})
+
+        expected_panels = [
+            (
+                1,
+                "Health checks",
+                "state-timeline",
+                ["alexandria_health_check_ok"],
+            ),
+            (
+                2,
+                "Time since the last check",
+                "timeseries",
+                ["time() - alexandria_health_check_timestamp_seconds"],
+            ),
+            (
+                3,
+                "Connections by database",
+                "timeseries",
+                [
+                    "sum by (datname) (pg_stat_activity_count)",
+                    "max(pg_settings_max_connections)",
+                ],
+            ),
+            (
+                4,
+                "Transactions per second",
+                "timeseries",
+                [
+                    "sum by (datname) "
+                    "(rate(pg_stat_database_xact_commit[5m]))"
+                ],
+            ),
+            (
+                5,
+                "Database size",
+                "timeseries",
+                ['pg_database_size_bytes{datname!~"template.*"}'],
+            ),
+            (
+                6,
+                "Time since the last archived WAL",
+                "timeseries",
+                ["pg_stat_archiver_last_archive_age"],
+            ),
+            (
+                7,
+                "Failed WAL archiving in the last hour",
+                "timeseries",
+                ["increase(pg_stat_archiver_failed_count[1h])"],
+            ),
+            (
+                8,
+                "Bucket size",
+                "timeseries",
+                ["alexandria_bucket_bytes", "alexandria_bucket_quota_bytes"],
+            ),
+            (
+                9,
+                "S3 requests per second",
+                "timeseries",
+                [
+                    "sum by (api_endpoint) "
+                    "(rate(api_s3_request_counter[5m]))"
+                ],
+            ),
+            (
+                10,
+                "S3 errors per second",
+                "timeseries",
+                [
+                    "sum by (api_endpoint, status_code) "
+                    "(rate(api_s3_error_counter[5m]))"
+                ],
+            ),
+            (
+                11,
+                "Blocks with errors, and waiting",
+                "timeseries",
+                [
+                    "block_resync_errored_blocks",
+                    "block_resync_queue_length",
+                ],
+            ),
+        ]
+        panels = dashboard["panels"]
+        self.assertEqual(len(panels), 11)
+        self.assertEqual([panel["id"] for panel in panels], list(range(1, 12)))
+        expected_datasource = {"type": "prometheus", "uid": "prometheus"}
+        all_expressions = []
+        for panel, (panel_id, title, panel_type, expressions) in zip(
+            panels, expected_panels
+        ):
+            with self.subTest(panel=title):
+                self.assertEqual(panel["id"], panel_id)
+                self.assertEqual(panel["title"], title)
+                self.assertEqual(panel["type"], panel_type)
+                self.assertEqual(panel["datasource"], expected_datasource)
+                row = (panel_id - 1) // 2
+                column = (panel_id - 1) % 2
+                self.assertEqual(
+                    panel["gridPos"],
+                    {"h": 8, "w": 12, "x": column * 12, "y": row * 8},
+                )
+                self.assertEqual(
+                    [target["refId"] for target in panel["targets"]],
+                    [
+                        chr(ord("A") + index)
+                        for index in range(len(expressions))
+                    ],
+                )
+                self.assertEqual(
+                    [target["expr"] for target in panel["targets"]],
+                    expressions,
+                )
+                for target in panel["targets"]:
+                    self.assertEqual(target["datasource"], expected_datasource)
+                    all_expressions.append(target["expr"])
+        expected_queries = [
+            expr
+            for _panel_id, _title, _panel_type, expressions in expected_panels
+            for expr in expressions
+        ]
+        self.assertEqual(all_expressions, expected_queries)
+        self.assertEqual(len(all_expressions), 14)
+
+        rules = {
+            "groups": [
+                {
+                    "name": "data-services-dashboard-queries",
+                    "rules": [
+                        {
+                            "record": f"data_services_query_{index}",
+                            "expr": query,
+                        }
+                        for index, query in enumerate(
+                            all_expressions, start=1
+                        )
+                    ],
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            rules_file = Path(temp) / "data-services-queries.yaml"
+            rules_file.write_text(
+                yaml.safe_dump(rules, sort_keys=False), encoding="utf-8"
+            )
+            result = subprocess.run(
+                ["promtool", "check", "rules", str(rules_file)],
+                cwd=temp,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(
+            result.returncode, 0, f"{result.stdout}\n{result.stderr}"
+        )
+
     def test_monitoring_network_policies_declare_exact_rules(self) -> None:
         documents = self.render_component("components/monitoring")
         policies = [
