@@ -1,0 +1,27 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: postgresql
+  namespace: monitoring
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  groups:
+    - name: postgresql
+      rules:
+        - alert: PostgreSQLDown
+          expr: pg_up == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "PostgreSQL on {{ $labels.service }} is down"
+            description: "PostgreSQL on {{ $labels.service }} has not answered for 5 minutes."
+        - alert: PostgreSQLConnectionsHigh
+          expr: 'sum by (service) (pg_stat_activity_count) / on (service) max by (service) (pg_settings_max_connections) > 0.8'
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "PostgreSQL connections on {{ $labels.service }} are high"
+            description: "PostgreSQL on {{ $labels.service }} is using {{ $value | humanizePercentage }} of its connections."

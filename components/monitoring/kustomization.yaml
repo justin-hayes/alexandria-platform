@@ -12,4 +12,6 @@ resources:
   - allow-apiserver-to-operator.yaml
   - allow-gateway-to-grafana.yaml
   - scrapeconfig-vm-node-exporter.yaml
+  - scrapeconfig-vm-postgresql.yaml
   - scrapeconfig-vm-garage.yaml
+  - prometheusrule-postgresql.yaml

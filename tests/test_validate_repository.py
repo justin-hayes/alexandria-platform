@@ -6293,6 +6293,15 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     },
                 ],
             },
+            "vm-postgresql": {
+                "jobName": "postgresql",
+                "staticConfigs": [
+                    {
+                        "targets": ["192.168.0.15:9187"],
+                        "labels": {"instance": "db01", "service": "db01"},
+                    },
+                ],
+            },
             "vm-garage": {
                 "jobName": "garage",
                 "staticConfigs": [
@@ -6313,6 +6322,69 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     {"argocd.argoproj.io/sync-wave": "-1"},
                 )
                 self.assertEqual(config["spec"], spec)
+
+    def test_postgresql_prometheus_rule_declares_alerts(self) -> None:
+        documents = self.render_component("components/monitoring")
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        rule = by_kind_name[("PrometheusRule", "postgresql")]
+        self.assertEqual(rule["apiVersion"], "monitoring.coreos.com/v1")
+        self.assertEqual(rule["metadata"]["namespace"], "monitoring")
+        self.assertEqual(
+            rule["metadata"]["annotations"],
+            {"argocd.argoproj.io/sync-wave": "-1"},
+        )
+        self.assertEqual(
+            rule["spec"],
+            {
+                "groups": [
+                    {
+                        "name": "postgresql",
+                        "rules": [
+                            {
+                                "alert": "PostgreSQLDown",
+                                "expr": "pg_up == 0",
+                                "for": "5m",
+                                "labels": {"severity": "critical"},
+                                "annotations": {
+                                    "summary": (
+                                        "PostgreSQL on {{ $labels.service }} "
+                                        "is down"
+                                    ),
+                                    "description": (
+                                        "PostgreSQL on {{ $labels.service }} "
+                                        "has not answered for 5 minutes."
+                                    ),
+                                },
+                            },
+                            {
+                                "alert": "PostgreSQLConnectionsHigh",
+                                "expr": (
+                                    "sum by (service) (pg_stat_activity_count) "
+                                    "/ on (service) max by (service) "
+                                    "(pg_settings_max_connections) > 0.8"
+                                ),
+                                "for": "10m",
+                                "labels": {"severity": "warning"},
+                                "annotations": {
+                                    "summary": (
+                                        "PostgreSQL connections on "
+                                        "{{ $labels.service }} are high"
+                                    ),
+                                    "description": (
+                                        "PostgreSQL on {{ $labels.service }} is "
+                                        "using {{ $value | humanizePercentage }} "
+                                        "of its connections."
+                                    ),
+                                },
+                            },
+                        ],
+                    }
+                ]
+            },
+        )
 
     def test_monitoring_network_policies_declare_exact_rules(self) -> None:
         documents = self.render_component("components/monitoring")
@@ -8501,17 +8573,19 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             },
         )
 
-    def run_log_collector_promtool_rule_test(self, tests: list[dict]) -> None:
+    def run_promtool_rule_test(
+        self, component: str, rule_name: str, tests: list[dict]
+    ) -> None:
         self.assertIsNotNone(
             shutil.which("promtool"),
             "promtool 3.17.0 must be installed and on PATH",
         )
-        documents = self.render_component("components/log-collector")
+        documents = self.render_component(component)
         rule = next(
             document
             for document in documents
             if document["kind"] == "PrometheusRule"
-            and document["metadata"]["name"] == "log-collector"
+            and document["metadata"]["name"] == rule_name
         )
         with tempfile.TemporaryDirectory() as temp:
             temp_path = Path(temp)
@@ -8519,7 +8593,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 yaml.safe_dump({"groups": rule["spec"]["groups"]}, sort_keys=False),
                 encoding="utf-8",
             )
-            test_file = temp_path / "logs-not-arriving-tests.yaml"
+            test_file = temp_path / f"{rule_name}-tests.yaml"
             test_file.write_text(
                 yaml.safe_dump(
                     {
@@ -8541,7 +8615,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, f"{result.stdout}\n{result.stderr}")
 
     def test_log_collector_logs_not_arriving_promtool_silent_node(self) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8565,7 +8641,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
 
     def test_log_collector_logs_not_arriving_promtool_missing_metrics(self) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8589,7 +8667,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
 
     def test_log_collector_logs_not_arriving_promtool_all_working(self) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8611,7 +8691,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
 
     def test_log_collector_logs_not_arriving_promtool_removal_wait(self) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8643,7 +8725,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
     def test_log_collector_logs_not_arriving_promtool_first_scrape_positive(
         self,
     ) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8667,7 +8751,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
 
     def test_log_collector_logs_not_arriving_promtool_new_node_wait(self) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8700,7 +8786,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
     def test_log_collector_logs_not_arriving_promtool_young_series_wait(
         self,
     ) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8728,6 +8816,146 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     ],
                 }
             ]
+        )
+
+    def test_postgresql_down_promtool(self) -> None:
+        pg_up_series = (
+            'pg_up{job="postgresql", instance="db01", service="db01"}'
+        )
+        self.run_promtool_rule_test(
+            "components/monitoring",
+            "postgresql",
+            [
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {"series": pg_up_series, "values": "0x20"},
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "4m",
+                            "alertname": "PostgreSQLDown",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "5m",
+                            "alertname": "PostgreSQLDown",
+                            "exp_alerts": [
+                                {
+                                    "exp_labels": {
+                                        "severity": "critical",
+                                        "job": "postgresql",
+                                        "instance": "db01",
+                                        "service": "db01",
+                                    },
+                                    "exp_annotations": {
+                                        "summary": "PostgreSQL on db01 is down",
+                                        "description": (
+                                            "PostgreSQL on db01 has not answered "
+                                            "for 5 minutes."
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {"series": pg_up_series, "values": "1x20"},
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "20m",
+                            "alertname": "PostgreSQLDown",
+                            "exp_alerts": [],
+                        },
+                    ],
+                },
+            ],
+        )
+
+    def test_postgresql_connections_high_promtool(self) -> None:
+        limit_series = (
+            'pg_settings_max_connections{job="postgresql", '
+            'instance="db01", service="db01"}'
+        )
+
+        def activity_series(counts: tuple[int, int, int, int]) -> list[dict]:
+            targets = (
+                ("app", "active"),
+                ("app", "idle"),
+                ("postgres", "active"),
+                ("mouseion", "idle"),
+            )
+            return [
+                {
+                    "series": (
+                        'pg_stat_activity_count{job="postgresql", '
+                        'instance="db01", service="db01", '
+                        f'datname="{datname}", state="{state}"}}'
+                    ),
+                    "values": f"{count}x30",
+                }
+                for (datname, state), count in zip(targets, counts)
+            ]
+
+        self.run_promtool_rule_test(
+            "components/monitoring",
+            "postgresql",
+            [
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {"series": limit_series, "values": "50x30"},
+                        *activity_series((20, 10, 6, 5)),
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "9m",
+                            "alertname": "PostgreSQLConnectionsHigh",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "10m",
+                            "alertname": "PostgreSQLConnectionsHigh",
+                            "exp_alerts": [
+                                {
+                                    "exp_labels": {
+                                        "severity": "warning",
+                                        "service": "db01",
+                                    },
+                                    "exp_annotations": {
+                                        "summary": (
+                                            "PostgreSQL connections on db01 "
+                                            "are high"
+                                        ),
+                                        "description": (
+                                            "PostgreSQL on db01 is using 82% "
+                                            "of its connections."
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {"series": limit_series, "values": "50x30"},
+                        *activity_series((20, 10, 5, 5)),
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "12m",
+                            "alertname": "PostgreSQLConnectionsHigh",
+                            "exp_alerts": [],
+                        },
+                    ],
+                },
+            ],
         )
 
     def test_secret_scan_skips_only_explicit_known_bad_fixtures(self) -> None:
