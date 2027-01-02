@@ -598,11 +598,23 @@ has no timestamp series at all, naming the VM; and `BucketAlmostFull`
 `alexandria_bucket_quota_bytes`, naming the bucket, the VM and the percentage
 in use. All three rules route to Telegram through the Alertmanager route for
 `warning` alerts and are tested with `promtool test rules` in the unit tests.
+The same local source declares a `ConfigMap data-services` in namespace
+`monitoring` in resource sync-wave `-1` with the label `grafana_dashboard: "1"`
+and key `data-services.json`: the Grafana dashboard "Data services" (uid
+`data-services`), using the `prometheus` data source and no variables. Its
+eleven panels show the state of each health check, the time since the last
+check, PostgreSQL connections by database with the server limit as a line,
+transactions per second, database sizes, the time since the last archived WAL,
+failed WAL archiving in the last hour, bucket sizes against their quotas, S3
+requests and errors per second, and Garage blocks with errors and waiting.
+Machine metrics are not repeated because the chart's Node Exporter dashboard
+shows them.
 The `monitoring` Application owns the
 chart resources, the two Namespaces, the network policies, the Alertmanager
 configuration and Grafana OAuth ExternalSecrets, the ScrapeConfigs, the
-PostgreSQL and standalone-vms PrometheusRules, the Grafana
-route and its catalog entry. Grafana is the only routed monitoring component; Prometheus and
+PostgreSQL and standalone-vms PrometheusRules, the Data services dashboard
+ConfigMap, the Grafana route and its catalog entry. Grafana is the only routed
+monitoring component; Prometheus and
 Alertmanager are reached by port-forward.
 
 The `loki` package installs `loki` chart `22.8.1` from

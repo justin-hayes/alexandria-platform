@@ -16,3 +16,4 @@ resources:
   - scrapeconfig-vm-garage.yaml
   - prometheusrule-postgresql.yaml
   - prometheusrule-standalone-vms.yaml
+  - dashboard-data-services.yaml
