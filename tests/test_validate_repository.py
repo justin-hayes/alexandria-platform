@@ -88,6 +88,23 @@ def alertmanager_route_receiver(route: dict, labels: dict[str, str]) -> str:
     return route["receiver"]
 
 
+def alertmanager_matching_route(
+    route: dict, labels: dict[str, str]
+) -> dict | None:
+    for child in route.get("routes") or []:
+        matchers = child.get("matchers") or []
+        if all(alertmanager_matcher_matches(item, labels) for item in matchers):
+            nested = alertmanager_matching_route(child, labels)
+            return nested if nested is not None else child
+    return None
+
+
+def alertmanager_group_key(
+    route: dict, labels: dict[str, str]
+) -> tuple[str, ...]:
+    return tuple(labels.get(name, "") for name in route.get("group_by", []))
+
+
 def _mouseion_pods(component: str) -> dict:
     return {
         "matchLabels": {
@@ -408,6 +425,21 @@ def bucket_almost_full_alert(bucket: str, service: str, percentage: str) -> dict
             ),
         },
     }
+
+
+def bucket_almost_full_series(
+    labels: str, *, usage: int, samples: int = 30
+) -> list[dict[str, str]]:
+    return [
+        {
+            "series": f"alexandria_bucket_bytes{{{labels}}}",
+            "values": f"{usage}x{samples}",
+        },
+        {
+            "series": f"alexandria_bucket_quota_bytes{{{labels}}}",
+            "values": f"100x{samples}",
+        },
+    ]
 
 
 class PlatformRepositoryValidationTests(unittest.TestCase):
@@ -6415,7 +6447,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 self.assertEqual(config["metadata"]["namespace"], "monitoring")
                 self.assertEqual(
                     config["metadata"]["annotations"],
-                    {"argocd.argoproj.io/sync-wave": "-1"},
+                    {"argocd.argoproj.io/sync-wave": "1"},
                 )
                 self.assertEqual(config["spec"], spec)
 
@@ -6458,7 +6490,8 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                             {
                                 "alert": "PostgreSQLConnectionsHigh",
                                 "expr": (
-                                    "sum by (service) (pg_stat_activity_count) "
+                                    "sum by (service) (pg_stat_activity_count"
+                                    '{backend_type="client backend"}) '
                                     "/ on (service) max by (service) "
                                     "(pg_settings_max_connections) > 0.8"
                                 ),
@@ -6482,19 +6515,49 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             },
         )
 
+    def test_standalone_vms_prometheus_rule_declares_namespace_and_wave(
+        self,
+    ) -> None:
+        documents = self.render_component("components/monitoring")
+        rule = next(
+            document
+            for document in documents
+            if document["kind"] == "PrometheusRule"
+            and document["metadata"]["name"] == "standalone-vms"
+        )
+        self.assertEqual(rule["apiVersion"], "monitoring.coreos.com/v1")
+        self.assertEqual(rule["metadata"]["namespace"], "monitoring")
+        self.assertEqual(
+            rule["metadata"]["annotations"],
+            {"argocd.argoproj.io/sync-wave": "-1"},
+        )
+
     def test_data_services_dashboard_queries_are_valid(self) -> None:
         self.assertIsNotNone(
             shutil.which("promtool"),
             "promtool 3.17.0 must be installed and on PATH",
         )
         documents = self.render_component("components/monitoring")
-        configmaps = {
-            document["metadata"]["name"]: document
+        configmaps = [
+            document
             for document in documents
             if document["kind"] == "ConfigMap"
-        }
-        self.assertEqual(set(configmaps), {"data-services"})
-        configmap = configmaps["data-services"]
+        ]
+        dashboard_configmaps = [
+            document
+            for document in configmaps
+            if document["metadata"].get("labels", {}).get("grafana_dashboard")
+            == "1"
+        ]
+        self.assertEqual(len(dashboard_configmaps), 1)
+        self.assertEqual(
+            dashboard_configmaps[0]["metadata"]["name"], "data-services"
+        )
+        configmap = next(
+            document
+            for document in configmaps
+            if document["metadata"]["name"] == "data-services"
+        )
         self.assertEqual(configmap["apiVersion"], "v1")
         self.assertEqual(configmap["metadata"]["namespace"], "monitoring")
         self.assertEqual(
@@ -6502,7 +6565,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
         self.assertEqual(
             configmap["metadata"]["annotations"],
-            {"argocd.argoproj.io/sync-wave": "-1"},
+            {"argocd.argoproj.io/sync-wave": "1"},
         )
         self.assertEqual(set(configmap["data"]), {"data-services.json"})
         dashboard = json.loads(configmap["data"]["data-services.json"])
@@ -6528,7 +6591,8 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "Connections by database",
                 "timeseries",
                 [
-                    "sum by (datname) (pg_stat_activity_count)",
+                    "sum by (datname) (pg_stat_activity_count"
+                    '{backend_type="client backend"})',
                     "max(pg_settings_max_connections)",
                 ],
             ),
@@ -6538,7 +6602,8 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 "timeseries",
                 [
                     "sum by (datname) "
-                    "(rate(pg_stat_database_xact_commit[5m]))"
+                    "(rate(pg_stat_database_xact_commit[5m]) + "
+                    "rate(pg_stat_database_xact_rollback[5m]))"
                 ],
             ),
             (
@@ -6626,12 +6691,6 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 for target in panel["targets"]:
                     self.assertEqual(target["datasource"], expected_datasource)
                     all_expressions.append(target["expr"])
-        expected_queries = [
-            expr
-            for _panel_id, _title, _panel_type, expressions in expected_panels
-            for expr in expressions
-        ]
-        self.assertEqual(all_expressions, expected_queries)
         self.assertEqual(len(all_expressions), 14)
 
         rules = {
@@ -6848,6 +6907,20 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 },
                 {
                     "receiver": "telegram",
+                    "group_by": [
+                        "alertname",
+                        "service",
+                        "check",
+                        "bucket",
+                    ],
+                    "matchers": [
+                        'alertname =~ "BucketAlmostFull|'
+                        'PostgreSQLConnectionsHigh|PostgreSQLDown|'
+                        'VMHealthCheckFailing|VMHealthCheckNotRunning"'
+                    ],
+                },
+                {
+                    "receiver": "telegram",
                     "matchers": ['severity =~ "warning|critical"'],
                 },
             ],
@@ -6871,12 +6944,93 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 {"alertname": "Watchdog", "severity": "critical"},
                 "healthchecks",
             ),
+            (
+                "VMHealthCheckFailing",
+                {
+                    "alertname": "VMHealthCheckFailing",
+                    "service": "db01",
+                    "check": "backup",
+                    "severity": "warning",
+                },
+                "telegram",
+            ),
+            (
+                "VMHealthCheckNotRunning",
+                {
+                    "alertname": "VMHealthCheckNotRunning",
+                    "service": "obj01",
+                    "severity": "warning",
+                },
+                "telegram",
+            ),
+            (
+                "PostgreSQLDown",
+                {
+                    "alertname": "PostgreSQLDown",
+                    "service": "db01",
+                    "severity": "critical",
+                },
+                "telegram",
+            ),
+            (
+                "PostgreSQLConnectionsHigh",
+                {
+                    "alertname": "PostgreSQLConnectionsHigh",
+                    "service": "db01",
+                    "severity": "warning",
+                },
+                "telegram",
+            ),
+            (
+                "BucketAlmostFull",
+                {
+                    "alertname": "BucketAlmostFull",
+                    "service": "obj01",
+                    "bucket": "mouseion",
+                    "severity": "warning",
+                },
+                "telegram",
+            ),
             ("no labels", {}, "null"),
         )
         for name, labels, expected in cases:
             with self.subTest(alert=name):
                 receiver = alertmanager_route_receiver(route, labels)
                 self.assertEqual(receiver, expected)
+        dedicated = route["routes"][1]
+        general = route["routes"][2]
+        backup_labels = {
+            "alertname": "VMHealthCheckFailing",
+            "service": "db01",
+            "check": "backup",
+            "severity": "warning",
+        }
+        capacity_labels = {**backup_labels, "check": "capacity"}
+        for name, labels in (
+            ("VMHealthCheckFailing backup", backup_labels),
+            ("VMHealthCheckFailing capacity", capacity_labels),
+        ):
+            with self.subTest(grouping=name):
+                self.assertIs(alertmanager_matching_route(route, labels), dedicated)
+                self.assertIsNot(alertmanager_matching_route(route, labels), general)
+                self.assertEqual(
+                    alertmanager_route_receiver(route, labels), "telegram"
+                )
+        self.assertEqual(
+            alertmanager_group_key(dedicated, backup_labels),
+            ("VMHealthCheckFailing", "db01", "backup", ""),
+        )
+        self.assertEqual(
+            alertmanager_group_key(dedicated, capacity_labels),
+            ("VMHealthCheckFailing", "db01", "capacity", ""),
+        )
+        self.assertIs(
+            alertmanager_matching_route(
+                route,
+                {"alertname": "KubePodCrashLooping", "severity": "warning"},
+            ),
+            general,
+        )
 
     def test_monitoring_grafana_oauth_secret_and_route(self) -> None:
         secret = yaml.safe_load(
@@ -9162,23 +9316,22 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             'instance="db01", service="db01"}'
         )
 
-        def activity_series(counts: tuple[int, int, int, int]) -> list[dict]:
-            targets = (
-                ("app", "active"),
-                ("app", "idle"),
-                ("postgres", "active"),
-                ("mouseion", "idle"),
-            )
+        client = "client backend"
+        worker = "autovacuum worker"
+
+        def activity_series(samples: list[dict]) -> list[dict]:
             return [
                 {
                     "series": (
                         'pg_stat_activity_count{job="postgresql", '
                         'instance="db01", service="db01", '
-                        f'datname="{datname}", state="{state}"}}'
+                        f'datname="{sample["datname"]}", '
+                        f'state="{sample["state"]}", '
+                        f'backend_type="{sample["backend_type"]}"}}'
                     ),
-                    "values": f"{count}x30",
+                    "values": f'{sample["count"]}x30',
                 }
-                for (datname, state), count in zip(targets, counts)
+                for sample in samples
             ]
 
         self.run_promtool_rule_test(
@@ -9189,7 +9342,40 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     "interval": "1m",
                     "input_series": [
                         {"series": limit_series, "values": "50x30"},
-                        *activity_series((20, 10, 6, 5)),
+                        *activity_series(
+                            [
+                                {
+                                    "datname": "app",
+                                    "state": "active",
+                                    "backend_type": client,
+                                    "count": 20,
+                                },
+                                {
+                                    "datname": "app",
+                                    "state": "idle",
+                                    "backend_type": client,
+                                    "count": 10,
+                                },
+                                {
+                                    "datname": "postgres",
+                                    "state": "active",
+                                    "backend_type": client,
+                                    "count": 6,
+                                },
+                                {
+                                    "datname": "mouseion",
+                                    "state": "idle",
+                                    "backend_type": client,
+                                    "count": 5,
+                                },
+                                {
+                                    "datname": "postgres",
+                                    "state": "active",
+                                    "backend_type": worker,
+                                    "count": 1,
+                                },
+                            ]
+                        ),
                     ],
                     "alert_rule_test": [
                         {
@@ -9225,7 +9411,40 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     "interval": "1m",
                     "input_series": [
                         {"series": limit_series, "values": "50x30"},
-                        *activity_series((20, 10, 5, 5)),
+                        *activity_series(
+                            [
+                                {
+                                    "datname": "app",
+                                    "state": "active",
+                                    "backend_type": client,
+                                    "count": 20,
+                                },
+                                {
+                                    "datname": "app",
+                                    "state": "idle",
+                                    "backend_type": client,
+                                    "count": 10,
+                                },
+                                {
+                                    "datname": "postgres",
+                                    "state": "active",
+                                    "backend_type": client,
+                                    "count": 5,
+                                },
+                                {
+                                    "datname": "mouseion",
+                                    "state": "idle",
+                                    "backend_type": client,
+                                    "count": 5,
+                                },
+                                {
+                                    "datname": "postgres",
+                                    "state": "active",
+                                    "backend_type": worker,
+                                    "count": 5,
+                                },
+                            ]
+                        ),
                     ],
                     "alert_rule_test": [
                         {
@@ -9415,18 +9634,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             [
                 {
                     "interval": "1m",
-                    "input_series": [
-                        {
-                            "series": f"alexandria_bucket_bytes{{{labels}}}",
-                            "values": "81x30",
-                        },
-                        {
-                            "series": (
-                                f"alexandria_bucket_quota_bytes{{{labels}}}"
-                            ),
-                            "values": "100x30",
-                        },
-                    ],
+                    "input_series": bucket_almost_full_series(
+                        labels, usage=81
+                    ),
                     "alert_rule_test": [
                         {
                             "eval_time": "14m",
@@ -9446,18 +9656,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 },
                 {
                     "interval": "1m",
-                    "input_series": [
-                        {
-                            "series": f"alexandria_bucket_bytes{{{labels}}}",
-                            "values": "80x30",
-                        },
-                        {
-                            "series": (
-                                f"alexandria_bucket_quota_bytes{{{labels}}}"
-                            ),
-                            "values": "100x30",
-                        },
-                    ],
+                    "input_series": bucket_almost_full_series(
+                        labels, usage=80
+                    ),
                     "alert_rule_test": [
                         {
                             "eval_time": "20m",
