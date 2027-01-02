@@ -11,3 +11,4 @@ resources:
   - allow-monitoring-internal.yaml
   - allow-apiserver-to-operator.yaml
   - allow-gateway-to-grafana.yaml
+  - scrapeconfig-vm-node-exporter.yaml

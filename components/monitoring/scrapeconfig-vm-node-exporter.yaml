@@ -1,0 +1,20 @@
+apiVersion: monitoring.coreos.com/v1alpha1
+kind: ScrapeConfig
+metadata:
+  name: vm-node-exporter
+  namespace: monitoring
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  jobName: node-exporter
+  staticConfigs:
+    - targets:
+        - "192.168.0.15:9100"
+      labels:
+        instance: db01
+        service: db01
+    - targets:
+        - "192.168.0.16:9100"
+      labels:
+        instance: obj01
+        service: obj01

@@ -5313,6 +5313,26 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         # Mouseion's claims need the kind; platform-smoke still forbids it.
         self.assertIn({"group": "", "kind": "PersistentVolumeClaim"}, kinds)
 
+    def test_platform_project_allows_scrape_configs(self) -> None:
+        projects = {
+            document["metadata"]["name"]: document
+            for document in yaml.safe_load_all(
+                (
+                    ROOT / "clusters/homelab/bootstrap/projects.yaml"
+                ).read_text(encoding="utf-8")
+            )
+            if isinstance(document, dict)
+        }
+        scrape_config = {"group": "monitoring.coreos.com", "kind": "ScrapeConfig"}
+        self.assertIn(
+            scrape_config,
+            projects["platform"]["spec"]["namespaceResourceWhitelist"],
+        )
+        self.assertNotIn(
+            scrape_config,
+            projects["mouseion"]["spec"]["namespaceResourceWhitelist"],
+        )
+
     def test_platform_smoke_negative_fixtures_are_rejected(self) -> None:
         cases = (
             (
@@ -6252,6 +6272,39 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 },
             )
 
+    def test_monitoring_scrape_configs_declare_exact_targets(self) -> None:
+        documents = self.render_component("components/monitoring")
+        scrape_configs = {
+            document["metadata"]["name"]: document
+            for document in documents
+            if document["kind"] == "ScrapeConfig"
+        }
+        expected = {
+            "vm-node-exporter": {
+                "jobName": "node-exporter",
+                "staticConfigs": [
+                    {
+                        "targets": ["192.168.0.15:9100"],
+                        "labels": {"instance": "db01", "service": "db01"},
+                    },
+                    {
+                        "targets": ["192.168.0.16:9100"],
+                        "labels": {"instance": "obj01", "service": "obj01"},
+                    },
+                ],
+            },
+        }
+        self.assertEqual(set(scrape_configs), set(expected))
+        for name, spec in expected.items():
+            config = scrape_configs[name]
+            with self.subTest(scrape_config=name):
+                self.assertEqual(config["metadata"]["namespace"], "monitoring")
+                self.assertEqual(
+                    config["metadata"]["annotations"],
+                    {"argocd.argoproj.io/sync-wave": "-1"},
+                )
+                self.assertEqual(config["spec"], spec)
+
     def test_monitoring_network_policies_declare_exact_rules(self) -> None:
         documents = self.render_component("components/monitoring")
         policies = [
@@ -7155,6 +7208,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "ruleSelector",
             "serviceMonitorSelector",
             "podMonitorSelector",
+            "scrapeConfigSelector",
         ):
             self.assertEqual(spec[selector], {})
         self.assertEqual(
