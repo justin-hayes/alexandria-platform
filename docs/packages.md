@@ -566,7 +566,12 @@ namespace `monitoring` in resource sync-wave `-1`, with job `node-exporter` and
 one static target per VM, `192.168.0.15:9100` for `db01` and
 `192.168.0.16:9100` for `obj01`, each entry labelled `instance` and `service`
 with the VM name so the chart's `TargetDown` names the machine and the chart's
-machine rules and dashboards cover both VMs. Prometheus selects ScrapeConfigs
+machine rules and dashboards cover both VMs. It also declares `ScrapeConfig
+vm-garage` in namespace `monitoring` in resource sync-wave `-1`, with job
+`garage` and target `192.168.0.16:3903` labelled `instance` and `service`
+`obj01`, using the default `/metrics` path. No rule of our own is added for
+Garage; the chart's `TargetDown` covers a Garage that does not answer.
+Prometheus selects ScrapeConfigs
 without Helm release labels because the chart value
 `scrapeConfigSelectorNilUsesHelmValues: false` renders `scrapeConfigSelector: {}`.
 The same local source declares `PrometheusRule standalone-vms` in namespace
@@ -584,7 +589,7 @@ in use. All three rules route to Telegram through the Alertmanager route for
 `warning` alerts and are tested with `promtool test rules` in the unit tests.
 The `monitoring` Application owns the
 chart resources, the two Namespaces, the network policies, the Alertmanager
-configuration and Grafana OAuth ExternalSecrets, the ScrapeConfig, the
+configuration and Grafana OAuth ExternalSecrets, the ScrapeConfigs, the
 PrometheusRule, the Grafana route and its catalog entry. Grafana is the only routed monitoring component; Prometheus and
 Alertmanager are reached by port-forward.
 

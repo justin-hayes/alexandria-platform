@@ -6389,6 +6389,15 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     },
                 ],
             },
+            "vm-garage": {
+                "jobName": "garage",
+                "staticConfigs": [
+                    {
+                        "targets": ["192.168.0.16:3903"],
+                        "labels": {"instance": "obj01", "service": "obj01"},
+                    },
+                ],
+            },
         }
         self.assertEqual(set(scrape_configs), set(expected))
         for name, spec in expected.items():
