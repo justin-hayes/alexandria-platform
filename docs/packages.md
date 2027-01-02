@@ -569,10 +569,23 @@ with the VM name so the chart's `TargetDown` names the machine and the chart's
 machine rules and dashboards cover both VMs. Prometheus selects ScrapeConfigs
 without Helm release labels because the chart value
 `scrapeConfigSelectorNilUsesHelmValues: false` renders `scrapeConfigSelector: {}`.
+The same local source declares `PrometheusRule standalone-vms` in namespace
+`monitoring` in resource sync-wave `-1`, with one group `standalone-vms` and
+three `warning` rules on the health-check metrics that Node Exporter reads from
+the VMs' health-check files: `VMHealthCheckFailing` (`for: 10m`) fires when
+`alexandria_health_check_ok == 0`, naming the VM and the failed check;
+`VMHealthCheckNotRunning` (`for: 5m`) fires when the last run
+(`alexandria_health_check_timestamp_seconds`) is older than 15 minutes, or when
+a VM that answers (`up` for job `node-exporter` with service `db01` or `obj01`)
+has no timestamp series at all, naming the VM; and `BucketAlmostFull`
+(`for: 15m`) fires when `alexandria_bucket_bytes` exceeds 80 percent of
+`alexandria_bucket_quota_bytes`, naming the bucket, the VM and the percentage
+in use. All three rules route to Telegram through the Alertmanager route for
+`warning` alerts and are tested with `promtool test rules` in the unit tests.
 The `monitoring` Application owns the
 chart resources, the two Namespaces, the network policies, the Alertmanager
-configuration and Grafana OAuth ExternalSecrets, the ScrapeConfig, the Grafana
-route and its catalog entry. Grafana is the only routed monitoring component; Prometheus and
+configuration and Grafana OAuth ExternalSecrets, the ScrapeConfig, the
+PrometheusRule, the Grafana route and its catalog entry. Grafana is the only routed monitoring component; Prometheus and
 Alertmanager are reached by port-forward.
 
 The `loki` package installs `loki` chart `22.8.1` from

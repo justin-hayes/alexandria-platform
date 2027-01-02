@@ -314,6 +314,102 @@ def logs_not_arriving_alert(node: str) -> dict:
     }
 
 
+VM_HEALTH_CHECKS = {
+    "db01": (
+        "mounts",
+        "postgresql",
+        "archive",
+        "backup",
+        "logical_dump",
+        "capacity",
+        "tls",
+    ),
+    "obj01": (
+        "mounts",
+        "garage",
+        "s3",
+        "backup",
+        "backup_check",
+        "capacity",
+        "tls",
+    ),
+}
+
+
+def vm_health_check_ok_series(
+    service: str = "db01",
+    *,
+    failing: str | None = None,
+    samples: int = 60,
+) -> list[dict[str, str]]:
+    series: list[dict[str, str]] = []
+    for check in VM_HEALTH_CHECKS[service]:
+        value = "0" if check == failing else "1"
+        series.append(
+            {
+                "series": (
+                    f'alexandria_health_check_ok{{check="{check}", '
+                    f'instance="{service}", service="{service}", '
+                    'job="node-exporter"}'
+                ),
+                "values": f"{value}x{samples}",
+            }
+        )
+    return series
+
+
+def vm_health_check_failing_alert(service: str, check: str) -> dict:
+    return {
+        "exp_labels": {
+            "check": check,
+            "instance": service,
+            "job": "node-exporter",
+            "service": service,
+            "severity": "warning",
+        },
+        "exp_annotations": {
+            "summary": f"Check {check} on {service} is failing",
+            "description": f"Check {check} on {service} has failed for 10 minutes.",
+        },
+    }
+
+
+def vm_health_check_not_running_alert(service: str) -> dict:
+    return {
+        "exp_labels": {
+            "instance": service,
+            "job": "node-exporter",
+            "service": service,
+            "severity": "warning",
+        },
+        "exp_annotations": {
+            "summary": f"Health checks on {service} are not running",
+            "description": (
+                f"Health checks on {service} have not run for over 15 minutes, "
+                "or never ran."
+            ),
+        },
+    }
+
+
+def bucket_almost_full_alert(bucket: str, service: str, percentage: str) -> dict:
+    return {
+        "exp_labels": {
+            "bucket": bucket,
+            "instance": service,
+            "job": "node-exporter",
+            "service": service,
+            "severity": "warning",
+        },
+        "exp_annotations": {
+            "summary": f"Bucket {bucket} on {service} is almost full",
+            "description": (
+                f"Bucket {bucket} on {service} is using {percentage} of its quota."
+            ),
+        },
+    }
+
+
 class PlatformRepositoryValidationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -8492,17 +8588,22 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             },
         )
 
-    def run_log_collector_promtool_rule_test(self, tests: list[dict]) -> None:
+    def run_promtool_rule_test(
+        self,
+        component: str,
+        rule_name: str,
+        tests: list[dict],
+    ) -> None:
         self.assertIsNotNone(
             shutil.which("promtool"),
             "promtool 3.17.0 must be installed and on PATH",
         )
-        documents = self.render_component("components/log-collector")
+        documents = self.render_component(component)
         rule = next(
             document
             for document in documents
             if document["kind"] == "PrometheusRule"
-            and document["metadata"]["name"] == "log-collector"
+            and document["metadata"]["name"] == rule_name
         )
         with tempfile.TemporaryDirectory() as temp:
             temp_path = Path(temp)
@@ -8510,7 +8611,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 yaml.safe_dump({"groups": rule["spec"]["groups"]}, sort_keys=False),
                 encoding="utf-8",
             )
-            test_file = temp_path / "logs-not-arriving-tests.yaml"
+            test_file = temp_path / f"{rule_name}-tests.yaml"
             test_file.write_text(
                 yaml.safe_dump(
                     {
@@ -8532,7 +8633,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, f"{result.stdout}\n{result.stderr}")
 
     def test_log_collector_logs_not_arriving_promtool_silent_node(self) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8556,7 +8659,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
 
     def test_log_collector_logs_not_arriving_promtool_missing_metrics(self) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8580,7 +8685,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
 
     def test_log_collector_logs_not_arriving_promtool_all_working(self) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8602,7 +8709,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
 
     def test_log_collector_logs_not_arriving_promtool_removal_wait(self) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8634,7 +8743,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
     def test_log_collector_logs_not_arriving_promtool_first_scrape_positive(
         self,
     ) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8658,7 +8769,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
 
     def test_log_collector_logs_not_arriving_promtool_new_node_wait(self) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8691,7 +8804,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
     def test_log_collector_logs_not_arriving_promtool_young_series_wait(
         self,
     ) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8719,6 +8834,237 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     ],
                 }
             ]
+        )
+
+    def test_vm_health_check_failing_promtool(self) -> None:
+        self.run_promtool_rule_test(
+            "components/monitoring",
+            "standalone-vms",
+            [
+                {
+                    "interval": "1m",
+                    "input_series": vm_health_check_ok_series(
+                        "db01", failing="backup"
+                    ),
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "9m",
+                            "alertname": "VMHealthCheckFailing",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "10m",
+                            "alertname": "VMHealthCheckFailing",
+                            "exp_alerts": [
+                                vm_health_check_failing_alert("db01", "backup")
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "interval": "1m",
+                    "input_series": (
+                        vm_health_check_ok_series("db01")
+                        + vm_health_check_ok_series("obj01")
+                    ),
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "20m",
+                            "alertname": "VMHealthCheckFailing",
+                            "exp_alerts": [],
+                        }
+                    ],
+                },
+            ],
+        )
+
+    def test_vm_health_check_not_running_promtool(self) -> None:
+        timestamp_labels = (
+            'instance="db01", service="db01", job="node-exporter"'
+        )
+        db01_up = 'up{instance="db01", service="db01", job="node-exporter"}'
+        obj01_up = 'up{instance="obj01", service="obj01", job="node-exporter"}'
+        self.run_promtool_rule_test(
+            "components/monitoring",
+            "standalone-vms",
+            [
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {
+                            "series": (
+                                "alexandria_health_check_timestamp_seconds{"
+                                f"{timestamp_labels}}}"
+                            ),
+                            "values": "0x40",
+                        },
+                        {
+                            "series": db01_up,
+                            "values": "1x40",
+                        },
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "20m",
+                            "alertname": "VMHealthCheckNotRunning",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "21m",
+                            "alertname": "VMHealthCheckNotRunning",
+                            "exp_alerts": [
+                                vm_health_check_not_running_alert("db01")
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {
+                            "series": (
+                                "alexandria_health_check_timestamp_seconds{"
+                                f"{timestamp_labels}}}"
+                            ),
+                            "values": "0+60x40",
+                        },
+                        {
+                            "series": db01_up,
+                            "values": "1x40",
+                        },
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "30m",
+                            "alertname": "VMHealthCheckNotRunning",
+                            "exp_alerts": [],
+                        }
+                    ],
+                },
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {
+                            "series": obj01_up,
+                            "values": "1x20",
+                        }
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "4m",
+                            "alertname": "VMHealthCheckNotRunning",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "5m",
+                            "alertname": "VMHealthCheckNotRunning",
+                            "exp_alerts": [
+                                vm_health_check_not_running_alert("obj01")
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {
+                            "series": db01_up,
+                            "values": "0x30",
+                        }
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "30m",
+                            "alertname": "VMHealthCheckNotRunning",
+                            "exp_alerts": [],
+                        }
+                    ],
+                },
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {
+                            "series": (
+                                'up{instance="node01:9100", '
+                                'job="node-exporter"}'
+                            ),
+                            "values": "1x30",
+                        }
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "30m",
+                            "alertname": "VMHealthCheckNotRunning",
+                            "exp_alerts": [],
+                        }
+                    ],
+                },
+            ],
+        )
+
+    def test_bucket_almost_full_promtool(self) -> None:
+        labels = (
+            'bucket="mouseion", instance="obj01", service="obj01", '
+            'job="node-exporter"'
+        )
+        self.run_promtool_rule_test(
+            "components/monitoring",
+            "standalone-vms",
+            [
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {
+                            "series": f"alexandria_bucket_bytes{{{labels}}}",
+                            "values": "81x30",
+                        },
+                        {
+                            "series": (
+                                f"alexandria_bucket_quota_bytes{{{labels}}}"
+                            ),
+                            "values": "100x30",
+                        },
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "14m",
+                            "alertname": "BucketAlmostFull",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "15m",
+                            "alertname": "BucketAlmostFull",
+                            "exp_alerts": [
+                                bucket_almost_full_alert(
+                                    "mouseion", "obj01", "81%"
+                                )
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {
+                            "series": f"alexandria_bucket_bytes{{{labels}}}",
+                            "values": "80x30",
+                        },
+                        {
+                            "series": (
+                                f"alexandria_bucket_quota_bytes{{{labels}}}"
+                            ),
+                            "values": "100x30",
+                        },
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "20m",
+                            "alertname": "BucketAlmostFull",
+                            "exp_alerts": [],
+                        }
+                    ],
+                },
+            ],
         )
 
     def test_secret_scan_skips_only_explicit_known_bad_fixtures(self) -> None:
