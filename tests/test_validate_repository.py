@@ -88,6 +88,23 @@ def alertmanager_route_receiver(route: dict, labels: dict[str, str]) -> str:
     return route["receiver"]
 
 
+def alertmanager_matching_route(
+    route: dict, labels: dict[str, str]
+) -> dict | None:
+    for child in route.get("routes") or []:
+        matchers = child.get("matchers") or []
+        if all(alertmanager_matcher_matches(item, labels) for item in matchers):
+            nested = alertmanager_matching_route(child, labels)
+            return nested if nested is not None else child
+    return None
+
+
+def alertmanager_group_key(
+    route: dict, labels: dict[str, str]
+) -> tuple[str, ...]:
+    return tuple(labels.get(name, "") for name in route.get("group_by", []))
+
+
 def _mouseion_pods(component: str) -> dict:
     return {
         "matchLabels": {
@@ -312,6 +329,117 @@ def logs_not_arriving_alert(node: str) -> dict:
             "description": f"No collector on {node} has sent logs for 2 hours.",
         },
     }
+
+
+VM_HEALTH_CHECKS = {
+    "db01": (
+        "mounts",
+        "postgresql",
+        "archive",
+        "backup",
+        "logical_dump",
+        "capacity",
+        "tls",
+    ),
+    "obj01": (
+        "mounts",
+        "garage",
+        "s3",
+        "backup",
+        "backup_check",
+        "capacity",
+        "tls",
+    ),
+}
+
+
+def vm_health_check_ok_series(
+    service: str = "db01",
+    *,
+    failing: str | None = None,
+    samples: int = 60,
+) -> list[dict[str, str]]:
+    series: list[dict[str, str]] = []
+    for check in VM_HEALTH_CHECKS[service]:
+        value = "0" if check == failing else "1"
+        series.append(
+            {
+                "series": (
+                    f'alexandria_health_check_ok{{check="{check}", '
+                    f'instance="{service}", service="{service}", '
+                    'job="node-exporter"}'
+                ),
+                "values": f"{value}x{samples}",
+            }
+        )
+    return series
+
+
+def vm_health_check_failing_alert(service: str, check: str) -> dict:
+    return {
+        "exp_labels": {
+            "check": check,
+            "instance": service,
+            "job": "node-exporter",
+            "service": service,
+            "severity": "warning",
+        },
+        "exp_annotations": {
+            "summary": f"Check {check} on {service} is failing",
+            "description": f"Check {check} on {service} has failed for 10 minutes.",
+        },
+    }
+
+
+def vm_health_check_not_running_alert(service: str) -> dict:
+    return {
+        "exp_labels": {
+            "instance": service,
+            "job": "node-exporter",
+            "service": service,
+            "severity": "warning",
+        },
+        "exp_annotations": {
+            "summary": f"Health checks on {service} are not running",
+            "description": (
+                f"Health checks on {service} have not run for over 15 minutes, "
+                "or never ran."
+            ),
+        },
+    }
+
+
+def bucket_almost_full_alert(bucket: str, service: str, percentage: str) -> dict:
+    return {
+        "exp_labels": {
+            "bucket": bucket,
+            "instance": service,
+            "job": "node-exporter",
+            "service": service,
+            "severity": "warning",
+        },
+        "exp_annotations": {
+            "summary": f"Bucket {bucket} on {service} is almost full",
+            "description": (
+                f"Bucket {bucket} on {service} is using {percentage} of its quota."
+            ),
+        },
+    }
+
+
+def bucket_almost_full_series(
+    labels: str, *, usage: int, samples: int = 30
+) -> list[dict[str, str]]:
+    return [
+        {
+            "series": f"alexandria_bucket_bytes{{{labels}}}",
+            "values": f"{usage}x{samples}",
+        },
+        {
+            "series": f"alexandria_bucket_quota_bytes{{{labels}}}",
+            "values": f"100x{samples}",
+        },
+    ]
 
 
 class PlatformRepositoryValidationTests(unittest.TestCase):
@@ -5313,6 +5441,26 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         # Mouseion's claims need the kind; platform-smoke still forbids it.
         self.assertIn({"group": "", "kind": "PersistentVolumeClaim"}, kinds)
 
+    def test_platform_project_allows_scrape_configs(self) -> None:
+        projects = {
+            document["metadata"]["name"]: document
+            for document in yaml.safe_load_all(
+                (
+                    ROOT / "clusters/homelab/bootstrap/projects.yaml"
+                ).read_text(encoding="utf-8")
+            )
+            if isinstance(document, dict)
+        }
+        scrape_config = {"group": "monitoring.coreos.com", "kind": "ScrapeConfig"}
+        self.assertIn(
+            scrape_config,
+            projects["platform"]["spec"]["namespaceResourceWhitelist"],
+        )
+        self.assertNotIn(
+            scrape_config,
+            projects["mouseion"]["spec"]["namespaceResourceWhitelist"],
+        )
+
     def test_platform_smoke_negative_fixtures_are_rejected(self) -> None:
         cases = (
             (
@@ -6252,6 +6400,331 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 },
             )
 
+    def test_monitoring_scrape_configs_declare_exact_targets(self) -> None:
+        documents = self.render_component("components/monitoring")
+        scrape_configs = {
+            document["metadata"]["name"]: document
+            for document in documents
+            if document["kind"] == "ScrapeConfig"
+        }
+        expected = {
+            "vm-node-exporter": {
+                "jobName": "node-exporter",
+                "staticConfigs": [
+                    {
+                        "targets": ["192.168.0.15:9100"],
+                        "labels": {"instance": "db01", "service": "db01"},
+                    },
+                    {
+                        "targets": ["192.168.0.16:9100"],
+                        "labels": {"instance": "obj01", "service": "obj01"},
+                    },
+                ],
+            },
+            "vm-postgresql": {
+                "jobName": "postgresql",
+                "staticConfigs": [
+                    {
+                        "targets": ["192.168.0.15:9187"],
+                        "labels": {"instance": "db01", "service": "db01"},
+                    },
+                ],
+            },
+            "vm-garage": {
+                "jobName": "garage",
+                "staticConfigs": [
+                    {
+                        "targets": ["192.168.0.16:3903"],
+                        "labels": {"instance": "obj01", "service": "obj01"},
+                    },
+                ],
+            },
+        }
+        self.assertEqual(set(scrape_configs), set(expected))
+        for name, spec in expected.items():
+            config = scrape_configs[name]
+            with self.subTest(scrape_config=name):
+                self.assertEqual(config["metadata"]["namespace"], "monitoring")
+                self.assertEqual(
+                    config["metadata"]["annotations"],
+                    {"argocd.argoproj.io/sync-wave": "1"},
+                )
+                self.assertEqual(config["spec"], spec)
+
+    def test_postgresql_prometheus_rule_declares_alerts(self) -> None:
+        documents = self.render_component("components/monitoring")
+        by_kind_name = {
+            (document["kind"], document["metadata"]["name"]): document
+            for document in documents
+        }
+        rule = by_kind_name[("PrometheusRule", "postgresql")]
+        self.assertEqual(rule["apiVersion"], "monitoring.coreos.com/v1")
+        self.assertEqual(rule["metadata"]["namespace"], "monitoring")
+        self.assertEqual(
+            rule["metadata"]["annotations"],
+            {"argocd.argoproj.io/sync-wave": "-1"},
+        )
+        self.assertEqual(
+            rule["spec"],
+            {
+                "groups": [
+                    {
+                        "name": "postgresql",
+                        "rules": [
+                            {
+                                "alert": "PostgreSQLDown",
+                                "expr": "pg_up == 0",
+                                "for": "5m",
+                                "labels": {"severity": "critical"},
+                                "annotations": {
+                                    "summary": (
+                                        "PostgreSQL on {{ $labels.service }} "
+                                        "is down"
+                                    ),
+                                    "description": (
+                                        "PostgreSQL on {{ $labels.service }} "
+                                        "has not answered for 5 minutes."
+                                    ),
+                                },
+                            },
+                            {
+                                "alert": "PostgreSQLConnectionsHigh",
+                                "expr": (
+                                    "sum by (service) (pg_stat_activity_count"
+                                    '{backend_type="client backend"}) '
+                                    "/ on (service) max by (service) "
+                                    "(pg_settings_max_connections) > 0.8"
+                                ),
+                                "for": "10m",
+                                "labels": {"severity": "warning"},
+                                "annotations": {
+                                    "summary": (
+                                        "PostgreSQL connections on "
+                                        "{{ $labels.service }} are high"
+                                    ),
+                                    "description": (
+                                        "PostgreSQL on {{ $labels.service }} is "
+                                        "using {{ $value | humanizePercentage }} "
+                                        "of its connections."
+                                    ),
+                                },
+                            },
+                        ],
+                    }
+                ]
+            },
+        )
+
+    def test_standalone_vms_prometheus_rule_declares_namespace_and_wave(
+        self,
+    ) -> None:
+        documents = self.render_component("components/monitoring")
+        rule = next(
+            document
+            for document in documents
+            if document["kind"] == "PrometheusRule"
+            and document["metadata"]["name"] == "standalone-vms"
+        )
+        self.assertEqual(rule["apiVersion"], "monitoring.coreos.com/v1")
+        self.assertEqual(rule["metadata"]["namespace"], "monitoring")
+        self.assertEqual(
+            rule["metadata"]["annotations"],
+            {"argocd.argoproj.io/sync-wave": "-1"},
+        )
+
+    def test_data_services_dashboard_queries_are_valid(self) -> None:
+        self.assertIsNotNone(
+            shutil.which("promtool"),
+            "promtool 3.17.0 must be installed and on PATH",
+        )
+        documents = self.render_component("components/monitoring")
+        configmaps = [
+            document
+            for document in documents
+            if document["kind"] == "ConfigMap"
+        ]
+        dashboard_configmaps = [
+            document
+            for document in configmaps
+            if document["metadata"].get("labels", {}).get("grafana_dashboard")
+            == "1"
+        ]
+        self.assertEqual(len(dashboard_configmaps), 1)
+        self.assertEqual(
+            dashboard_configmaps[0]["metadata"]["name"], "data-services"
+        )
+        configmap = next(
+            document
+            for document in configmaps
+            if document["metadata"]["name"] == "data-services"
+        )
+        self.assertEqual(configmap["apiVersion"], "v1")
+        self.assertEqual(configmap["metadata"]["namespace"], "monitoring")
+        self.assertEqual(
+            configmap["metadata"]["labels"], {"grafana_dashboard": "1"}
+        )
+        self.assertEqual(
+            configmap["metadata"]["annotations"],
+            {"argocd.argoproj.io/sync-wave": "1"},
+        )
+        self.assertEqual(set(configmap["data"]), {"data-services.json"})
+        dashboard = json.loads(configmap["data"]["data-services.json"])
+        self.assertEqual(dashboard["title"], "Data services")
+        self.assertEqual(dashboard["uid"], "data-services")
+        self.assertEqual(dashboard["templating"], {"list": []})
+
+        expected_panels = [
+            (
+                1,
+                "Health checks",
+                "state-timeline",
+                ["alexandria_health_check_ok"],
+            ),
+            (
+                2,
+                "Time since the last check",
+                "timeseries",
+                ["time() - alexandria_health_check_timestamp_seconds"],
+            ),
+            (
+                3,
+                "Connections by database",
+                "timeseries",
+                [
+                    "sum by (datname) (pg_stat_activity_count"
+                    '{backend_type="client backend"})',
+                    "max(pg_settings_max_connections)",
+                ],
+            ),
+            (
+                4,
+                "Transactions per second",
+                "timeseries",
+                [
+                    "sum by (datname) "
+                    "(rate(pg_stat_database_xact_commit[5m]) + "
+                    "rate(pg_stat_database_xact_rollback[5m]))"
+                ],
+            ),
+            (
+                5,
+                "Database size",
+                "timeseries",
+                ['pg_database_size_bytes{datname!~"template.*"}'],
+            ),
+            (
+                6,
+                "Time since the last archived WAL",
+                "timeseries",
+                ["pg_stat_archiver_last_archive_age"],
+            ),
+            (
+                7,
+                "Failed WAL archiving in the last hour",
+                "timeseries",
+                ["increase(pg_stat_archiver_failed_count[1h])"],
+            ),
+            (
+                8,
+                "Bucket size",
+                "timeseries",
+                ["alexandria_bucket_bytes", "alexandria_bucket_quota_bytes"],
+            ),
+            (
+                9,
+                "S3 requests per second",
+                "timeseries",
+                [
+                    "sum by (api_endpoint) "
+                    "(rate(api_s3_request_counter[5m]))"
+                ],
+            ),
+            (
+                10,
+                "S3 errors per second",
+                "timeseries",
+                [
+                    "sum by (api_endpoint, status_code) "
+                    "(rate(api_s3_error_counter[5m]))"
+                ],
+            ),
+            (
+                11,
+                "Blocks with errors, and waiting",
+                "timeseries",
+                [
+                    "block_resync_errored_blocks",
+                    "block_resync_queue_length",
+                ],
+            ),
+        ]
+        panels = dashboard["panels"]
+        self.assertEqual(len(panels), 11)
+        self.assertEqual([panel["id"] for panel in panels], list(range(1, 12)))
+        expected_datasource = {"type": "prometheus", "uid": "prometheus"}
+        all_expressions = []
+        for panel, (panel_id, title, panel_type, expressions) in zip(
+            panels, expected_panels
+        ):
+            with self.subTest(panel=title):
+                self.assertEqual(panel["id"], panel_id)
+                self.assertEqual(panel["title"], title)
+                self.assertEqual(panel["type"], panel_type)
+                self.assertEqual(panel["datasource"], expected_datasource)
+                row = (panel_id - 1) // 2
+                column = (panel_id - 1) % 2
+                self.assertEqual(
+                    panel["gridPos"],
+                    {"h": 8, "w": 12, "x": column * 12, "y": row * 8},
+                )
+                self.assertEqual(
+                    [target["refId"] for target in panel["targets"]],
+                    [
+                        chr(ord("A") + index)
+                        for index in range(len(expressions))
+                    ],
+                )
+                self.assertEqual(
+                    [target["expr"] for target in panel["targets"]],
+                    expressions,
+                )
+                for target in panel["targets"]:
+                    self.assertEqual(target["datasource"], expected_datasource)
+                    all_expressions.append(target["expr"])
+        self.assertEqual(len(all_expressions), 14)
+
+        rules = {
+            "groups": [
+                {
+                    "name": "data-services-dashboard-queries",
+                    "rules": [
+                        {
+                            "record": f"data_services_query_{index}",
+                            "expr": query,
+                        }
+                        for index, query in enumerate(
+                            all_expressions, start=1
+                        )
+                    ],
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            rules_file = Path(temp) / "data-services-queries.yaml"
+            rules_file.write_text(
+                yaml.safe_dump(rules, sort_keys=False), encoding="utf-8"
+            )
+            result = subprocess.run(
+                ["promtool", "check", "rules", str(rules_file)],
+                cwd=temp,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(
+            result.returncode, 0, f"{result.stdout}\n{result.stderr}"
+        )
+
     def test_monitoring_network_policies_declare_exact_rules(self) -> None:
         documents = self.render_component("components/monitoring")
         policies = [
@@ -6434,6 +6907,20 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 },
                 {
                     "receiver": "telegram",
+                    "group_by": [
+                        "alertname",
+                        "service",
+                        "check",
+                        "bucket",
+                    ],
+                    "matchers": [
+                        'alertname =~ "BucketAlmostFull|'
+                        'PostgreSQLConnectionsHigh|PostgreSQLDown|'
+                        'VMHealthCheckFailing|VMHealthCheckNotRunning"'
+                    ],
+                },
+                {
+                    "receiver": "telegram",
                     "matchers": ['severity =~ "warning|critical"'],
                 },
             ],
@@ -6457,12 +6944,93 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 {"alertname": "Watchdog", "severity": "critical"},
                 "healthchecks",
             ),
+            (
+                "VMHealthCheckFailing",
+                {
+                    "alertname": "VMHealthCheckFailing",
+                    "service": "db01",
+                    "check": "backup",
+                    "severity": "warning",
+                },
+                "telegram",
+            ),
+            (
+                "VMHealthCheckNotRunning",
+                {
+                    "alertname": "VMHealthCheckNotRunning",
+                    "service": "obj01",
+                    "severity": "warning",
+                },
+                "telegram",
+            ),
+            (
+                "PostgreSQLDown",
+                {
+                    "alertname": "PostgreSQLDown",
+                    "service": "db01",
+                    "severity": "critical",
+                },
+                "telegram",
+            ),
+            (
+                "PostgreSQLConnectionsHigh",
+                {
+                    "alertname": "PostgreSQLConnectionsHigh",
+                    "service": "db01",
+                    "severity": "warning",
+                },
+                "telegram",
+            ),
+            (
+                "BucketAlmostFull",
+                {
+                    "alertname": "BucketAlmostFull",
+                    "service": "obj01",
+                    "bucket": "mouseion",
+                    "severity": "warning",
+                },
+                "telegram",
+            ),
             ("no labels", {}, "null"),
         )
         for name, labels, expected in cases:
             with self.subTest(alert=name):
                 receiver = alertmanager_route_receiver(route, labels)
                 self.assertEqual(receiver, expected)
+        dedicated = route["routes"][1]
+        general = route["routes"][2]
+        backup_labels = {
+            "alertname": "VMHealthCheckFailing",
+            "service": "db01",
+            "check": "backup",
+            "severity": "warning",
+        }
+        capacity_labels = {**backup_labels, "check": "capacity"}
+        for name, labels in (
+            ("VMHealthCheckFailing backup", backup_labels),
+            ("VMHealthCheckFailing capacity", capacity_labels),
+        ):
+            with self.subTest(grouping=name):
+                self.assertIs(alertmanager_matching_route(route, labels), dedicated)
+                self.assertIsNot(alertmanager_matching_route(route, labels), general)
+                self.assertEqual(
+                    alertmanager_route_receiver(route, labels), "telegram"
+                )
+        self.assertEqual(
+            alertmanager_group_key(dedicated, backup_labels),
+            ("VMHealthCheckFailing", "db01", "backup", ""),
+        )
+        self.assertEqual(
+            alertmanager_group_key(dedicated, capacity_labels),
+            ("VMHealthCheckFailing", "db01", "capacity", ""),
+        )
+        self.assertIs(
+            alertmanager_matching_route(
+                route,
+                {"alertname": "KubePodCrashLooping", "severity": "warning"},
+            ),
+            general,
+        )
 
     def test_monitoring_grafana_oauth_secret_and_route(self) -> None:
         secret = yaml.safe_load(
@@ -7155,6 +7723,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             "ruleSelector",
             "serviceMonitorSelector",
             "podMonitorSelector",
+            "scrapeConfigSelector",
         ):
             self.assertEqual(spec[selector], {})
         self.assertEqual(
@@ -8438,17 +9007,19 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
             },
         )
 
-    def run_log_collector_promtool_rule_test(self, tests: list[dict]) -> None:
+    def run_promtool_rule_test(
+        self, component: str, rule_name: str, tests: list[dict]
+    ) -> None:
         self.assertIsNotNone(
             shutil.which("promtool"),
             "promtool 3.17.0 must be installed and on PATH",
         )
-        documents = self.render_component("components/log-collector")
+        documents = self.render_component(component)
         rule = next(
             document
             for document in documents
             if document["kind"] == "PrometheusRule"
-            and document["metadata"]["name"] == "log-collector"
+            and document["metadata"]["name"] == rule_name
         )
         with tempfile.TemporaryDirectory() as temp:
             temp_path = Path(temp)
@@ -8456,7 +9027,7 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                 yaml.safe_dump({"groups": rule["spec"]["groups"]}, sort_keys=False),
                 encoding="utf-8",
             )
-            test_file = temp_path / "logs-not-arriving-tests.yaml"
+            test_file = temp_path / f"{rule_name}-tests.yaml"
             test_file.write_text(
                 yaml.safe_dump(
                     {
@@ -8478,7 +9049,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, f"{result.stdout}\n{result.stderr}")
 
     def test_log_collector_logs_not_arriving_promtool_silent_node(self) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8502,7 +9075,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
 
     def test_log_collector_logs_not_arriving_promtool_missing_metrics(self) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8526,7 +9101,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
 
     def test_log_collector_logs_not_arriving_promtool_all_working(self) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8548,7 +9125,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
 
     def test_log_collector_logs_not_arriving_promtool_removal_wait(self) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8580,7 +9159,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
     def test_log_collector_logs_not_arriving_promtool_first_scrape_positive(
         self,
     ) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8604,7 +9185,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
         )
 
     def test_log_collector_logs_not_arriving_promtool_new_node_wait(self) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8637,7 +9220,9 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
     def test_log_collector_logs_not_arriving_promtool_young_series_wait(
         self,
     ) -> None:
-        self.run_log_collector_promtool_rule_test(
+        self.run_promtool_rule_test(
+            "components/log-collector",
+            "log-collector",
             [
                 {
                     "interval": "1m",
@@ -8665,6 +9250,424 @@ class PlatformRepositoryValidationTests(unittest.TestCase):
                     ],
                 }
             ]
+        )
+
+    def test_postgresql_down_promtool(self) -> None:
+        pg_up_series = (
+            'pg_up{job="postgresql", instance="db01", service="db01"}'
+        )
+        self.run_promtool_rule_test(
+            "components/monitoring",
+            "postgresql",
+            [
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {"series": pg_up_series, "values": "0x20"},
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "4m",
+                            "alertname": "PostgreSQLDown",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "5m",
+                            "alertname": "PostgreSQLDown",
+                            "exp_alerts": [
+                                {
+                                    "exp_labels": {
+                                        "severity": "critical",
+                                        "job": "postgresql",
+                                        "instance": "db01",
+                                        "service": "db01",
+                                    },
+                                    "exp_annotations": {
+                                        "summary": "PostgreSQL on db01 is down",
+                                        "description": (
+                                            "PostgreSQL on db01 has not answered "
+                                            "for 5 minutes."
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {"series": pg_up_series, "values": "1x20"},
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "20m",
+                            "alertname": "PostgreSQLDown",
+                            "exp_alerts": [],
+                        },
+                    ],
+                },
+            ],
+        )
+
+    def test_postgresql_connections_high_promtool(self) -> None:
+        limit_series = (
+            'pg_settings_max_connections{job="postgresql", '
+            'instance="db01", service="db01"}'
+        )
+
+        client = "client backend"
+        worker = "autovacuum worker"
+
+        def activity_series(samples: list[dict]) -> list[dict]:
+            return [
+                {
+                    "series": (
+                        'pg_stat_activity_count{job="postgresql", '
+                        'instance="db01", service="db01", '
+                        f'datname="{sample["datname"]}", '
+                        f'state="{sample["state"]}", '
+                        f'backend_type="{sample["backend_type"]}"}}'
+                    ),
+                    "values": f'{sample["count"]}x30',
+                }
+                for sample in samples
+            ]
+
+        self.run_promtool_rule_test(
+            "components/monitoring",
+            "postgresql",
+            [
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {"series": limit_series, "values": "50x30"},
+                        *activity_series(
+                            [
+                                {
+                                    "datname": "app",
+                                    "state": "active",
+                                    "backend_type": client,
+                                    "count": 20,
+                                },
+                                {
+                                    "datname": "app",
+                                    "state": "idle",
+                                    "backend_type": client,
+                                    "count": 10,
+                                },
+                                {
+                                    "datname": "postgres",
+                                    "state": "active",
+                                    "backend_type": client,
+                                    "count": 6,
+                                },
+                                {
+                                    "datname": "mouseion",
+                                    "state": "idle",
+                                    "backend_type": client,
+                                    "count": 5,
+                                },
+                                {
+                                    "datname": "postgres",
+                                    "state": "active",
+                                    "backend_type": worker,
+                                    "count": 1,
+                                },
+                            ]
+                        ),
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "9m",
+                            "alertname": "PostgreSQLConnectionsHigh",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "10m",
+                            "alertname": "PostgreSQLConnectionsHigh",
+                            "exp_alerts": [
+                                {
+                                    "exp_labels": {
+                                        "severity": "warning",
+                                        "service": "db01",
+                                    },
+                                    "exp_annotations": {
+                                        "summary": (
+                                            "PostgreSQL connections on db01 "
+                                            "are high"
+                                        ),
+                                        "description": (
+                                            "PostgreSQL on db01 is using 82% "
+                                            "of its connections."
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {"series": limit_series, "values": "50x30"},
+                        *activity_series(
+                            [
+                                {
+                                    "datname": "app",
+                                    "state": "active",
+                                    "backend_type": client,
+                                    "count": 20,
+                                },
+                                {
+                                    "datname": "app",
+                                    "state": "idle",
+                                    "backend_type": client,
+                                    "count": 10,
+                                },
+                                {
+                                    "datname": "postgres",
+                                    "state": "active",
+                                    "backend_type": client,
+                                    "count": 5,
+                                },
+                                {
+                                    "datname": "mouseion",
+                                    "state": "idle",
+                                    "backend_type": client,
+                                    "count": 5,
+                                },
+                                {
+                                    "datname": "postgres",
+                                    "state": "active",
+                                    "backend_type": worker,
+                                    "count": 5,
+                                },
+                            ]
+                        ),
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "12m",
+                            "alertname": "PostgreSQLConnectionsHigh",
+                            "exp_alerts": [],
+                        },
+                    ],
+                },
+            ],
+        )
+
+    def test_vm_health_check_failing_promtool(self) -> None:
+        self.run_promtool_rule_test(
+            "components/monitoring",
+            "standalone-vms",
+            [
+                {
+                    "interval": "1m",
+                    "input_series": vm_health_check_ok_series(
+                        "db01", failing="backup"
+                    ),
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "9m",
+                            "alertname": "VMHealthCheckFailing",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "10m",
+                            "alertname": "VMHealthCheckFailing",
+                            "exp_alerts": [
+                                vm_health_check_failing_alert("db01", "backup")
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "interval": "1m",
+                    "input_series": (
+                        vm_health_check_ok_series("db01")
+                        + vm_health_check_ok_series("obj01")
+                    ),
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "20m",
+                            "alertname": "VMHealthCheckFailing",
+                            "exp_alerts": [],
+                        }
+                    ],
+                },
+            ],
+        )
+
+    def test_vm_health_check_not_running_promtool(self) -> None:
+        timestamp_labels = (
+            'instance="db01", service="db01", job="node-exporter"'
+        )
+        db01_up = 'up{instance="db01", service="db01", job="node-exporter"}'
+        obj01_up = 'up{instance="obj01", service="obj01", job="node-exporter"}'
+        self.run_promtool_rule_test(
+            "components/monitoring",
+            "standalone-vms",
+            [
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {
+                            "series": (
+                                "alexandria_health_check_timestamp_seconds{"
+                                f"{timestamp_labels}}}"
+                            ),
+                            "values": "0x40",
+                        },
+                        {
+                            "series": db01_up,
+                            "values": "1x40",
+                        },
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "20m",
+                            "alertname": "VMHealthCheckNotRunning",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "21m",
+                            "alertname": "VMHealthCheckNotRunning",
+                            "exp_alerts": [
+                                vm_health_check_not_running_alert("db01")
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {
+                            "series": (
+                                "alexandria_health_check_timestamp_seconds{"
+                                f"{timestamp_labels}}}"
+                            ),
+                            "values": "0+60x40",
+                        },
+                        {
+                            "series": db01_up,
+                            "values": "1x40",
+                        },
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "30m",
+                            "alertname": "VMHealthCheckNotRunning",
+                            "exp_alerts": [],
+                        }
+                    ],
+                },
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {
+                            "series": obj01_up,
+                            "values": "1x20",
+                        }
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "4m",
+                            "alertname": "VMHealthCheckNotRunning",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "5m",
+                            "alertname": "VMHealthCheckNotRunning",
+                            "exp_alerts": [
+                                vm_health_check_not_running_alert("obj01")
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {
+                            "series": db01_up,
+                            "values": "0x30",
+                        }
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "30m",
+                            "alertname": "VMHealthCheckNotRunning",
+                            "exp_alerts": [],
+                        }
+                    ],
+                },
+                {
+                    "interval": "1m",
+                    "input_series": [
+                        {
+                            "series": (
+                                'up{instance="node01:9100", '
+                                'job="node-exporter"}'
+                            ),
+                            "values": "1x30",
+                        }
+                    ],
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "30m",
+                            "alertname": "VMHealthCheckNotRunning",
+                            "exp_alerts": [],
+                        }
+                    ],
+                },
+            ],
+        )
+
+    def test_bucket_almost_full_promtool(self) -> None:
+        labels = (
+            'bucket="mouseion", instance="obj01", service="obj01", '
+            'job="node-exporter"'
+        )
+        self.run_promtool_rule_test(
+            "components/monitoring",
+            "standalone-vms",
+            [
+                {
+                    "interval": "1m",
+                    "input_series": bucket_almost_full_series(
+                        labels, usage=81
+                    ),
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "14m",
+                            "alertname": "BucketAlmostFull",
+                            "exp_alerts": [],
+                        },
+                        {
+                            "eval_time": "15m",
+                            "alertname": "BucketAlmostFull",
+                            "exp_alerts": [
+                                bucket_almost_full_alert(
+                                    "mouseion", "obj01", "81%"
+                                )
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "interval": "1m",
+                    "input_series": bucket_almost_full_series(
+                        labels, usage=80
+                    ),
+                    "alert_rule_test": [
+                        {
+                            "eval_time": "20m",
+                            "alertname": "BucketAlmostFull",
+                            "exp_alerts": [],
+                        }
+                    ],
+                },
+            ],
         )
 
     def test_secret_scan_skips_only_explicit_known_bad_fixtures(self) -> None:

@@ -1,0 +1,15 @@
+apiVersion: monitoring.coreos.com/v1alpha1
+kind: ScrapeConfig
+metadata:
+  name: vm-postgresql
+  namespace: monitoring
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  jobName: postgresql
+  staticConfigs:
+    - targets:
+        - "192.168.0.15:9187"
+      labels:
+        instance: db01
+        service: db01

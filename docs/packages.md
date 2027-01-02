@@ -248,9 +248,11 @@ alert rules precede them. The exceptions to the positive-wave rule are
 chart in the wave of its Namespace, Mouseion's `HTTPRoute`, which applies in
 wave `"0"` with the chart's Deployments and Services so the public route does
 not wait for the NLP model download, the monitoring package, whose Namespaces,
-`ExternalSecret`s and `CiliumNetworkPolicy` resources apply in wave `"-1"`
-before the chart workloads so default-deny and allow policies precede them
-while its `HTTPRoute` applies in wave `"1"`, and the `loki` and `log-collector`
+`ExternalSecret`s, `CiliumNetworkPolicy` resources and `PrometheusRule`
+resources apply in wave `"-1"` before the chart workloads so default-deny,
+allow policies and alert rules precede them while its `HTTPRoute`,
+`ScrapeConfig`s and dashboard `ConfigMap` apply in wave `"1"` after the
+chart's CRDs and controllers, and the `loki` and `log-collector`
 packages, whose `CiliumNetworkPolicy` resources, collector events
 `Role`/`RoleBinding` and `PrometheusRule` apply in wave `"-1"` before their
 chart workloads so policies, permissions and alert rules precede them. Every child
@@ -553,18 +555,79 @@ Gateway `platform-gateway/shared`, routing to Service `monitoring-grafana` port
 `inhibit_rules`, routes `Watchdog` only to the `healthchecks` webhook receiver
 at the Healthchecks.io ping URL with route `group_interval: 5m` and
 `repeat_interval: 4m` for an effective 5-minute cadence with Alertmanager's
-post-send deduplication and recovery notifications off, routes `warning` or
-`critical` alerts to the Telegram receiver with
-recovery notifications enabled, and leaves `info` and `InfoInhibitor`
-unmatched at the root `null` receiver. Grafana's `additionalDataSources` adds
+post-send deduplication and recovery notifications off, routes the five VM
+alerts `BucketAlmostFull`, `PostgreSQLConnectionsHigh`, `PostgreSQLDown`,
+`VMHealthCheckFailing` and `VMHealthCheckNotRunning` to a dedicated Telegram
+child route before the general route, grouped by `alertname`, `service`,
+`check` and `bucket` so each failed check or bucket sends its own message that
+names the machine and the check or bucket, routes `warning` or `critical`
+alerts to the Telegram receiver with recovery notifications enabled, and
+leaves `info` and `InfoInhibitor` unmatched at the root `null` receiver.
+Grafana's `additionalDataSources` adds
 the Loki data source with uid `loki` at
 `http://loki.monitoring.svc.cluster.local:3100`, and the
 `alexandria.io/datasources: prometheus-alertmanager-loki` Pod annotation
 replaces the Grafana Pod so its datasources sidecar reads the new data source
-at start. The `monitoring` Application owns the
+at start. The same local source declares `ScrapeConfig vm-node-exporter` in
+namespace `monitoring` in resource sync-wave `1`, with job `node-exporter` and
+one static target per VM, `192.168.0.15:9100` for `db01` and
+`192.168.0.16:9100` for `obj01`, each entry labelled `instance` and `service`
+with the VM name so the chart's `TargetDown` names the machine and the chart's
+machine rules and dashboards cover both VMs. It also declares `ScrapeConfig
+vm-garage` in namespace `monitoring` in resource sync-wave `1`, with job
+`garage` and target `192.168.0.16:3903` labelled `instance` and `service`
+`obj01`, using the default `/metrics` path. No rule of our own is added for
+Garage; the chart's `TargetDown` covers a Garage that does not answer.
+Prometheus selects ScrapeConfigs
+without Helm release labels because the chart value
+`scrapeConfigSelectorNilUsesHelmValues: false` renders `scrapeConfigSelector: {}`.
+It also declares `ScrapeConfig vm-postgresql` in namespace `monitoring` in
+resource sync-wave `1`, with job `postgresql` and one static target,
+`192.168.0.15:9187` for `db01`, labelled `instance` and `service` with `db01`.
+All three ScrapeConfigs apply in wave `1` after the chart's CRDs and
+controller.
+It declares `PrometheusRule postgresql` in namespace `monitoring` in resource
+sync-wave `-1`, with group `postgresql` and two rules: `PostgreSQLDown`
+(`pg_up == 0`, `severity: critical`, `for: 5m`), which fires when the exporter
+answers but PostgreSQL does not, and `PostgreSQLConnectionsHigh`
+(`sum by (service) (pg_stat_activity_count{backend_type="client backend"}) / on (service) max by (service) (pg_settings_max_connections) > 0.8`,
+`severity: warning`, `for: 10m`), which fires when PostgreSQL on a VM uses over
+80 percent of the server's connections, counting only `client backend`
+sessions and not autovacuum workers that do not consume connection slots; both
+annotations name the VM, and the second gives the share in percent.
+The same local source declares `PrometheusRule standalone-vms` in namespace
+`monitoring` in resource sync-wave `-1`, with one group `standalone-vms` and
+three `warning` rules on the health-check metrics that Node Exporter reads from
+the VMs' health-check files: `VMHealthCheckFailing` (`for: 10m`) fires when
+`alexandria_health_check_ok == 0`, naming the VM and the failed check;
+`VMHealthCheckNotRunning` (`for: 5m`) fires when the last run
+(`alexandria_health_check_timestamp_seconds`) is older than 15 minutes, or when
+a VM that answers (`up` for job `node-exporter` with service `db01` or `obj01`)
+has no timestamp series at all, naming the VM; and `BucketAlmostFull`
+(`for: 15m`) fires when `alexandria_bucket_bytes` exceeds 80 percent of
+`alexandria_bucket_quota_bytes`, naming the bucket, the VM and the percentage
+in use. All three rules route to Telegram through the dedicated VM-alert
+Alertmanager route and are tested with `promtool test rules` in the unit tests.
+The same local source declares a `ConfigMap data-services` in namespace
+`monitoring` in resource sync-wave `1` with the label `grafana_dashboard: "1"`
+and key `data-services.json`: the Grafana dashboard "Data services" (uid
+`data-services`), using the `prometheus` data source and no variables. It
+applies in wave `1` after the chart; Grafana's sidecar watches ConfigMaps
+continuously, so it does not need to precede Grafana. Its eleven panels show
+the state of each health check, the time since the last check, PostgreSQL
+connections by database counting only `client backend` sessions with the server
+limit as a line, transactions per second including commits and rollbacks,
+database sizes, the time since the last archived WAL,
+failed WAL archiving in the last hour, bucket sizes against their quotas, S3
+requests and errors per second, and Garage blocks with errors and waiting.
+Machine metrics are not repeated because the chart's Node Exporter dashboard
+shows them.
+The `monitoring` Application owns the
 chart resources, the two Namespaces, the network policies, the Alertmanager
-configuration and Grafana OAuth ExternalSecrets, the Grafana route and its
-catalog entry. Grafana is the only routed monitoring component; Prometheus and
+configuration and Grafana OAuth ExternalSecrets, the ScrapeConfigs, the
+PostgreSQL and standalone-vms PrometheusRules, the Data services dashboard
+ConfigMap, the Grafana route and its catalog entry. Grafana is the only routed
+monitoring component; Prometheus and
 Alertmanager are reached by port-forward.
 
 The `loki` package installs `loki` chart `22.8.1` from

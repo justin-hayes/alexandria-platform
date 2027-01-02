@@ -57,6 +57,10 @@ spec:
                 matchers:
                   - alertname = "Watchdog"
               - receiver: 'telegram'
+                group_by: ['alertname', 'service', 'check', 'bucket']
+                matchers:
+                  - alertname =~ "BucketAlmostFull|PostgreSQLConnectionsHigh|PostgreSQLDown|VMHealthCheckFailing|VMHealthCheckNotRunning"
+              - receiver: 'telegram'
                 matchers:
                   - severity =~ "warning|critical"
           receivers:
