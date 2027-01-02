@@ -30,6 +30,41 @@ data:
             "x": 0,
             "y": 0
           },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "thresholds"
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  },
+                  {
+                    "color": "green",
+                    "value": 1
+                  }
+                ]
+              },
+              "mappings": [
+                {
+                  "type": "value",
+                  "options": {
+                    "0": {
+                      "text": "failing",
+                      "color": "red"
+                    },
+                    "1": {
+                      "text": "ok",
+                      "color": "green"
+                    }
+                  }
+                }
+              ]
+            }
+          },
           "targets": [
             {
               "refId": "A",
@@ -238,7 +273,7 @@ data:
                 "uid": "prometheus"
               },
               "expr": "alexandria_bucket_quota_bytes",
-              "legendFormat": "limit"
+              "legendFormat": "{{bucket}} limit"
             }
           ]
         },
